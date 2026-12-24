@@ -213,6 +213,8 @@ test:
 	./build/display_policy_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/accel_abi_test.cpp -o build/accel_abi_test
 	./build/accel_abi_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/scanout_rows_test.cpp -o build/scanout_rows_test
+	./build/scanout_rows_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -DRN_HOST_TEST -Icompat/include -IRedNavi \
 		tests/host/smu13_policy_test.cpp RedNavi/smu13.cpp -o build/smu13_policy_test
 	./build/smu13_policy_test

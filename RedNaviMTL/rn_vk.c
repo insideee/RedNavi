@@ -1380,10 +1380,8 @@ rn_vk_image *rn_vk_image_view_slice(rn_vk *vk, rn_vk_image *base, int format, co
     }
     if (vk->CreateImageView(vk->dev, &vci, NULL, &v->view) != VK_SUCCESS) { free(v); return NULL; }
     v->view0 = v->view;
-    if (count > 1 || (vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY && slice_count > 1)) {
-        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    if (count > 1) {
         vci.subresourceRange.levelCount = 1;
-        vci.subresourceRange.layerCount = 1;
         if (vk->CreateImageView(vk->dev, &vci, NULL, &v->view0) != VK_SUCCESS) { vk->DestroyImageView(vk->dev, v->view, NULL); free(v); return NULL; }
     }
     return v;

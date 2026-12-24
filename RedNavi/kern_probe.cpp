@@ -351,10 +351,26 @@ class RedNaviProbe : public IOService {
     int createScanoutBo(uint32_t surface);
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
-    uint64_t scanoutOff(uint32_t surface) const { return scanoutBase + static_cast<uint64_t>(surface) * scanoutStride(); }
+    uint64_t scanoutOff(uint32_t surface) const {
+        if (inheritPipe && dcn321FlipEnabled)
+            return surface == 0u ? scanoutBase : (kRNScanoutVramOff + static_cast<uint64_t>(surface - 1u) * scanoutStride());
+        return scanoutBase + static_cast<uint64_t>(surface) * scanoutStride();
+    }
     uint64_t scanoutBase {kRNScanoutVramOff};     // VRAM offset of surface 0: ours, or the surface the GOP left on the inherited pipe
-    bool inheritPipe {false};                      // the display is the pipe the GOP lit (inherit_gop): read, never programmed; one surface, no flips, no mode changes
+    bool inheritPipe {false};                      // the display is the pipe the GOP lit (inherit_gop): read, never programmed; one surface unless dcn321FlipEnabled
+    bool dcn321FlipEnabled {false};                // DCN 3.2.1 inheritPipe triple-buffered HUBP0 vsync flip (surfaces 1..2 at kRNScanoutVramOff; opt-out rednavi_inherit_flip=0)
+    uint32_t inheritFlipCount {0};
+    uint32_t dcn321ModeResets {0};
     bool inheritFbPending {false};                 // inheritGopPipe() succeeded; publish rednavi-fb-ready only after acceleration queues come up
+    uint64_t dcn321Pipe1AllocOff(uint64_t surfBytes, uint64_t bar0Len);
+    // Ring map of IOSurfaceID -> display head index recorded by RedNaviAccel2::performTransaction,
+    // queried via RN_PRESENT_QUERY_HEAD so Metal direct scanout routes same-resolution dual monitors accurately.
+    static constexpr uint32_t kSurfHeadCap = 32;
+    uint32_t surfHeadIds[kSurfHeadCap] {};
+    uint8_t surfHeadVals[kSurfHeadCap] {};
+    uint32_t surfHeadNext {0};
+    void recordSurfHead(uint32_t id, uint32_t head);
+    bool lookupSurfHead(uint32_t id, uint32_t *headOut);
     bool inheritGopPipe();
     void dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2);
     bool dcn321I2cReadBlock(uint32_t b2, uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
@@ -678,8 +694,13 @@ public:
             if (p1) *static_cast<uint32_t *>(p1) = owner ? owner->gpuDirect : 0u;
             return kIOReturnSuccess;
         }
+        if (name && name->isEqualTo("rednavi-record-surface")) {
+            if (owner) owner->recordSurfHead(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), headIndex);
+            return kIOReturnSuccess;
+        }
         if (name && name->isEqualTo("rednavi-gpu-present")) {
-            return kIOReturnSuccess; // Pipe 1 direct scanout writes straight into Pipe 1 VRAM (0x08000000)
+            if (owner && p1) owner->recordSurfHead(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), headIndex);
+            return kIOReturnSuccess; // Pipe 1 direct scanout writes straight into Pipe 1 VRAM
         }
         if (name && (name->isEqualTo("rednavi-cursor-image") ||
                      name->isEqualTo("rednavi-cursor-state") ||
@@ -2677,6 +2698,15 @@ bool RedNaviProbe::inheritGopPipe() {
     gopScaled = scaled;
     gopFbWidth = s.viewportWidth;
     gopFbHeight = s.viewportHeight;
+    {
+        uint32_t flipArg = 1u;
+        PE_parse_boot_argn("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
+        const uint64_t flipStride = (bytes + 0xFFFFFull) & ~0xFFFFFull;
+        dcn321FlipEnabled = (flipArg != 0u && rn_dcn_is_321(asic) && !scaled && s.pitchPixels == s.hActive &&
+                             bar0 && kRNScanoutVramOff + 2ull * flipStride <= kRNCursorVramOff &&
+                             kRNScanoutVramOff + 2ull * flipStride <= static_cast<uint64_t>(bar0->getLength()));
+        setProperty("inherit-flip", dcn321FlipEnabled ? kOSBooleanTrue : kOSBooleanFalse);
+    }
     const RNFbMode one = {gopFbWidth, gopFbHeight, m.refresh_hz, 0};
     if (OSData *d = OSData::withBytes(&one, sizeof(one))) { setProperty("fb-modes", d); d->release(); }
     setProperty("fb-current-mode", 0ull, 32);
@@ -3814,6 +3844,11 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
               prev.hactive, prev.vactive, prev.refresh_hz);
         if (dcn321ProgramMode(prev, &meas, resChange, true)) {
             if (meas.pclk_khz) selMode = meas;
+            prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
+            for (auto &f : staged) f = {};
+            gpuDirect = 0;
+            (void)present(0, false);
+            setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
             dcn321GuardSet("idle");
         } else {
             dcn321RestoreFailed = true;
@@ -3829,7 +3864,6 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         dcn321CurModeIdx = index;
         selMode = meas;
         if (resChange) {
-            gpuDirect = 0;   // let RedNaviMTL re-establish direct scanout for the new resolution, avoiding a frozen screen if pitch/width changes
             selPitch = rn_navi33::modeset::pitchPixels(m.hactive);
             setProperty("fb-width", selMode.hactive, 32);
             setProperty("fb-height", selMode.vactive, 32);
@@ -3839,6 +3873,12 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         setProperty("fb-current-mode", static_cast<uint64_t>(index), 32);
         if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
         if (cursorHave) cursorProgram(true);
+        // Reset staged-flip state and return scanout to surface 0 so live refresh/resolution switches never stall flips.
+        prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
+        for (auto &f : staged) f = {};
+        gpuDirect = 0;
+        (void)present(0, false);
+        setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
         dcn321GuardSet("idle");
         dcn321PublishModeset(static_cast<uint32_t>(rn_navi33::modeset::Reason::Ok));
     }
@@ -3849,6 +3889,19 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
 // Opt-in DCN 3.2.1 DisplayPort probe (rednavi_dcn321_dp=1: VBIOS connector table + HPD + AUX DPCD/EDID;
 // rednavi_dcn321_dp=2: also tests DMUB transmitter + DP 1.4 SST link training and then turns the DP
 // transmitter back off, leaving the active HDMI pipe untouched).
+
+uint64_t RedNaviProbe::dcn321Pipe1AllocOff(uint64_t surfBytes, uint64_t bar0Len) {
+    const uint64_t p1Aligned = (surfBytes + 0xFFFFFull) & ~0xFFFFFull;
+    if (inheritPipe && dcn321FlipEnabled) {
+        const uint64_t afterP0 = kRNScanoutVramOff + 2ull * scanoutStride();
+        if (afterP0 + p1Aligned <= kRNCursorVramOff && afterP0 + surfBytes <= bar0Len)
+            return afterP0;
+        // Pipe 0 triple-buffer + Pipe 1 do not both fit below kRNCursorVramOff: keep Pipe 0 single-buffered so Pipe 1 never overlaps it.
+        dcn321FlipEnabled = false;
+        setProperty("inherit-flip", kOSBooleanFalse);
+    }
+    return kRNScanoutVramOff;
+}
 
 bool RedNaviProbe::dcn321BringUpSecondaryHdmi(uint32_t b1, uint32_t b2, uint32_t b3,
                                               uint8_t dig, uint8_t phy, uint8_t hpd, uint8_t ddc,
@@ -3890,8 +3943,9 @@ bool RedNaviProbe::dcn321BringUpSecondaryHdmi(uint32_t b1, uint32_t b2, uint32_t
 
     const uint8_t fe = (!dcn321Link.valid || dcn321Link.fe != dig) ? dig : ((dcn321Link.fe == 1u) ? 0u : 1u);
     const uint32_t pitchPx = rn_pitch_pixels(m.hactive);
-    const uint64_t surfOff = kRNScanoutVramOff;
     const uint64_t surfBytes = static_cast<uint64_t>(pitchPx) * 4ull * m.vactive;
+    IODeviceMemory *bar0Alloc = bar0Mem ? bar0Mem : pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    const uint64_t surfOff = dcn321Pipe1AllocOff(surfBytes, bar0Alloc ? static_cast<uint64_t>(bar0Alloc->getLength()) : 0ull);
     const bool useHubp = (mpArg >= 2u);
 
     uint32_t ok = 1u, step = 0u;
@@ -4400,8 +4454,9 @@ bool RedNaviProbe::dcn321BringUpSecondaryDp(uint32_t b1, uint32_t b2, uint32_t b
     // Use fe == dig (e.g. DIG_FE4 -> DIG_BE4) when free so FE and BE indices match dcn_replay.h cleanly.
     const uint8_t fe = (!dcn321Link.valid || dcn321Link.fe != dig) ? dig : ((dcn321Link.fe == 1u) ? 0u : 1u);
     const uint32_t pitchPx = rn_pitch_pixels(m.hactive);
-    const uint64_t surfOff = kRNScanoutVramOff;
     const uint64_t surfBytes = static_cast<uint64_t>(pitchPx) * 4ull * m.vactive;
+    IODeviceMemory *bar0Alloc = bar0Mem ? bar0Mem : pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    const uint64_t surfOff = dcn321Pipe1AllocOff(surfBytes, bar0Alloc ? static_cast<uint64_t>(bar0Alloc->getLength()) : 0ull);
     const bool useHubp = (mpArg >= 2u);
 
     uint32_t ok = 1u, step = 0u;
@@ -5685,9 +5740,47 @@ bool RedNaviProbe::flipLatched(uint32_t surface) {
 // after the flip instead (for its own latch) gave 30 transactions a second: WindowServer could not compose the next frame while the flip waited for the blank, and missed
 // every other one (2026-11-22). The shape is the reference driver's (NullMoth nvrm-accel.cpp, via the INTERMEDIARY session): a new transaction waits for the previous flip,
 // bounded to 1.25 refresh periods, re-checked in short sleeps. Unverified that the bound is right for modes other than 60 Hz.
+void RedNaviProbe::recordSurfHead(uint32_t id, uint32_t head) {
+    if (!id || head >= 4u || !modeLock) return;
+    // Fast path: most frames hit an already-recorded ring IOSurfaceID without taking modeLock.
+    for (uint32_t i = 0; i < kSurfHeadCap; i++) {
+        if (__atomic_load_n(&surfHeadIds[i], __ATOMIC_ACQUIRE) == id &&
+            __atomic_load_n(&surfHeadVals[i], __ATOMIC_RELAXED) == static_cast<uint8_t>(head))
+            return;
+    }
+    IOLockLock(modeLock);
+    for (uint32_t i = 0; i < kSurfHeadCap; i++) {
+        if (surfHeadIds[i] == id) {
+            __atomic_store_n(&surfHeadVals[i], static_cast<uint8_t>(head), __ATOMIC_RELEASE);
+            IOLockUnlock(modeLock);
+            return;
+        }
+    }
+    const uint32_t slot = surfHeadNext++ % kSurfHeadCap;
+    __atomic_store_n(&surfHeadVals[slot], static_cast<uint8_t>(head), __ATOMIC_RELAXED);
+    __atomic_store_n(&surfHeadIds[slot], id, __ATOMIC_RELEASE);
+    IOLockUnlock(modeLock);
+}
+
+bool RedNaviProbe::lookupSurfHead(uint32_t id, uint32_t *headOut) {
+    if (!id || !headOut || !modeLock) return false;
+    IOLockLock(modeLock);
+    bool found = false;
+    for (uint32_t i = 0; i < kSurfHeadCap; i++) {
+        if (surfHeadIds[i] == id) {
+            *headOut = surfHeadVals[i];
+            found = true;
+            break;
+        }
+    }
+    IOLockUnlock(modeLock);
+    return found;
+}
+
 IOReturn RedNaviProbe::presentStaged(uint32_t id) {
     if (!modeLock || !fbReady || liveSwitch || !id) return kIOReturnNotReady;
-    if (inheritPipe) return kIOReturnSuccess;
+    recordSurfHead(id, 0u);
+    if (inheritPipe && !dcn321FlipEnabled) return kIOReturnSuccess;
     {
         StageLock guard(modeLock);
         if (stagedQuarantine) return kIOReturnSuccess;
@@ -5750,6 +5843,10 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+    if (name && name->isEqualTo("rednavi-record-surface")) {
+        recordSurfHead(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+        return kIOReturnSuccess;
+    }
     if (name && name->isEqualTo("rednavi-gpu-present")) return presentStaged(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-gpu-frames")) { if (p1) *static_cast<uint32_t *>(p1) = gpuDirect; return kIOReturnSuccess; }
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
@@ -6711,12 +6808,16 @@ public:
                     rc = kIOReturnSuccess;
                     break;
                 }
-                if ((in->surface & 0xFFFE0000u) == 0xFFFC0000u || in->surface == RN_PRESENT_LEASE || (in->surface & ~0xFFu) == RN_PRESENT_COMMIT) {
+                if ((in->surface & 0xFFFE0000u) == 0xFFFC0000u || in->surface == RN_PRESENT_LEASE || in->surface == RN_PRESENT_QUERY_HEAD || (in->surface & ~0xFFu) == RN_PRESENT_COMMIT) {
                     rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
                     if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_LO) { stageIdLo = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
                     else if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_HI) { stageIdHi = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
-                    else if (in->surface == RN_PRESENT_LEASE) {
+                    else if (in->surface == RN_PRESENT_QUERY_HEAD) {
+                        uint32_t hd = 0;
+                        if (gpuOwner->lookupSurfHead((stageIdHi << 16) | stageIdLo, &hd)) { o->status = hd; rc = kIOReturnSuccess; }
+                        else rc = kIOReturnNotFound;
+                    } else if (in->surface == RN_PRESENT_LEASE) {
                         uint32_t sf = 0;
                         rc = gpuOwner->leaseStaged((stageIdHi << 16) | stageIdLo, &sf);
                         if (rc == kIOReturnSuccess) o->status = sf;
@@ -7318,8 +7419,12 @@ uint64_t RedNaviProbe::scanoutStride() const {
     return ((static_cast<uint64_t>(selPitch) * 4 * selMode.vactive) + 0xFFFFFull) & ~0xFFFFFull;
 }
 uint32_t RedNaviProbe::scanoutSurfaces() const {
-    if (inheritPipe) return 1;
-    const uint64_t n = 0x02200000ull / scanoutStride();
+    if (inheritPipe && !dcn321FlipEnabled) return 1;
+    const uint64_t limit = (dcn321Pipe1Active && dcn321Pipe1ScanoutOff > kRNScanoutVramOff)
+                               ? (dcn321Pipe1ScanoutOff - kRNScanoutVramOff)
+                               : (kRNCursorVramOff - kRNScanoutVramOff);
+    const uint64_t n = limit / scanoutStride();
+    if (inheritPipe) return n >= 2 ? 3 : static_cast<uint32_t>(1 + n);
     return n > 3 ? 3 : static_cast<uint32_t>(n);
 }
 
@@ -7328,7 +7433,7 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
 // (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
 int RedNaviProbe::present(uint32_t surface, bool wait) {
     uint32_t b2 = 0;
-    if (inheritPipe) return fbReady && surface == 0 ? 0 : -EINVAL;     // the GOP's pipe scans out surface 0 and nothing else; it is not written
+    if (inheritPipe && !dcn321FlipEnabled) return fbReady && surface == 0 ? 0 : -EINVAL;
     if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
     const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4, earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
@@ -7337,6 +7442,10 @@ int RedNaviProbe::present(uint32_t surface, bool wait) {
     wr(addr, static_cast<uint32_t>(mc));
     if (surface != frontSurface) prevFront = frontSurface;
     frontSurface = surface;
+    if (inheritPipe && dcn321FlipEnabled) {
+        const uint32_t fc = ++inheritFlipCount;
+        if (fc == 1u || !(fc & 63u)) setProperty("inherit-flip-count", fc, 32);
+    }
     if (!wait) return 0;
     for (int i = 0; i < 5000; i++) {                                         // up to 50 ms: three frames at 60 Hz
         if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && (rd(earliestHi) & 0xffffu) == static_cast<uint32_t>((mc >> 32) & 0xffffu)) return 0;
