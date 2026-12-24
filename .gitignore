@@ -12,3 +12,6 @@ RedNavi/gc_*.h
 rn_test_x86
 mesa-bridge/bridge_test
 __pycache__/
+
+# Local downloaded AMD firmware blobs (never commit)
+fw/
