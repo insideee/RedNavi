@@ -6629,7 +6629,7 @@ public:
                 o->vmid = static_cast<uint32_t>(space);          // the address space; the VMID changes from submit to submit
                 o->va_map_limit = kMaxMaps;
                 o->gfx_queue = gpuOwner->gfxQueueOk ? 1 : 0;
-                if (gpuOwner->fbReady) { o->fb_width = gpuOwner->gopScaled ? gpuOwner->gopFbWidth : gpuOwner->selMode.hactive; o->fb_height = gpuOwner->gopScaled ? gpuOwner->gopFbHeight : gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; const bool sameResDual = gpuOwner->dcn321Pipe1Active && o->fb_width == gpuOwner->dcn321Pipe1Mode.hactive && o->fb_height == gpuOwner->dcn321Pipe1Mode.vactive; o->fb_surfaces = sameResDual ? 0u : gpuOwner->scanoutSurfaces(); }
+                if (gpuOwner->fbReady) { o->fb_width = gpuOwner->gopScaled ? gpuOwner->gopFbWidth : gpuOwner->selMode.hactive; o->fb_height = gpuOwner->gopScaled ? gpuOwner->gopFbHeight : gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
                 o->vram_vis_bytes = gpuOwner->visPool.totalPages * 4096; o->vram_vis_free = gpuOwner->visPool.freePages * 4096;
                 rc = kIOReturnSuccess;
