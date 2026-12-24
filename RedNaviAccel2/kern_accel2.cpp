@@ -39,6 +39,7 @@
 #include <kern/clock.h>
 #include <stdarg.h>
 #include "../RedNavi/display_policy_io.h"
+#include "../RedNavi/navi33_multipipe.h"
 #include "accel_abi.h"
 
 static_assert(sizeof(IOGraphicsAccelerator2) == 3544, "the family class is 3544 bytes in the registry (docs/M6_ACCEL_ABI.md)");
@@ -50,11 +51,17 @@ static uint32_t gStage;
 static IOService *gProv;
 class RedNaviAccel2;
 static class RedNaviDisplayMachine *gMachine;   // the display machine the family was given, for the power-on notification
-static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, retained, for found_framebuffer
+static constexpr uint32_t kRNMaxPipes = rn_navi33::multipipe::kMaxPipes;
+static IOFramebuffer *gFb;    // primary framebuffer (gFbs[0]), retained
+static IOFramebuffer *gFbs[kRNMaxPipes];
+static uint32_t gFbCount;
+static uint32_t gExpectedHeads = 1;
 static IOLock *gUpLock;
 static bool gStarted, gUpDone, gRegistered, gBusyHeld;   // start() finished / the bring-up was scheduled / service registered / provider busy held
+static bool gControlAttached, gControlFallbackScheduled;
 static rn_display::BringupMode gBringupMode {rn_display::BringupMode::Legacy};
 static bool gOrderedPipeCreated;
+static uint32_t gOrderedPipesCreated;
 static rn_accel::PresentationCounters gPresCounters;
 static inline bool rnOrderedInherit() { return gBringupMode == rn_display::BringupMode::OrderedInherit; }
 static void rnMaybeBringUp();
@@ -465,11 +472,17 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         if (!out || !outSize || *outSize != sizeof(RNGpuCaps)) return kIOReturnBadArgument;
         RNGpuCaps *c = reinterpret_cast<RNGpuCaps *>(out);
         memset(c, 0, sizeof(*c));
-        c->portMask = 1ULL << 1;                       // one head, port bit 1 (a head i has bit 1 + i)
-        c->count[0] = c->count[1] = c->count[2] = c->count[3] = 1;
-        c->maxFramebuffers = 1;
+        uint64_t fbPtrs[kRNMaxPipes] {};
+        const uint32_t cnt = gFbCount <= kRNMaxPipes ? gFbCount : kRNMaxPipes;
+        for (uint32_t i = 0; i < cnt; i++) fbPtrs[i] = reinterpret_cast<uint64_t>(gFbs[i]);
+        const auto caps = rn_navi33::multipipe::buildAgdcCaps(fbPtrs, cnt);
+        c->portMask = caps.portMask;
+        for (int i = 0; i < 4; i++) c->count[i] = caps.count[i];
+        c->maxFramebuffers = caps.maxFramebuffers;
         c->pci = reinterpret_cast<uint64_t>(gControlPCI);
-        c->framebuffer[0] = reinterpret_cast<uint64_t>(gFb);
+        for (uint32_t i = 0; i < caps.maxFramebuffers && i < 20; i++) c->framebuffer[i] = caps.framebuffers[i];
+        rnNote("0x980 answered: heads=%u portMask=0x%llx fb0=%p fb1=%p", c->maxFramebuffers, c->portMask,
+               (void *)(cnt > 0 ? gFbs[0] : nullptr), (void *)(cnt > 1 ? gFbs[1] : nullptr));
         return kIOReturnSuccess;
     }
     // Command 0x921 (link configuration of one head) and 0x711 (extended capability, type 0x10 = plane scaler): both are what CoreDisplay's display-pipe set-up reads before it builds the
@@ -481,8 +494,8 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         if (out != in) memcpy(out, in, want);
         uint8_t *o = reinterpret_cast<uint8_t *>(out);
         uint32_t idx = *reinterpret_cast<uint32_t *>(o);
-        if (idx >= 1) return kIOReturnBadArgument;
-        IOService *prov = gFb ? gFb->getProvider() : nullptr;
+        if (idx >= gFbCount || idx >= kRNMaxPipes || !gFbs[idx]) return kIOReturnBadArgument;
+        IOService *prov = gFbs[idx]->getProvider();
         OSObject *tdObj = prov ? prov->copyProperty("fb-timing") : nullptr;
         OSData *td = OSDynamicCast(OSData, tdObj);
         if (!td || td->getLength() != sizeof(RNModeTiming)) { if (tdObj) tdObj->release(); return kIOReturnNotFound; }
@@ -533,12 +546,22 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
 }
 // Attach the control object to the PCI device now that the framebuffer exists (the answer to command 0x980 lists it). Thread context.
 static void attachGraphicsControl() {
-    if (!gFb || !gProv) { rnNote("graphics control: no framebuffer yet (%p) or no PCI device (%p): not attached", (void *)gFb, (void *)gProv); return; }
+    if (gUpLock) {
+        IOLockLock(gUpLock);
+        if (gControlAttached) { IOLockUnlock(gUpLock); return; }
+        gControlAttached = true;
+        IOLockUnlock(gUpLock);
+    }
+    if (!gFb || !gProv) {
+        if (gUpLock) { IOLockLock(gUpLock); gControlAttached = false; IOLockUnlock(gUpLock); }
+        rnNote("graphics control: no framebuffer yet (%p) or no PCI device (%p): not attached", (void *)gFb, (void *)gProv);
+        return;
+    }
     RedNaviGraphicsControl *g = OSTypeAlloc(RedNaviGraphicsControl);
     if (!g) { rnNote("graphics control: no memory"); return; }
     gControlPCI = gProv;
     bool ok = g->init(nullptr) && g->attach(gProv) && g->start(gProv);
-    rnNote("graphics control %p: init/attach/start -> %d", (void *)g, ok);
+    rnNote("graphics control %p: init/attach/start -> %d (heads=%u/%u)", (void *)g, ok, gFbCount, gExpectedHeads);
     if (!ok) { g->detach(gProv); g->release(); }
 }
 
@@ -560,8 +583,30 @@ public:
 static_assert(sizeof(RedNaviDisplayPipe) == 792, "IOAccelDisplayPipe is 792 bytes in the registry");
 OSDefineMetaClassAndStructors(RedNaviDisplayPipe, IOAccelDisplayPipe)
 void RedNaviDisplayPipe::rnPadP0() {} void RedNaviDisplayPipe::rnPadP1() {} void RedNaviDisplayPipe::rnPadP2() {} void RedNaviDisplayPipe::rnPadP3() {}
+struct RNPipeSlot {
+    RedNaviDisplayPipe *pipe;
+    IOFramebuffer *fb;
+    unsigned int pipeIndex;
+};
+static RNPipeSlot gPipeSlots[kRNMaxPipes];
+
+static const RNPipeSlot *slotForPipe(const RedNaviDisplayPipe *p) {
+    for (uint32_t i = 0; i < kRNMaxPipes; i++) {
+        if (gPipeSlots[i].pipe == p) return &gPipeSlots[i];
+    }
+    return nullptr;
+}
+
 bool RedNaviDisplayPipe::init(IOGraphicsAccelerator2 *accel, IOAccelDisplayMachine *machine, IOFramebuffer *fb, unsigned int index) {
     bool ok = IOAccelDisplayPipe::init(accel, machine, fb, index);
+    if (ok) {
+        int slot = -1;
+        for (uint32_t i = 0; i < kRNMaxPipes; i++) {
+            if (gPipeSlots[i].pipe == this) { slot = static_cast<int>(i); break; }
+            if (slot < 0 && gPipeSlots[i].pipe == nullptr) slot = static_cast<int>(i);
+        }
+        if (slot >= 0) gPipeSlots[slot] = {this, fb, index};
+    }
     rnNote("RedNaviDisplayPipe::init(%p, %p, %p, %u) -> %d", (void *)accel, (void *)machine, (void *)fb, index, ok);
     return ok;
 }
@@ -574,10 +619,13 @@ static bool provNumber(IOService *prov, const char *key, uint64_t *out) {
 long RedNaviDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res) {
     uint32_t nores = 0;
     PE_parse_boot_argn("rednavi_accel2_pipe_nores", &nores, sizeof(nores));
-    rnNote("RedNaviDisplayPipe::initFramebufferResource(%u, %p), %s", index, (void *)res, nores ? "no resource registered" : "scanout memory");
+    const RNPipeSlot *ps = slotForPipe(this);
+    IOFramebuffer *fb = (ps && ps->fb) ? ps->fb : (index < gFbCount ? gFbs[index] : gFb);
+    rnNote("RedNaviDisplayPipe::initFramebufferResource(%u, %p) fb=%p pipeIdx=%u, %s",
+           index, (void *)res, (void *)fb, ps ? ps->pipeIndex : index, nores ? "no resource registered" : "scanout memory");
     if (nores) return 0;
-    // The scanout the probe published (physical address, pitch and height of the live mode) is read from the framebuffer's provider.
-    IOService *prov = gFb ? gFb->getProvider() : nullptr;
+    // The scanout the probe published (physical address, pitch and height of the live mode) is read from this pipe's framebuffer provider.
+    IOService *prov = fb ? fb->getProvider() : nullptr;
     uint64_t phys = 0, pitch = 0, height = 0;
     if (!provNumber(prov, "fb-scanout-phys", &phys) || !provNumber(prov, "fb-pitch", &pitch) || !provNumber(prov, "fb-height", &height) || !phys || !pitch || !height) {
         rnNote("initFramebufferResource: no usable scanout (phys %llx, pitch %llu, height %llu): NULL", phys, pitch, height);
@@ -612,28 +660,38 @@ long RedNaviDisplayPipe::destroyFramebufferResource(unsigned int index, IOAccelR
 // Transactions. A transaction is what WindowServer composes for one display refresh. The family's own performTransaction answers kIOReturnUnsupported (0xe00002c7), which leaves
 // the screen undrawn. This one copies plane 0, layer 0 into the scanout surface, synchronously, so the transaction is complete when it returns. Unverified on hardware: which of the
 // surface and the resource WindowServer hands over, and in which format; the log says (first calls, then one in 600).
+struct RNPipeMap {
+    IOMemoryMap *map;
+    uint64_t phys;
+    uint64_t bytes;
+};
 static IOLock *gXferLock;
-static IOMemoryMap *gScanMap;
-static uint64_t gScanMapPhys, gScanMapBytes;
+static RNPipeMap gPipeMaps[kRNMaxPipes];
 static uint32_t gXferCount;
-static uint8_t *scanoutCPU(uint64_t phys, uint64_t bytes) {    // caller holds gXferLock
-    if (gScanMap && (gScanMapPhys != phys || gScanMapBytes != bytes)) { gScanMap->release(); gScanMap = nullptr; }
-    if (!gScanMap) {
+static uint32_t gPipeXferCount[kRNMaxPipes];
+static uint8_t *scanoutCPU(uint32_t pipeIdx, uint64_t phys, uint64_t bytes) {    // caller holds gXferLock
+    if (pipeIdx >= kRNMaxPipes) pipeIdx = 0;
+    RNPipeMap &pm = gPipeMaps[pipeIdx];
+    if (pm.map && (pm.phys != phys || pm.bytes != bytes)) { pm.map->release(); pm.map = nullptr; }
+    if (!pm.map) {
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, bytes, kIODirectionInOut);
         if (!md) return nullptr;
-        gScanMap = md->map(kIOMapWriteCombineCache);
+        pm.map = md->map(kIOMapWriteCombineCache);
         md->release();
-        gScanMapPhys = phys; gScanMapBytes = bytes;
+        pm.phys = phys; pm.bytes = bytes;
     }
-    return gScanMap ? reinterpret_cast<uint8_t *>(gScanMap->getVirtualAddress()) : nullptr;
+    return pm.map ? reinterpret_cast<uint8_t *>(pm.map->getVirtualAddress()) : nullptr;
 }
 long RedNaviDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *) { return 0; }
 bool RedNaviDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *) { return true; }
 long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) {
+    const RNPipeSlot *ps0 = slotForPipe(this);
+    const uint32_t pIdxLog = (ps0 && ps0->pipeIndex < kRNMaxPipes) ? ps0->pipeIndex : 0u;
     uint32_t n = ++gXferCount;
-    bool say = n <= 6 || n % 600 == 0;
+    uint32_t pn = ++gPipeXferCount[pIdxLog];
+    bool say = pn <= 6 || pn % 600 == 0;
     void *surfP = tx->getPlaneIOSurface(0, 0), *resP = tx->getPlaneResource(0, 0);
-    if (say) rnNote("performTransaction #%u: tx %p, plane(0,0) surface %p, resource %p", n, (void *)tx, surfP, resP);
+    if (say) rnNote("performTransaction[pipe %u] #%u (total #%u): tx %p, plane(0,0) surface %p, resource %p", pIdxLog, pn, n, (void *)tx, surfP, resP);
     if (!rnOrderedInherit() && n <= 3) {   // measurement: where WindowServer puts the planes (the transaction keeps a table of 112-byte plane records at +56)
         rnNote("  tx id %u, dirty bits %x, options %x", tx->getTransactionID(), tx->getTransactionDirtyBits(), tx->getTransactionOptions());
         rnDumpWords("  tx", tx, 0x60);
@@ -644,7 +702,10 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     if (!surfP) return 0;                                   // nothing to show on plane 0 (or a resource source, not handled yet)
     IOSurface *surf = static_cast<IOSurface *>(surfP);
-    IOService *prov = gFb ? gFb->getProvider() : nullptr;
+    const RNPipeSlot *ps = slotForPipe(this);
+    IOFramebuffer *fb = (ps && ps->fb) ? ps->fb : gFb;
+    const uint32_t pipeIdx = ps ? ps->pipeIndex : 0u;
+    IOService *prov = fb ? fb->getProvider() : nullptr;
     {   // The Metal plug-in renders CoreDisplay's passes on the card and copies each finished frame into the scanout itself (RN_PRESENT_FRAME_DONE): then the surface is not read here.
         static const OSSymbol *framesSym;
         if (!framesSym) framesSym = OSSymbol::withCString("rednavi-gpu-frames");
@@ -668,8 +729,9 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
-    if (fmt != 0x42475241 || sw != width || sh != height || sp < sw * 4 || sp % 4) {
-        if (say) rnNote("  surface does not match the scanout (BGRA, same size): not copied");
+    const bool fmtOk = (fmt == 0x42475241u || fmt == 0x6c313072u || fmt == 0x5231306bu || fmt == 0x52474241u);
+    if (!fmtOk || sw != width || sh != height || sp < sw * 4 || sp % 4) {
+        if (say) rnNote("  surface does not match the scanout (fmt 0x%08x, %ux%u vs %llux%llu): not copied", fmt, sw, sh, width, height);
         if (rnOrderedInherit() && gSelf) gSelf->setProperty("display-tx-skipped-count", gPresCounters.recordTx(false), 32);
         return 0;
     }
@@ -683,14 +745,43 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     uint64_t copyStart = 0, copyEnd = 0;
     if (rnOrderedInherit()) clock_get_uptime(&copyStart);
     IOLockLock(gXferLock);
-    uint8_t *dst = scanoutCPU(phys, pitch * height);
+    uint8_t *dst = scanoutCPU(pipeIdx, phys, pitch * height);
     IOReturn pr = md->prepare();
     IOMemoryMap *src = pr == kIOReturnSuccess ? md->map(kIOMapReadOnly) : nullptr;
     const bool copied = dst && src;
     if (copied) {
         const uint8_t *sb = reinterpret_cast<const uint8_t *>(src->getVirtualAddress());
-        size_t row = sp < pitch ? sp : pitch;
-        for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, sb + y * sp, row);
+        if (fmt == 0x42475241u) {
+            size_t row = sp < pitch ? sp : pitch;
+            for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, sb + y * sp, row);
+        } else if (fmt == 0x6c313072u) { // 'l10r' BGR10A2Unorm -> XRGB8888
+            for (uint64_t y = 0; y < height; y++) {
+                const uint32_t *srow = reinterpret_cast<const uint32_t *>(sb + y * sp);
+                uint32_t *drow = reinterpret_cast<uint32_t *>(dst + y * pitch);
+                for (uint64_t x = 0; x < width; x++) {
+                    const uint32_t px = srow[x];
+                    drow[x] = 0xff000000u | (((px >> 22) & 0xffu) << 16) | (((px >> 12) & 0xffu) << 8) | ((px >> 2) & 0xffu);
+                }
+            }
+        } else if (fmt == 0x5231306bu) { // 'R10k' RGB10A2Unorm -> XRGB8888
+            for (uint64_t y = 0; y < height; y++) {
+                const uint32_t *srow = reinterpret_cast<const uint32_t *>(sb + y * sp);
+                uint32_t *drow = reinterpret_cast<uint32_t *>(dst + y * pitch);
+                for (uint64_t x = 0; x < width; x++) {
+                    const uint32_t px = srow[x];
+                    drow[x] = 0xff000000u | (((px >> 2) & 0xffu) << 16) | (((px >> 12) & 0xffu) << 8) | ((px >> 22) & 0xffu);
+                }
+            }
+        } else { // 'RGBA' RGBA8Unorm -> XRGB8888
+            for (uint64_t y = 0; y < height; y++) {
+                const uint32_t *srow = reinterpret_cast<const uint32_t *>(sb + y * sp);
+                uint32_t *drow = reinterpret_cast<uint32_t *>(dst + y * pitch);
+                for (uint64_t x = 0; x < width; x++) {
+                    const uint32_t px = srow[x];
+                    drow[x] = 0xff000000u | ((px & 0xffu) << 16) | (px & 0x0000ff00u) | ((px >> 16) & 0xffu);
+                }
+            }
+        }
         __sync_synchronize();   // the scanout mapping is write-combined: the stores must have left the CPU before the display engine is let at them
         if (say && !rnOrderedInherit()) {   // a sample of the surface that was copied: how many of 4096 spread pixels are not black (alpha ignored), and a few values
             unsigned nz = 0; uint32_t v0 = 0, v1 = 0, v2 = 0;
@@ -847,6 +938,12 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
             }
             return nullptr;
         }
+        uint32_t heads = 1u;
+        if (rn_display::propU32(probeSvc, "fb-head-count", &heads) && heads >= 1u) {
+            gExpectedHeads = heads > kRNMaxPipes ? kRNMaxPipes : heads;
+        } else {
+            gExpectedHeads = 1u;
+        }
         gBringupMode = rn_display::orderedInheritStart(probeSvc, arg)
                            ? rn_display::BringupMode::OrderedInherit
                            : rn_display::BringupMode::Legacy;
@@ -994,17 +1091,46 @@ static void rnMaybeBringUp() {
     if (!gUpLock) return;
     if (rnOrderedInherit()) {
         // The family already sends mode changes for an inherited fixed pipe.
+        bool attachNow = false;
+        bool scheduleFallback = false;
         IOLockLock(gUpLock);
-        const bool attach = gStarted && gOrderedPipeCreated && !gUpDone;
-        if (attach) gUpDone = true;
+        if (gStarted && gOrderedPipeCreated && !gUpDone) {
+            if (gOrderedPipesCreated >= gExpectedHeads) {
+                gUpDone = true;
+                attachNow = true;
+            } else if (!gControlFallbackScheduled) {
+                gControlFallbackScheduled = true;
+                scheduleFallback = true;
+            }
+        }
         IOLockUnlock(gUpLock);
-        if (!attach) return;
-        thread_call_t call = thread_call_allocate([](thread_call_param_t, thread_call_param_t token) {
-            attachGraphicsControl();
-            thread_call_free(static_cast<thread_call_t>(token));
-        }, nullptr);
-        if (call) thread_call_enter1(call, call);
-        else rnNote("ordered inherit graphics control allocation failed");
+        if (attachNow) {
+            thread_call_t call = thread_call_allocate([](thread_call_param_t, thread_call_param_t token) {
+                attachGraphicsControl();
+                thread_call_free(static_cast<thread_call_t>(token));
+            }, nullptr);
+            if (call) thread_call_enter1(call, call);
+            else rnNote("ordered inherit graphics control allocation failed");
+        } else if (scheduleFallback) {
+            rnNote("ordered-inherit: %u/%u display pipes created; waiting up to 1500 ms for secondary head before AGDC attach",
+                   gOrderedPipesCreated, gExpectedHeads);
+            thread_call_t fbCall = thread_call_allocate([](thread_call_param_t, thread_call_param_t token) {
+                bool doAttach = false;
+                IOLockLock(gUpLock);
+                if (!gUpDone) { gUpDone = true; doAttach = true; }
+                IOLockUnlock(gUpLock);
+                if (doAttach) {
+                    rnNote("ordered-inherit: AGDC fallback timer fired (%u/%u heads)", gFbCount, gExpectedHeads);
+                    attachGraphicsControl();
+                }
+                thread_call_free(static_cast<thread_call_t>(token));
+            }, nullptr);
+            if (fbCall) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(1500, NSEC_PER_MSEC, &dl);
+                thread_call_enter1_delayed(fbCall, fbCall, dl);
+            }
+        }
         return;
     }
     IOLockLock(gUpLock);
@@ -1279,15 +1405,31 @@ void *RedNaviAccel2::newDisplayPipe() {
 }
 void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
     rnNote("createDisplayPipe(%p %s, %u)", (void *)fb, fb ? fb->getName() : "-", index);
-    if (fb && !gFb && fb->metaCast("AMDRedNaviFB")) { fb->retain(); gFb = fb; }
+    bool isOurs = (fb && fb->metaCast("AMDRedNaviFB"));
+    if (isOurs && index < kRNMaxPipes) {
+        if (gFbs[index] != fb) {
+            if (gFbs[index]) gFbs[index]->release();
+            fb->retain();
+            gFbs[index] = fb;
+        }
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < kRNMaxPipes; i++) if (gFbs[i]) cnt = i + 1;
+        gFbCount = cnt;
+        if (gFbs[0]) gFb = gFbs[0];
+        else if (!gFb) gFb = fb;
+    }
     void *r = IOGraphicsAccelerator2::createDisplayPipe(fb, index);
-    rnNote("createDisplayPipe -> %p", r);
+    rnNote("createDisplayPipe -> %p (idx=%u gFbCount=%u/%u)", r, index, gFbCount, gExpectedHeads);
     if (rnOrderedInherit()) {
-        if (r && fb && fb == gFb && index == 0) {
+        if (r && isOurs) {
             IOLockLock(gUpLock);
             gOrderedPipeCreated = true;
+            uint32_t nonNull = 0;
+            for (uint32_t i = 0; i < kRNMaxPipes; i++) if (gFbs[i]) nonNull++;
+            if (gOrderedPipesCreated < nonNull) gOrderedPipesCreated = nonNull;
             IOLockUnlock(gUpLock);
             setProperty("display-pipe-created", kOSBooleanTrue);
+            setProperty("display-pipe-count", static_cast<uint64_t>(gOrderedPipesCreated), 32);
             rnMaybeBringUp();
         }
         return r;
@@ -1385,9 +1527,12 @@ void RedNaviAccel2::populateAccelConfig(IOAccelConfig *cfg) {
             true, rn_accel::findAbiProfile(version_major, version_minor),
             reinterpret_cast<uint8_t *>(static_cast<IOGraphicsAccelerator2 *>(this)),
             sizeof(IOGraphicsAccelerator2), reinterpret_cast<uint8_t *>(cfg));
+        if (cfg && st == rn_accel::AbiStatus::Ok) {
+            *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(cfg) + 0x28) = kRNMaxPipes;
+        }
         setProperty("display-native-client", st == rn_accel::AbiStatus::Ok ? kOSBooleanTrue : kOSBooleanFalse);
         setProperty("display-abi-status", rn_accel::abiStatusName(st));
-        rnNote("ordered-inherit native display client: %s", rn_accel::abiStatusName(st));
+        rnNote("ordered-inherit native display client: %s (maxPipes=%u)", rn_accel::abiStatusName(st), kRNMaxPipes);
         return;
     }
     // The structure's size is unknown; 64 bytes is a read that stays inside any plausible one, to see whether the family pre-fills it.
@@ -1398,7 +1543,7 @@ void RedNaviAccel2::populateAccelConfig(IOAccelConfig *cfg) {
         uint8_t *c = reinterpret_cast<uint8_t *>(cfg);
         *reinterpret_cast<uint32_t *>(c + 0x0c) = 15;
         *reinterpret_cast<uint32_t *>(c + 0x18) = 8;
-        *reinterpret_cast<uint32_t *>(c + 0x28) = 1;
+        *reinterpret_cast<uint32_t *>(c + 0x28) = kRNMaxPipes;
         *reinterpret_cast<uint32_t *>(c + 0x30) = 0x40004000;
         *reinterpret_cast<uint32_t *>(c + 0x34) = 0x8000;
         *reinterpret_cast<uint32_t *>(c + 0x38) = 0x8000;

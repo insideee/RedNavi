@@ -44,6 +44,8 @@ class AMDRedNaviFB : public IOFramebuffer {
     OSDeclareDefaultStructors(AMDRedNaviFB)
 
     uint64_t scanoutPhys {0};          // CPU physical address of the surface (BAR0 + offset)
+    uint32_t headIndex {0};
+    uint32_t notifyTicks {0};
     uint32_t fbWidth {1920}, fbHeight {1080}, fbPitch {7680}, fbRefresh {60};   // the mode on the wire
 
     struct ModeEntry { uint32_t w, h, refresh, probeIndex; };
@@ -138,7 +140,7 @@ class AMDRedNaviFB : public IOFramebuffer {
             OSObject *o;
             while ((o = it->getNextObject())) {
                 IOService *fb = OSDynamicCast(IOService, o);
-                if (!fb || fb == this || fb->getProvider() != pci) continue;
+                if (!fb || fb == this || fb->metaCast("AMDRedNaviFB") || fb->getProvider() != pci) continue;
                 fbs++;
                 OSIterator *kids = fb->getChildIterator(gIOServicePlane);
                 if (!kids) continue;
@@ -304,6 +306,7 @@ public:
             return false;
         }
         uint64_t v;
+        if (readNumber(provider, "head-index", &v)) headIndex = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-width", &v)) fbWidth = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-height", &v)) fbHeight = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-pitch", &v)) fbPitch = static_cast<uint32_t>(v);
@@ -337,23 +340,28 @@ public:
         if (OSData *mt = OSDynamicCast(OSData, mtProp))
             hasModeTimings = (mt->getLength() >= sizeof(rn_mode));
         if (mtProp) mtProp->release();
-        removeBootFramebuffer(provider);
-        {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (a real AppleIntelFramebuffer has 0 here for its first display; 0xffff for an offline one): without it WindowServer logs
-            // "Unable to find display pipe for IOFB service" and its Metal compositor has no destination for the display ("Unsupported sw composite destination").
-            const uint32_t pipe = 0;
+        if (headIndex == 0) removeBootFramebuffer(provider);
+        else ghostGone = true;
+        {   // CoreDisplay maps each framebuffer to its GPU display pipe index (0 for primary, 1 for secondary).
+            const uint32_t pipe = headIndex;
             OSData *pd = OSData::withBytes(&pipe, sizeof(pipe));
             if (pd) { setProperty("AAPL,DisplayPipe", pd); pd->release(); }
         }
-        {   // A real framebuffer names the controller it depends on and its head: AppleIntelFramebuffer@0..2 all have the registry ID of one AppleIntelFramebufferController as IOFBDependentID and
-            // 0, 1, 2 as IOFBDependentIndex (dev Mac, 2026-11-07). Here the object above is the probe. Boot-arg rednavi_fb_dependent=1.
-            uint32_t dep = 0;
-            PE_parse_boot_argn("rednavi_fb_dependent", &dep, sizeof(dep));
-            if (provider) {    // always, like the reference driver (rednavi_fb_dependent and bit 2 are no longer needed)
-                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(0), 32);
-                OSNumber *dn = OSNumber::withNumber(provider->getRegistryEntryID(), 64);
+        {   // All heads share the controller's registry ID as IOFBDependentID, differentiated by IOFBDependentIndex = headIndex.
+            if (provider) {
+                uint64_t depId = provider->getRegistryEntryID();
+                readNumber(provider, "controller-registry-id", &depId);
+                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(headIndex), 32);
+                OSNumber *dn = OSNumber::withNumber(depId, 64);
                 if (di) { setProperty("IOFBDependentIndex", di); di->release(); }
                 if (dn) { setProperty("IOFBDependentID", dn); dn->release(); }
             }
+        }
+        {   // Publish EDID directly on the framebuffer node too when present.
+            OSObject *eo = provider ? provider->copyProperty("fb-edid") : nullptr;
+            if (!eo && provider) eo = provider->copyProperty("edid");
+            if (OSData *ed = OSDynamicCast(OSData, eo)) setProperty("IODisplayEDID", ed);
+            if (eo) eo->release();
         }
         if (!IOFramebuffer::start(provider)) return false;
         if (pmregOn()) {
@@ -369,6 +377,28 @@ public:
         }
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
         if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
+        if (headIndex > 0 && provider) {
+            thread_call_t pc = thread_call_allocate([](thread_call_param_t inst, thread_call_param_t tok) {
+                AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(inst);
+                if (!self->getProperty("IOAccelTypes")) {
+                    IOService *prov = self->getProvider();
+                    IOService *pci = prov ? prov->getProvider() : nullptr;
+                    if (IOService *accel = pci ? rn_display::findSiblingService(pci, "RedNaviAccel2") : nullptr) {
+                        IOLog("RedNaviFB[head %u]: requesting RedNaviAccel2 probe for secondary display pipe\n", self->headIndex);
+                        accel->requestProbe(1);
+                        accel->release();
+                    }
+                }
+                thread_call_free(static_cast<thread_call_t>(tok));
+                self->release();
+            }, this);
+            if (pc) {
+                retain();
+                uint64_t dl = 0;
+                clock_interval_to_deadline(50, NSEC_PER_MSEC, &dl);
+                thread_call_enter1_delayed(pc, pc, dl);
+            }
+        }
         return true;
     }
 
@@ -498,6 +528,7 @@ public:
     }
     // Hardware cursor: the probe publishes cursor-hw when it mapped the cursor image; boot-arg rednavi_hwcursor=0 turns it off.
     bool hwCursor() {
+        if (headIndex != 0) return false;
         static uint32_t on = 1, read;
         if (!read) { read = 1; uint32_t v; if (PE_parse_boot_argn("rednavi_hwcursor", &v, sizeof(v))) on = v != 0; }
         IOService *probe = getProvider();
@@ -595,13 +626,21 @@ public:
     }
 
     // The EDID the probe read through AUX is a property of the probe node ("edid", 128-byte blocks).
+    OSData *providerEdid() const {
+        IOService *p = getProvider();
+        if (!p) return nullptr;
+        OSData *e = OSDynamicCast(OSData, p->getProperty("fb-edid"));
+        if (!e) e = OSDynamicCast(OSData, p->getProperty("edid"));
+        return e;
+    }
+
     bool hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE {
-        OSData *e = OSDynamicCast(OSData, getProvider() ? getProvider()->getProperty("edid") : nullptr);
+        OSData *e = providerEdid();
         return e && e->getLength() >= 128;
     }
 
     IOReturn getDDCBlock(IOIndex, UInt32 block, IOSelect type, IOOptionBits, UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE {
-        OSData *e = OSDynamicCast(OSData, getProvider() ? getProvider()->getProperty("edid") : nullptr);
+        OSData *e = providerEdid();
         if (!e || !data || !length || type != kIODDCBlockTypeEDID || block == 0 || e->getLength() < block * 128u) return kIOReturnUnsupported;
         if (*length > 128) *length = 128;
         memcpy(data, static_cast<const uint8_t *>(e->getBytesNoCopy()) + (block - 1) * 128, *length);
@@ -628,9 +667,8 @@ public:
                     self->notePower(st > 0 ? "DidPowerOn (setPowerState, timer)" : "WillPowerOff (setPowerState, timer)", self->handleEvent(st > 0 ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff));
                 }
                 if (notifyOn()) {
-                    static uint32_t ticks = 0;
-                    ticks++;
-                    if (ticks == 45 || ticks == 130) {     // after the accelerator's display machine has started (about 20 s after boot); the second one after its registration (90 s later)
+                    self->notifyTicks++;
+                    if (self->notifyTicks == 45 || self->notifyTicks == 130) {     // after the accelerator's display machine has started (about 20 s after boot); the second one after its registration (90 s later)
                         self->notePower("WillPowerOn (timer)", self->handleEvent(kIOFBNotifyWillPowerOn));
                         self->notePower("DidPowerOn (timer)", self->handleEvent(kIOFBNotifyDidPowerOn));
                     }
