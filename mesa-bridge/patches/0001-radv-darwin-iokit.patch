@@ -2188,7 +2188,7 @@ index 9e122fd..f1502f2 100644
 +  # RedNavi: the amdgpu winsys talks to the kext through IOKit (src/amd/common/apple)
 +  radv_deps += [dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])]
 +  # optional layer entrypoints are weak references (radv_entrypoints --weak); Mach-O needs this to leave them null
-+  radv_darwin_link_args = ['-Wl,-undefined,dynamic_lookup']
++  radv_darwin_link_args = []
 +else
 +  radv_darwin_link_args = []
 +endif
