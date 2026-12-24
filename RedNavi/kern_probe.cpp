@@ -355,6 +355,7 @@ class RedNaviProbe : public IOService {
     uint64_t scanoutOff(uint32_t surface) const { return scanoutBase + static_cast<uint64_t>(surface) * scanoutStride(); }
     uint64_t scanoutBase {kRNScanoutVramOff};     // VRAM offset of surface 0: ours, or the surface the GOP left on the inherited pipe
     bool inheritPipe {false};                      // the display is the pipe the GOP lit (inherit_gop): read, never programmed; one surface, no flips, no mode changes
+    bool inheritFbPending {false};                 // inheritGopPipe() succeeded; publish rednavi-fb-ready only after acceleration queues come up
     bool inheritGopPipe();
     void dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2);
     bool dcn321I2cReadBlock(uint32_t b2, uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
@@ -662,11 +663,14 @@ static bool rnBootConsoleOn(IOPCIDevice *dev) {
     IOPlatformExpert *pe = IOService::getPlatform();
     IODeviceMemory *bar0 = dev->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
     if (!pe || !bar0 || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr) return false;
-    const uint64_t base = static_cast<uint64_t>(bar0->getPhysicalAddress()), at = static_cast<uint64_t>(v.v_baseAddr) & ~1ull;   // bit 0 of v_baseAddr is a flag (0x830000001 on an RX 7600, tested by darrenintr)
+    const uint64_t base = static_cast<uint64_t>(bar0->getPhysicalAddress());
+    const uint64_t at = (static_cast<uint64_t>(v.v_baseAddr) & ~1ull) + static_cast<uint64_t>(v.v_offset);   // bit 0 of v_baseAddr is a flag (0x830000001 on an RX 7600, tested by darrenintr)
     return at >= base && at < base + bar0->getLength();
 }
 
 IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
+    uint32_t safe = 0;
+    if (PE_parse_boot_argn("rednavi_safe", &safe, sizeof(safe)) && safe != 0) return nullptr;
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || !IOService::probe(provider, score)) return nullptr;
     uint32_t vramMB = 0;
@@ -677,7 +681,9 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
         map->release();
     }
     const enum rn_display_path path = rn_board_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
-    const bool display = path == RN_DISPLAY_OWN || (path == RN_DISPLAY_INHERIT && rnBootConsoleOn(dev));
+    uint32_t fbArg = 1;
+    const bool fbDisabled = PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg)) && fbArg == 0;
+    const bool display = path == RN_DISPLAY_OWN || (path == RN_DISPLAY_INHERIT && !fbDisabled && rnBootConsoleOn(dev));
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
     const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
     return display == fbSlot ? this : nullptr;
@@ -1361,7 +1367,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             uint32_t fbOn = 0, uclkLock = 2;
             PE_parse_boot_argn("rednavi_fb", &fbOn, sizeof(fbOn));
             PE_parse_boot_argn("rednavi_uclk_lock", &uclkLock, sizeof(uclkLock));
-            if (fbOn == 1 && uclkLock != 0) {
+            if ((fbOn == 1 || inheritPipe || fbReady) && uclkLock != 0) {
                 uint32_t cnt = 0, resp = 0;
                 int crc = rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, (2u << 16) | 0xff, &cnt, &resp, 1000000);
                 uint32_t n = cnt & 0x7fffffffu;
@@ -2510,15 +2516,21 @@ bool RedNaviProbe::inheritGopPipe() {
     }
     // A surface WindowServer can draw into as it reads it back: ARGB8888 (format 8), linear, no DCC, no TMZ, no rotation, the whole picture in the viewport.
     if (!s.timingAgrees || s.hActive != s.viewportWidth || s.vActive != s.viewportHeight) return fail("timing of pipe 0 does not decode");
+    if (s.updateLocked) return fail("pipe 0 update is locked");
     if (s.pixelFormat != 8u || s.swizzle || s.rotated || s.dccEnabled || s.tmzEnabled) return fail("surface of pipe 0 is not linear ARGB8888");
     if (!s.viewportWidth || !s.viewportHeight || s.pitchPixels < s.viewportWidth) return fail("viewport of pipe 0 is empty");
-    if (s.surfaceMcAddress < kRNVramMcBase) return fail("surface of pipe 0 is not in VRAM");
-    const uint64_t off = s.surfaceMcAddress - kRNVramMcBase;
+    constexpr uint64_t kSurfaceAddressMask = 0x0000ffffffffffffull;
+    const uint64_t surfMc = s.surfaceMcAddress & kSurfaceAddressMask;
+    const uint64_t earliestMc = s.earliestMcAddress & kSurfaceAddressMask;
+    if (surfMc < kRNVramMcBase) return fail("surface of pipe 0 is not in VRAM");
+    const uint64_t off = surfMc - kRNVramMcBase;
     const uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
-    // The kext's own VRAM starts at 0x02000000 (kRNPspTmrVramOffset, then the scanout, cursor and pools): a surface below it is never handed out again.
-    if (off + bytes > kRNPspTmrVramOffset) return fail("surface of pipe 0 overlaps the kext's VRAM");
+    // On Navi 33 (PSP TMR at 8128 MB) the kext's own fixed VRAM regions start at kRNScanoutVramOff (128 MB), allowing 4K/padded GOP surfaces;
+    // keep the 32 MB limit (kRNPspTmrVramOffset) when TMR sits low.
+    const uint64_t gopCeiling = (board && board->psp_tmr_mb >= 256) ? kRNScanoutVramOff : kRNPspTmrVramOffset;
+    if (off > gopCeiling || bytes > gopCeiling - off) return fail("surface of pipe 0 overlaps the kext's VRAM");
     IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
-    if (!bar0 || off + bytes > bar0->getLength()) return fail("surface of pipe 0 is outside BAR0");
+    if (!bar0 || off > bar0->getLength() || bytes > bar0->getLength() - off) return fail("surface of pipe 0 is outside BAR0");
     // The surface pipe 0 scans out must be the one macOS was handed as the boot console, and the pipe must be scanning it out now (no flip pending, the earliest address
     // in use is the programmed one): otherwise WindowServer would draw into memory the display does not show.
     {
@@ -2526,25 +2538,37 @@ bool RedNaviProbe::inheritGopPipe() {
         IOPlatformExpert *pe = getPlatform();
         if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess) return fail("no boot console information");
         setProperty("boot-console-phys", static_cast<uint64_t>(v.v_baseAddr), 64);
-        if ((static_cast<uint64_t>(v.v_baseAddr) & ~1ull) != static_cast<uint64_t>(bar0->getPhysicalAddress()) + off) return fail("surface of pipe 0 is not the boot console");
+        if (v.v_depth && v.v_depth != 32) return fail("boot console is not 32-bit");
+        if (v.v_rotate) return fail("boot console is rotated");
+        if (v.v_rowBytes && v.v_rowBytes != static_cast<unsigned long>(s.pitchPixels) * 4) return fail("boot console stride disagrees with pipe 0");
+        const uint64_t consolePhys = (static_cast<uint64_t>(v.v_baseAddr) & ~1ull) + static_cast<uint64_t>(v.v_offset);
+        if (consolePhys != static_cast<uint64_t>(bar0->getPhysicalAddress()) + off) return fail("surface of pipe 0 is not the boot console");
     }
-    if (s.flipPending || s.earliestMcAddress != s.surfaceMcAddress) return fail("pipe 0 is not scanning out its programmed surface");
+    if (s.flipPending || earliestMc != surfMc) return fail("pipe 0 is not scanning out its programmed surface");
     // The frame period, timed over four frames from an edge of the frame counter; at most about 0.3 s at 24 Hz.
     uint64_t periodNs = 0;
     {
         uint32_t f0 = 0, f = 0;
         if (dcn::readFrameCounter(dev, reader, 0, &f0) != dcn::Error::Ok) return fail("frame counter unreadable");
         uint64_t t0 = 0, limit = rn_now_ns() + 100000000ull;
-        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (f == f0 && rn_now_ns() < limit);
+        do { IODelay(20); if (dcn::readFrameCounter(dev, reader, 0, &f) != dcn::Error::Ok) return fail("frame counter read failed"); } while (f == f0 && rn_now_ns() < limit);
         if (f == f0) return fail("frame counter does not advance");
         t0 = rn_now_ns(); f0 = f;
         limit = t0 + 250000000ull;
-        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (((f - f0) & dcn::kFrameMask) < 4 && rn_now_ns() < limit);
+        do { IODelay(20); if (dcn::readFrameCounter(dev, reader, 0, &f) != dcn::Error::Ok) return fail("frame counter read failed"); } while (((f - f0) & dcn::kFrameMask) < 4 && rn_now_ns() < limit);
         const uint32_t frames = (f - f0) & dcn::kFrameMask;
-        if (!frames) return fail("frame counter stopped");
+        if (frames < 4u) return fail("frame counter did not reach 4 frames");
         periodNs = (rn_now_ns() - t0) / frames;
     }
     if (periodNs < 2000000ull || periodNs > 50000000ull) return fail("frame period out of range (20 to 500 Hz)");
+    {   // Re-sample pipe 0 after timing measurement to confirm scanout address and timing stayed stable.
+        dcn::Snapshot s2;
+        if (dcn::snapshot(dev, reader, 0, s2) != dcn::Error::Ok) return fail("post-timing snapshot of pipe 0 failed");
+        if (s2.updateLocked || s2.flipPending || (s2.surfaceMcAddress & kSurfaceAddressMask) != surfMc ||
+            (s2.earliestMcAddress & kSurfaceAddressMask) != surfMc || s2.pitchPixels != s.pitchPixels ||
+            s2.hTotal != s.hTotal || s2.vTotal != s.vTotal)
+            return fail("pipe 0 scanout changed during bring-up");
+    }
     rn_mode m {};
     m.pclk_khz = static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs);
     m.hactive = static_cast<uint16_t>(s.hActive); m.hfp = static_cast<uint16_t>(s.hFrontPorch); m.hsync = static_cast<uint16_t>(s.hSyncWidth);
@@ -2580,7 +2604,9 @@ bool RedNaviProbe::inheritGopPipe() {
     // OrderedInherit mode. RedNaviFB's fixedModeQueryAlias still checks modeCount == 1, so multi-mode
     // same-resolution refresh-rate lists are queried individually rather than aliased to mode 1.
     setProperty("display-fixed-mode", kOSBooleanTrue);
-    setProperty("rednavi-fb-ready", kOSBooleanTrue);    // last: RedNaviFB matches on it
+    // Defer publishing rednavi-fb-ready until GPU queues are ready (or rednavi_gop_noaccel=1),
+    // so AMDRedNaviFB never kills IONDRVFramebuffer when acceleration failed or did not run.
+    inheritFbPending = true;
     return true;
 }
 
@@ -3311,6 +3337,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         dcn321CurModeIdx = index;
         selMode = meas;
         if (resChange) {
+            gpuDirect = 0;   // let RedNaviMTL re-establish direct scanout for the new resolution, avoiding a frozen screen if pitch/width changes
             selPitch = rn_navi33::modeset::pitchPixels(m.hactive);
             setProperty("fb-width", selMode.hactive, 32);
             setProperty("fb-height", selMode.vactive, 32);
@@ -3847,6 +3874,11 @@ bool RedNaviProbe::flipLatched(uint32_t surface) {
 // bounded to 1.25 refresh periods, re-checked in short sleeps. Unverified that the bound is right for modes other than 60 Hz.
 IOReturn RedNaviProbe::presentStaged(uint32_t id) {
     if (!modeLock || !fbReady || liveSwitch || !id) return kIOReturnNotReady;
+    if (inheritPipe) return kIOReturnSuccess;
+    {
+        StageLock guard(modeLock);
+        if (stagedQuarantine) return kIOReturnSuccess;
+    }
     const uint32_t hz = selMode.refresh_hz ? selMode.refresh_hz : 60;
     const uint32_t budgetMs = (1250 + hz - 1) / hz;     // 1.25 refresh periods, rounded up (21 ms at 60 Hz)
     bool timedOut = true;
@@ -6819,6 +6851,11 @@ bool RedNaviProbe::start(IOService *provider) {
     if (strcmp(asic->name, RN_FW_ASIC) != 0) {      // the firmware headers compiled into this build are those of another die
         IOLog("RedNavi: this build carries the firmware of %s, the card is a %s: no write stages\n", RN_FW_ASIC, asic->name);
         setProperty("fw-die-mismatch", asic->name);
+        if (inheritFbPending) {
+            pci->setProperty("rednavi-fb-inherit", "firmware die mismatch: keeping boot framebuffer");
+            stop(provider);
+            return false;
+        }
         dumpVbios();
         registerService();
         return true;
@@ -6826,16 +6863,45 @@ bool RedNaviProbe::start(IOService *provider) {
     uint32_t ladder = 0;
     if (!board->write_ok && asic->ladder_bringup && PE_parse_boot_argn("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
         runLadder33(ladder);     // staged bring-up ladder for profiles without write_ok; no display block is read or written
+        const bool queuesReady = gpuLive && doorbellKeep && gfxQueueOk;
+        uint32_t noAccel = 0;
+        PE_parse_boot_argn("rednavi_gop_noaccel", &noAccel, sizeof(noAccel));
+        if (inheritFbPending) {
+            if (queuesReady || noAccel == 1) {
+                setProperty("rednavi-fb-ready", kOSBooleanTrue);
+            } else {
+                IOLog("RedNavi: GOP inherit deferred because GPU queues did not come up; keeping boot framebuffer\n");
+                pci->setProperty("rednavi-fb-inherit", "GPU queues not ready: keeping boot framebuffer");
+                fbReady = false;
+                inheritPipe = false;
+                stop(provider);
+                return false;
+            }
+        }
         // Publish observed readiness separately from framebuffer ownership and service registration.
         if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
         setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
-        setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("gfx-queue-ready", queuesReady ? kOSBooleanTrue : kOSBooleanFalse);
         registerService();
         if (gpuLive && smuEnabled && !getProperty("gfx-init-error") && !getProperty("sdma-skip") && !getProperty("mes-skip"))
             powerStart();
         return true;
     }
     if (!board->write_ok) {      // a board known from a Linux capture: named and published, but the constants below are those of another board
+        uint32_t noAccel = 0;
+        PE_parse_boot_argn("rednavi_gop_noaccel", &noAccel, sizeof(noAccel));
+        if (inheritFbPending) {
+            if (noAccel == 1) {
+                setProperty("rednavi-fb-ready", kOSBooleanTrue);
+            } else {
+                IOLog("RedNavi: rednavi_ladder33 not set; keeping boot framebuffer\n");
+                pci->setProperty("rednavi-fb-inherit", "rednavi_ladder33 not set: keeping boot framebuffer");
+                fbReady = false;
+                inheritPipe = false;
+                stop(provider);
+                return false;
+            }
+        }
         IOLog("RedNavi: %s (%s) is in the ASIC table without write stages: read-only, IP discovery and VBIOS only\n", board->model, asic->name);
         dumpVbios();
         registerService();
@@ -7000,13 +7066,13 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
 void RedNaviProbe::stop(IOService *provider) {
     powerStop();
     if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
+    if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
+    if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
     if (smuLock) { IOLockFree(smuLock); smuLock = nullptr; }
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
-    if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
-    if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     for (uint32_t i = 0; bos && i < boCount; i++) {
         if (bos[i].dma) { bos[i].dma->complete(); bos[i].dma->clearMemoryDescriptor(); bos[i].dma->release(); }
         if (bos[i].md) bos[i].md->release();
