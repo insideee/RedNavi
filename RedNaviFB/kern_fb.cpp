@@ -277,6 +277,8 @@ class AMDRedNaviFB : public IOFramebuffer {
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE {
+        uint32_t safe = 0;
+        if (PE_parse_boot_argn("rednavi_safe", &safe, sizeof(safe)) && safe != 0) return nullptr;
         // Defer only when ordered inherited-display bring-up is explicitly enabled
         // and the provider reports a verified fixed-mode pipe and ready queue.
         const bool ordered = rn_display::orderedInheritStartFromBootArgs(provider);

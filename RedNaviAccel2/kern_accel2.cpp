@@ -483,9 +483,13 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         uint32_t idx = *reinterpret_cast<uint32_t *>(o);
         if (idx >= 1) return kIOReturnBadArgument;
         IOService *prov = gFb ? gFb->getProvider() : nullptr;
-        OSData *td = prov ? OSDynamicCast(OSData, prov->getProperty("fb-timing")) : nullptr;
-        if (!td || td->getLength() != sizeof(RNModeTiming)) return kIOReturnNotFound;
-        const RNModeTiming *m = reinterpret_cast<const RNModeTiming *>(td->getBytesNoCopy());
+        OSObject *tdObj = prov ? prov->copyProperty("fb-timing") : nullptr;
+        OSData *td = OSDynamicCast(OSData, tdObj);
+        if (!td || td->getLength() != sizeof(RNModeTiming)) { if (tdObj) tdObj->release(); return kIOReturnNotFound; }
+        RNModeTiming timingCopy {};
+        memcpy(&timingCopy, td->getBytesNoCopy(), sizeof(timingCopy));
+        tdObj->release();
+        const RNModeTiming *m = &timingCopy;
         if (cmd == 0x921) {
             memset(o + 4, 0, want - 4);
             *reinterpret_cast<int32_t *>(o + 4) = -1;
@@ -795,16 +799,18 @@ void *RedNaviAccel2::allocByName(const char *hook, const char *cls) {
 }
 
 IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
+    uint32_t safe = 0;
+    if (PE_parse_boot_argn("rednavi_safe", &safe, sizeof(safe)) && safe != 0) return nullptr;
     uint32_t arg = 0;
     if (!PE_parse_boot_argn("rednavi_accel2", &arg, sizeof(arg)) || arg == 0) return nullptr;
     gStage = arg;
-    // A card with no display here (no rednavi_fb=1) is attached only after the probe has brought it up and registered. On the RX 7600 (2026-11-22) this kext being attached
-    // during the bring-up was enough to break the probe's graphics ring (gfx-test ok 0, MES graphics queue at step 4); the same boot with this kext loaded but its probe
-    // refused gave ok 1 and step 7, and the wait in start() did not help. Until the probe is registered this refuses, and a thread call re-runs the matching of the PCI device
-    // once it is. A card that drives the display keeps the early attach: WindowServer decides in its first seconds whether Metal can composite.
+    // A card with no display here (no rednavi_fb=1) or a Navi 33 board (0x7480, where attaching during runLadder33 breaks the GFX ring test)
+    // is attached only after RedNaviProbe has brought it up and registered.
     uint32_t fb = 0;
     PE_parse_boot_argn("rednavi_fb", &fb, sizeof(fb));
-    if (!fb && provider) {
+    IOPCIDevice *pciDev = OSDynamicCast(IOPCIDevice, provider);
+    const bool deferNavi33 = pciDev && pciDev->configRead16(kIOPCIConfigDeviceID) == 0x7480;
+    if ((!fb || deferNavi33) && provider) {
         // Match only the RedNaviProbe attached to this exact PCI device so multi-GPU
         // setups do not cross-pair devices, and require registration to have finished.
         IOService *probeSvc = rn_display::findSiblingService(provider, "RedNaviProbe");
@@ -1273,7 +1279,7 @@ void *RedNaviAccel2::newDisplayPipe() {
 }
 void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
     rnNote("createDisplayPipe(%p %s, %u)", (void *)fb, fb ? fb->getName() : "-", index);
-    if (fb && !gFb) { fb->retain(); gFb = fb; }
+    if (fb && !gFb && fb->metaCast("AMDRedNaviFB")) { fb->retain(); gFb = fb; }
     void *r = IOGraphicsAccelerator2::createDisplayPipe(fb, index);
     rnNote("createDisplayPipe -> %p", r);
     if (rnOrderedInherit()) {
@@ -1388,7 +1394,7 @@ void RedNaviAccel2::populateAccelConfig(IOAccelConfig *cfg) {
     if (cfg) dumpWords("IOAccelConfig", cfg, 64);
     // Bit 4 of rednavi_accel2_exp: the fields the reference driver writes (read from its code, unverified here): AccelCaps, limits, texture size, feature masks. +0x00 (a class name
     // pointer) and +0x08 (flags) are left as the family filled them. Only when the whole 0x70 bytes lie in one page (the structure's size is the reference's).
-    if (cfg && (accelExp() & 16) && (reinterpret_cast<uintptr_t>(cfg) & 0xfff) + 0x70 <= 0x1000) {
+    if (cfg && (accelExp() & 16)) {
         uint8_t *c = reinterpret_cast<uint8_t *>(cfg);
         *reinterpret_cast<uint32_t *>(c + 0x0c) = 15;
         *reinterpret_cast<uint32_t *>(c + 0x18) = 8;

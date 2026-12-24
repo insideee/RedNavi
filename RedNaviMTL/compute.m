@@ -60,17 +60,10 @@ static BOOL rn_gate(void) {
         }
         // rednavi-on empty: every process; with lines in it: only the processes with these names (one per line), so a test can start with WindowServer alone
         FILE *f = fopen("/Users/Shared/rednavi-on", "r");
-        // A sandboxed process (Maps, the icon services) cannot read /Users/Shared: the profile refuses it with EPERM. It cannot see the files, so it takes the default of the project: on.
-        // A file that does not exist (ENOENT) is the old default, off.
+        // A sandboxed process cannot read /Users/Shared (EPERM), and when rednavi-on does not exist (ENOENT) the default is on (as on main 42354a2).
+        // /Users/Shared/rednavi-off still turns it off for every process.
         if (!f) {
-#ifdef RN_GOP_BENCH
-            // Opt-in isolated bench build: admit WindowServer when /Users/Shared/rednavi-on
-            // is absent so shared policy files do not affect another installed driver.
-            extern const char *getprogname(void);
-            on = !strcmp(getprogname(), "WindowServer");
-#else
-            if (errno == EPERM || errno == EACCES) on = YES;
-#endif
+            on = (errno == ENOENT || errno == EPERM || errno == EACCES);
             return;
         }
         char line[128], name[64]; extern const char *getprogname(void);
@@ -3866,10 +3859,10 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     }
     { const uint64_t ph4 = mach_absolute_time(); if (st != MTLCommandBufferStatusError) [RedNaviMTLBuffer syncNoCopy:noCopyUsed in:NO]; rn_ph(4, ph4); }
     if (scanSrc && scanStaged && st != MTLCommandBufferStatusError) { uint32_t sl = scanSlot; if (rn_stage_commit(scanId, sl) == 0) { rn_frame_done(); rn_frame_note(scanSrc); @synchronized ([RedNaviMTLTexture class]) { g_last_shown = scanSrc; } rn_scan_dump(scanSrc, scanW, scanH); } }
-    else if (scanSrc && st != MTLCommandBufferStatusError && rn_defer_on()) { rn_frame_done(); rn_defer_frame(scanSrc, scanW, scanH); }
+    else if (scanSrc && st != MTLCommandBufferStatusError && rn_defer_on()) { @synchronized ([RedNaviMTLTexture class]) { g_last_shown = scanSrc; } rn_frame_done(); rn_defer_frame(scanSrc, scanW, scanH); }
     else if (scanSrc && st != MTLCommandBufferStatusError) {      // the frame reaches the scanout before the buffer is reported complete: a completion handler lets the client reuse the surface
         rn_vk_image *scan = scanCopied ? NULL : rn_scanout_image(rn_vk_shared(), scanW, scanH);
-        if (scanCopied || (scan && rn_vk_image_copy(rn_vk_shared(), scanSrc, scan) == 0)) { rn_frame_done(); rn_frame_note(scanSrc); rn_scan_dump(scanSrc, scanW, scanH); }
+        if (scanCopied || (scan && rn_vk_image_copy(rn_vk_shared(), scanSrc, scan) == 0)) { @synchronized ([RedNaviMTLTexture class]) { g_last_shown = scanSrc; } rn_frame_done(); rn_frame_note(scanSrc); rn_scan_dump(scanSrc, scanW, scanH); }
         else { static unsigned said; if (said++ < 20) rn_log("direct scanout: the finished frame (%lux%lu) could not be copied into the scanout", (unsigned long)scanW, (unsigned long)scanH); }
     }
     if (queuedTex) {        // the card's work is done and the surfaces are written back: host accesses to the textures may go on
