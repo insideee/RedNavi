@@ -2699,7 +2699,7 @@ bool RedNaviProbe::inheritGopPipe() {
     gopFbWidth = s.viewportWidth;
     gopFbHeight = s.viewportHeight;
     {
-        uint32_t flipArg = 1u;
+        uint32_t flipArg = 0u;
         PE_parse_boot_argn("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
         const uint64_t flipStride = (bytes + 0xFFFFFull) & ~0xFFFFFull;
         dcn321FlipEnabled = (flipArg != 0u && rn_dcn_is_321(asic) && !scaled && s.pitchPixels == s.hActive &&
@@ -4389,7 +4389,8 @@ bool RedNaviProbe::dcn321BringUpSecondaryDp(uint32_t b1, uint32_t b2, uint32_t b
     };
 
     const uint32_t curDispclk = dispclkKhz(R1(reg::kDentistDispclkCntl));
-    const uint32_t maxDispclk = (curDispclk > 373913u) ? curDispclk : 373913u;
+    // Keep Pipe 1 DP within the live Pipe 0 DISPCLK so we never disturb DENTIST_DISPCLK_CNTL on an active GOP HDMI pipe.
+    const uint32_t maxDispclk = curDispclk ? curDispclk : 200000u;
 
     auto modeFitsDp = [&](const rn_mode &c, uint8_t *outRate, uint8_t *outLanes, bool *outTwoPix) -> bool {
         if (!c.pclk_khz || !c.refresh_hz) return false;
