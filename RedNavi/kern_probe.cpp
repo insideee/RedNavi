@@ -3654,7 +3654,7 @@ bool RedNaviProbe::programLive(const rn_mode &m) {
 // at 1920x1080@144, and with the clock free the screen flickered at 144 Hz and not at 60 Hz (seen on the monitor). The display mode math that would decide it for other modes is
 // not here, so only modes of up to 60 Hz and up to the 1080p60 pixel clock let the clock change.
 static bool rnUclkMayChange(const rn_mode &m) {
-    return m.pclk_khz <= 148500 && static_cast<uint64_t>(m.pclk_khz) * 1000 <= 61ull * m.htotal * m.vtotal;
+    return m.pclk_khz <= 150000 && static_cast<uint64_t>(m.pclk_khz) * 1000 <= 61ull * m.htotal * m.vtotal;
 }
 
 void RedNaviProbe::uclkApply(bool lock) {
