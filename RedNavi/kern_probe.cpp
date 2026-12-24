@@ -371,6 +371,7 @@ class RedNaviProbe : public IOService {
     bool dcn321ModesetReady {false};
     bool dcn321RestoreFailed {false};
     bool dcn321DmubUp {false};
+    bool dcn321DpBootTwoPix {false};
     uint32_t dcn321DmubDmu {0};
     uint64_t dcn321DmubMailbox {0};
     uint32_t dcn321DmubRbSize {0};
@@ -2791,6 +2792,7 @@ void RedNaviProbe::dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2) {
         for (int r = 0; r < 5; r++) { if (auxTransfer(ddc, 0x90, 0x100, linkCfg, 2, &st, &rep)) break; IOSleep(2); }
         found.dp.dtoPhase = read(b1, reg::kDpDto0Phase);
         found.dp.dtoModulo = read(b1, reg::kDpDto0Modulo);
+        dcn321DpBootTwoPix = ((read(b1, reg::kOtgPixelRateDiv) & bit::kOtg0DivK2Mask) == bit::kOtg0DivK2By2);
         found.dp.bootPixelClockKhz = selMode.pclk_khz;
         found.dp.bitsPerPixel = 24u;
         found.dp.width = selMode.hactive;
@@ -3163,11 +3165,21 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
     const uint32_t so = dcn321Link.fe * reg::kDigStride;
     const uint32_t fifoReg = reg::kDig0FifoCtrl0 + so;
     const uint32_t hdmiCtrlReg = reg::kDig0HdmiControl + so;
+    const uint32_t dpPixFmtReg = reg::kDp0PixelFormat + so;
+    const uint32_t dpMsaColorReg = reg::kDp0MsaColorimetry + so;
     const uint32_t dpStreamReg = reg::kDp0StreamCntl + so;
+    const uint32_t dpSteerReg = reg::kDp0SteerFifo + so;
+    const uint32_t dpVidTimingReg = reg::kDp0VidTiming + so;
     const uint32_t dpVidNReg = reg::kDp0VidN + so;
     const uint32_t dpVidMReg = reg::kDp0VidM + so;
     const uint32_t dpMsaReg = reg::kDp0MsaTiming + so;
+    const uint8_t dpBootRate = dcn321Link.dp.rate;
+    const uint8_t dpBootLanes = dcn321Link.dp.lanes;
+    uint32_t dpRetrained = 0, dpTrainOk = 1, dpDpcdOk = 0, dpDpcd03 = 0, dpPicked = 0;
+    uint32_t dpReqRate = 0, dpReqLanes = 0, dpTxFail = 0, dpSymAfter = 0;
+    uint32_t dpCrTries = 0, dpEqTries = 0, dpFallbacks = 0;
     const bool isDp = dpSstRoute(dcn321Link);
+    bool dpTwoPix = dcn321DpBootTwoPix;
     const uint8_t tmdsConfig = isDp ? 0u : scdcTmdsConfigByte(dcn321Link, m.pclk_khz);
     const bool scramble = !isDp && (tmdsConfig & scdc::kTmdsScramblingEn) != 0u;
     const bool highClockRatio = !isDp && (tmdsConfig & scdc::kTmdsClockRatio40) != 0u;
@@ -3212,6 +3224,10 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
         if (isDp) W2(dpStreamReg, R2(dpStreamReg) | 1u);
         failedStep = 2;
         ok = false;
+    }
+
+    if (ok && isDp) {
+        W2(fifoReg, R2(fifoReg) & ~bit::kFifoEnable);
     }
 
     if (ok && !isDp) {
@@ -3261,19 +3277,71 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
         }
         if (ok) {
             if (isDp) {
-                // Retrain DP link only if current trained (rate, lanes) cannot carry m.pclk_khz.
-                if (!rn_navi33::dp_train::configCarriesMode(dcn321Link.dp.rate, dcn321Link.dp.lanes, m.pclk_khz, dcn321Link.dp.bitsPerPixel)) {
+                // DCN 3.2.1 DIO DP_STEER_FIFO drains at symclk (= rate * 27 MHz).
+                // In 1-pix/cycle mode pclk must stay below symclk; in 2-pix/cycle mode
+                // (dcn32_is_dp_dig_pixel_rate_div_policy, requires even H timings), DIO runs at pclk/2
+                // so 1920x1080@144 (325.67 MHz -> 162.84 MHz DIO) fits cleanly over 4-lane HBR (270 MHz).
+                const bool hTimingEven = ((m.hactive | m.htotal | m.hfp | m.hsync | m.hbp) & 1u) == 0u;
+                auto linkCarriesDio = [&](uint8_t rate, uint8_t lanes, uint32_t pclkKhz, uint8_t bpp) -> bool {
+                    if (!rn_navi33::dp_train::configCarriesMode(rate, lanes, pclkKhz, bpp)) return false;
+                    const uint64_t symclkKhz = static_cast<uint64_t>(rate) * 27000ull;
+                    const uint64_t dioPclkKhz = hTimingEven ? ((static_cast<uint64_t>(pclkKhz) + 1ull) / 2ull)
+                                                            : static_cast<uint64_t>(pclkKhz);
+                    return dioPclkKhz * 100ull <= symclkKhz * 98ull;
+                };
+                if (!linkCarriesDio(dcn321Link.dp.rate, dcn321Link.dp.lanes, m.pclk_khz, dcn321Link.dp.bitsPerPixel)) {
+                    auto auxRd = [&](uint32_t addr, uint8_t *buf, uint32_t len) -> bool {
+                        for (int t = 0; t < 6; t++) {
+                            if (dpcdRead(dcn321Link.dp.aux, addr, buf, len)) return true;
+                            IODelay(500);
+                        }
+                        return false;
+                    };
+                    auto auxWr = [&](uint32_t addr, const uint8_t *buf, uint32_t len) -> bool {
+                        for (int t = 0; t < 6; t++) {
+                            if (dpcdWrite(dcn321Link.dp.aux, addr, buf, len)) return true;
+                            IODelay(500);
+                        }
+                        return false;
+                    };
                     uint8_t dpcd[16] {};
                     rn_navi33::dp_train::SinkCaps caps {};
                     uint8_t reqRate = 0, reqLanes = 0;
-                    if (!dcn321DmubUp || !dpcdRead(dcn321Link.dp.aux, 0, dpcd, 15) ||
-                        !rn_navi33::dp_train::parseSinkCaps(dpcd, &caps) ||
-                        !rn_navi33::dp_train::selectConfigForMode(caps, m.pclk_khz, dcn321Link.dp.bitsPerPixel, &reqRate, &reqLanes)) {
+                    bool picked = false;
+                    const bool gotDpcd = auxRd(0, dpcd, 16);
+                    dpDpcdOk = gotDpcd ? 1u : 0u;
+                    dpDpcd03 = static_cast<uint32_t>(dpcd[0]) | (static_cast<uint32_t>(dpcd[1]) << 8) |
+                               (static_cast<uint32_t>(dpcd[2]) << 16) | (static_cast<uint32_t>(dpcd[3]) << 24);
+                    if (dcn321DmubUp && gotDpcd && rn_navi33::dp_train::parseSinkCaps(dpcd, &caps)) {
+                        // Prefer full lane count at lowest link rate whose symclk > pclk (e.g. 4-lane HBR2 for 1080p144).
+                        static constexpr uint8_t kRatesAsc[4] = {
+                            rn_navi33::dp_train::kRateRbr, rn_navi33::dp_train::kRateHbr,
+                            rn_navi33::dp_train::kRateHbr2, rn_navi33::dp_train::kRateHbr3
+                        };
+                        static constexpr uint8_t kLanesDesc[3] = {4u, 2u, 1u};
+                        for (uint8_t rt : kRatesAsc) {
+                            if (rt > caps.maxLinkRate) continue;
+                            for (uint8_t ln : kLanesDesc) {
+                                if (ln > caps.maxLaneCount) continue;
+                                if (linkCarriesDio(rt, ln, m.pclk_khz, dcn321Link.dp.bitsPerPixel)) {
+                                    reqRate = rt; reqLanes = ln; picked = true; break;
+                                }
+                            }
+                            if (picked) break;
+                        }
+                    }
+                    dpPicked = picked ? 1u : 0u;
+                    dpReqRate = reqRate;
+                    dpReqLanes = reqLanes;
+                    if (!picked) {
+                        dpTrainOk = 0;
                         failAt(4);
                     } else {
+                        dpRetrained = 1;
                         const uint8_t phy = dcn321Link.dig;
                         const uint32_t dig = dcn321Link.dig;
                         const uint32_t digBeCntl = (b2 + reg::kDig0BeCntl + dig * reg::kDigStride) * 4u;
+                        const uint32_t digBeEnCntl = (b2 + reg::kDig0BeEnCntl + dig * reg::kDigStride) * 4u;
                         const uint32_t dpLinkCntl = (b2 + rn_navi33::dp_train::kRegDpLinkCntl + dig * reg::kDigStride) * 4u;
                         const uint32_t dpConfig = (b2 + rn_navi33::dp_train::kRegDpConfig + dig * reg::kDigStride) * 4u;
                         const uint32_t dpDphyCntl = (b2 + rn_navi33::dp_train::kRegDpDphyCntl + dig * reg::kDigStride) * 4u;
@@ -3290,17 +3358,29 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
                             txCmd[4 + 11] = (action == 11) ? 0xf6 : 0xf4;
                             return dcn321DmubCmd(txCmd);
                         };
-                        bool phyActive = true;
+                        bool phyActive = true, phyTouched = false;
                         uint8_t activeRate = dcn321Link.dp.rate, activeLanes = dcn321Link.dp.lanes;
                         auto setPhy = [&](uint8_t rate, uint8_t lanes, const uint8_t swing[4], const uint8_t pre[4]) -> bool {
                             const uint32_t symclk10k = static_cast<uint32_t>(rate) * 2700u;
                             if (!phyActive || rate != activeRate || lanes != activeLanes) {
-                                if (phyActive) sendDpTx(0, 0, activeLanes, 0);
-                                if (!sendDpTx(1, 0, lanes, symclk10k)) return false;
-                                if (haveB1 && !(rd((b1 + reg::kSymClkEnable[phy]) * 4u) & 1u)) return false;
+                                phyTouched = true;
+                                uint8_t d3 = 2, d0 = 1, ds = (dpcd[3] & 1u) ? 0x10u : 0x00u;
+                                auxWr(0x600, &d3, 1);
+                                if (phyActive && !sendDpTx(0, 0, activeLanes, 0)) { dpTxFail = 1; return false; }
+                                if (!sendDpTx(1, 0, lanes, symclk10k)) { dpTxFail = 2; return false; }
+                                dpSymAfter = haveB1 ? rd((b1 + reg::kSymClkEnable[phy]) * 4u) : 1u;
+                                if (haveB1 && !(dpSymAfter & 1u)) { dpTxFail = 3; return false; }
+                                upd(digBeCntl, 7u << 28, static_cast<uint32_t>(dcn321Link.hpdSel) << 28);
+                                upd(digBeCntl, 0x7Fu << 8, 1u << (8u + dcn321Link.fe));
                                 upd(digBeCntl, 0xFu << 16, 0);
+                                upd(digBeEnCntl, 1u, 1u);
                                 upd(dpConfig, 3u, static_cast<uint32_t>(lanes - 1u));
                                 upd(dpScram, 1u << 4, 1u << 4);
+                                auxWr(0x600, &d0, 1);
+                                IOSleep(10);
+                                uint8_t tps0 = 0;
+                                auxWr(0x102, &tps0, 1);
+                                auxWr(0x107, &ds, 1);
                                 phyActive = true; activeRate = rate; activeLanes = lanes;
                             }
                             for (uint8_t i = 0; i < lanes; i++) {
@@ -3321,23 +3401,53 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
                             upd(dpLinkCntl, 1u << 4, 0);
                             upd(dpDphyCntl, 1u << 16, 0);
                         };
-                        auto auxRd = [&](uint32_t addr, uint8_t *buf, uint32_t len) -> bool { return dpcdRead(dcn321Link.dp.aux, addr, buf, len); };
-                        auto auxWr = [&](uint32_t addr, const uint8_t *buf, uint32_t len) -> bool { return dpcdWrite(dcn321Link.dp.aux, addr, buf, len); };
                         auto delayUs = [&](uint32_t us) { if (us >= 1000u) IOSleep((us + 999u) / 1000u); else IODelay(us); };
                         rn_navi33::dp_train::TrainResult tr = rn_navi33::dp_train::trainLink(
                             caps, reqRate, reqLanes, auxRd, auxWr, setPhy, setPat, delayUs);
-                        if (tr.ok) {
+                        dpCrTries = tr.crAttempts;
+                        dpEqTries = tr.eqAttempts;
+                        dpFallbacks = tr.fallbackCount;
+                        dpTrainOk = (tr.ok && linkCarriesDio(tr.trainedRate, tr.trainedLanes, m.pclk_khz, dcn321Link.dp.bitsPerPixel)) ? 1u : 0u;
+                        if (dpTrainOk) {
                             dcn321Link.dp.rate = tr.trainedRate;
                             dcn321Link.dp.lanes = tr.trainedLanes;
                         } else {
+                            // Safety: if PHY rate was changed, restore boot link rate so 60 Hz rollback always lights the screen!
+                            if (phyTouched && (activeRate != dpBootRate || activeLanes != dpBootLanes)) {
+                                rn_navi33::dp_train::TrainResult rb = rn_navi33::dp_train::trainLink(
+                                    caps, dpBootRate, dpBootLanes, auxRd, auxWr, setPhy, setPat, delayUs);
+                                if (rb.ok) { dcn321Link.dp.rate = rb.trainedRate; dcn321Link.dp.lanes = rb.trainedLanes; }
+                            }
                             failAt(4);
                         }
                     }
                 }
+                const bool needTwoPix = hTimingEven &&
+                    (static_cast<uint64_t>(m.pclk_khz) * 100ull > static_cast<uint64_t>(dcn321Link.dp.rate) * 27000ull * 98ull);
+                dpTwoPix = needTwoPix || (dcn321DpBootTwoPix && hTimingEven);
                 if (ok && haveB1) {
-                    const uint32_t phase = dpDtoPhase(dcn321Link.dp, m.pclk_khz);
-                    if (!phase) failAt(4);
-                    else wr((b1 + reg::kDpDto0Phase) * 4u, phase);
+                    const uint32_t basePhase = dpDtoPhase(dcn321Link.dp, m.pclk_khz);
+                    uint32_t phase = basePhase;
+                    if (dpTwoPix && !dcn321DpBootTwoPix) phase = (basePhase + 1u) / 2u;
+                    else if (!dpTwoPix && dcn321DpBootTwoPix) phase = (basePhase <= 0x7fffffffu) ? (basePhase * 2u) : 0u;
+                    if (!phase) {
+                        failAt(4);
+                    } else {
+                        const uint32_t curDiv = rd((b1 + reg::kOtgPixelRateDiv) * 4u);
+                        const uint32_t wantDiv = (curDiv & ~(bit::kOtg0DivK1Mask | bit::kOtg0DivK2Mask)) |
+                                                 (dpTwoPix ? bit::kOtg0DivK2By2 : bit::kOtg0DivK2By4);
+                        if (wantDiv != curDiv) wr((b1 + reg::kOtgPixelRateDiv) * 4u, wantDiv);
+                        wr((b1 + reg::kDpDto0Phase) * 4u, phase);
+                        if (wantDiv != curDiv) {
+                            // dccg32_trigger_dio_fifo_resync(): write DISPCLK WDIVIDER = RDIVIDER
+                            const uint32_t dent = rd((b1 + reg::kDentistDispclkCntl) * 4u);
+                            const uint32_t rdiv = (dent & bit::kDentistRdivMask) >> bit::kDentistRdivShift;
+                            if (dent != 0xffffffffu && rdiv != 0u) {
+                                wr((b1 + reg::kDentistDispclkCntl) * 4u, (dent & ~bit::kDentistWdivMask) | rdiv);
+                                IOSleep(1);
+                            }
+                        }
+                    }
                 }
             } else {
                 buildSetPixelClockCmd(cmd, dcn321Link, m.pclk_khz);
@@ -3395,8 +3505,25 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
             uint32_t msa[4] {};
             dpMsaTiming(m, msa);
             for (uint32_t i = 0; i < 4u; i++) W2(dpMsaReg + i, msa[i]);
+            // Match enc32_stream_encoder_dp_unblank(): disable auto M/N, seed N & M,
+            // then enable M/N generation with DP_VID_N_MUL=1 for 2-pixel-per-cycle mode.
+            W2(dpVidTimingReg, R2(dpVidTimingReg) & ~bit::kDpMnGenerate);
             W2(dpVidNReg, kDpVideoN);
             W2(dpVidMReg, dpVideoM(dcn321Link.dp.rate, m.pclk_khz));
+            W2(dpVidTimingReg, (R2(dpVidTimingReg) & ~bit::kDpNMultiply) | bit::kDpMnGenerate |
+                               (dpTwoPix ? bit::kDpNMultiply2 : 0u));
+            // UEFI GOP may boot DP in 10 bpc (30 bpp), which overflows HBRx4 at 1080p120/144
+            // (325.67 MHz * 30 = 9.77 Gbps > 8.64 Gbps). RedNavi scanout is 8 bpc ARGB8888 (24 bpp),
+            // so program 8 bpc on DP_PIXEL_FORMAT (0x01<<24), DP_MSA_COLORIMETRY (MISC0 8bpc), and FMT0.
+            W2(dpPixFmtReg, (R2(dpPixFmtReg) & ~(bit::kDpPixelPerCycle2 | bit::kDpComponentDepthMask)) |
+                            bit::kDpComponentDepth8bpc |
+                            (dpTwoPix ? bit::kDpPixelPerCycle2 : 0u));
+            W2(dpMsaColorReg, (R2(dpMsaColorReg) & ~bit::kDpMsaMisc0BpcMask) | bit::kDpMsaMisc0Bpc8);
+            const uint32_t fmtCur = R2(reg::kFmtBitDepthControl[0]);
+            const DeepColorRegs dc8 = computeDeepColorRegs(false, fmtCur, 0u, 0u, 0u, 0u);
+            W2(reg::kFmtBitDepthControl[0], dc8.fmtBitDepthControl);
+            W2(fifoReg, (R2(fifoReg) & ~bit::kFifoOutputPixelMode) |
+                        (dpTwoPix ? bit::kFifoOutputPixelMode : 0u));
         }
         W2(reg::kOptcInputGlobalControl, (R2(reg::kOptcInputGlobalControl) & bit::kOptcConfigMask) | bit::kOptcUnderflowClear);
     }
@@ -3417,11 +3544,26 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
         W2(fifoReg, f | bit::kFifoEnable);
         return reset && released;
     };
-    fifoReset();
     if (isDp) {
-        W2(dpStreamReg, R2(dpStreamReg) | 1u);
-        if (!waitFor(dpStreamReg, 1u << 16, 1u << 16, 100)) failAt(8);
+        // Match enc32_stream_encoder_dp_unblank(): stream off, reset steer FIFO + clear sticky overflow flags,
+        // reset/enable DIG FIFO once, prime 100us, then enable DP_VID_STREAM.
+        const uint32_t stBase = R2(dpSteerReg) & ~(bit::kDpSteerFifoReset | bit::kDpSteerOverflowAck | bit::kDpTuOverflowAck);
+        W2(dpStreamReg, R2(dpStreamReg) & ~bit::kDpStreamEnable);
+        waitFor(dpStreamReg, bit::kDpStreamActive, 0, 50);
+        W2(dpSteerReg, stBase | bit::kDpSteerFifoReset | bit::kDpSteerOverflowAck | bit::kDpTuOverflowAck);
+        IODelay(10);
+        W2(dpSteerReg, stBase);
+        fifoReset();
+        IODelay(100);
+        W2(dpStreamReg, R2(dpStreamReg) | bit::kDpStreamEnable);
+        if (!waitFor(dpStreamReg, bit::kDpStreamActive, bit::kDpStreamActive, 100)) failAt(8);
+        IOSleep(20);
+        // Clear any transient pre-stream overflow flag once active, then verify steady-state zero overflow.
+        W2(dpSteerReg, stBase | bit::kDpSteerOverflowAck | bit::kDpTuOverflowAck);
+        IODelay(10);
+        W2(dpSteerReg, stBase);
     } else {
+        fifoReset();
         buildTransmitterCmd(cmd, dcn321Link, kTransmitterEnable, ok ? m.pclk_khz : selMode.pclk_khz);
         if (!dcn321DmubCmd(cmd)) failAt(8);
         IOSleep(20);
@@ -3440,6 +3582,9 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
         IOSleep(5);
         if (R2(fifoReg) & bit::kFifoError) failAt(10);
     }
+    if (isDp && (R2(dpSteerReg) & (bit::kDpSteerOverflowFlag | bit::kDpTuOverflowFlag))) {
+        failAt(13);
+    }
     const uint32_t fc0 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
     IOSleep(static_cast<uint32_t>(2 * frameMs));
     const uint32_t fc1 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
@@ -3454,6 +3599,24 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
     const uint32_t optcNow = R2(reg::kOptcInputGlobalControl);
     const uint32_t fifoNow = R2(fifoReg);
     const uint32_t hubpNow = R2(reg::kHubp0Cntl);
+    if (isDp) {
+        uint8_t sinkSt[4] {};
+        const bool sinkOk = dpcdRead(dcn321Link.dp.aux, 0x202, sinkSt, 4);
+        const uint32_t dpcd202 = sinkOk ? (static_cast<uint32_t>(sinkSt[0]) | (static_cast<uint32_t>(sinkSt[1]) << 8) |
+                                           (static_cast<uint32_t>(sinkSt[2]) << 16) | (static_cast<uint32_t>(sinkSt[3]) << 24)) : 0xffffffffu;
+        const uint32_t dig = dcn321Link.dig;
+        const char *const dn[] = {"boot_rate", "boot_lanes", "rate", "lanes", "retrained", "train_ok", "dpcd_ok", "dpcd_0_3",
+                                  "picked", "req_rate", "req_lanes", "tx_fail", "sym_after", "cr_tries", "eq_tries", "fallbacks",
+                                  "dpcd_202_205", "vid_stream", "steer_fifo", "vid_timing", "vid_m", "vid_n", "be_cntl", "be_en", "link_cntl",
+                                  "dto_phase", "two_pix", "pix_div", "dp_pix_fmt", "dp_msa_color"};
+        const uint32_t dv[] = {dpBootRate, dpBootLanes, dcn321Link.dp.rate, dcn321Link.dp.lanes, dpRetrained, dpTrainOk, dpDpcdOk, dpDpcd03,
+                               dpPicked, dpReqRate, dpReqLanes, dpTxFail, dpSymAfter, dpCrTries, dpEqTries, dpFallbacks,
+                               dpcd202, R2(dpStreamReg), R2(dpSteerReg), R2(dpVidTimingReg), R2(dpVidMReg), R2(dpVidNReg),
+                               R2(reg::kDig0BeCntl + dig * reg::kDigStride), R2(reg::kDig0BeEnCntl + dig * reg::kDigStride),
+                               R2(reg::kDp0LinkCntl + dig * reg::kDigStride), haveB1 ? rd((b1 + reg::kDpDto0Phase) * 4u) : 0u,
+                               dpTwoPix ? 1u : 0u, haveB1 ? rd((b1 + reg::kOtgPixelRateDiv) * 4u) : 0u, R2(dpPixFmtReg), R2(dpMsaColorReg)};
+        rnPublish(this, restoring ? "dcn321-dp-modeset-restore" : "dcn321-dp-modeset", dn, dv, sizeof(dv) / sizeof(dv[0]));
+    }
     const char *const ln[] = {"ok", "failed_step", "underflow", "frames_advancing", "width", "height", "pclk_khz",
                               "measured_pclk_khz", "measured_refresh", "dentist_before", "dentist_after",
                               "optc", "fifo", "hubp_after"};
