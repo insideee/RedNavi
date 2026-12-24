@@ -5844,7 +5844,8 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-record-surface")) {
-        recordSurfHead(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+        // RedNaviProbe is always Head 0 (regardless of IOKit FB probe order / Accel2 pipeIdx)
+        recordSurfHead(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), 0u);
         return kIOReturnSuccess;
     }
     if (name && name->isEqualTo("rednavi-gpu-present")) return presentStaged(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
