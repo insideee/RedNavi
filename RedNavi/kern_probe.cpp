@@ -105,8 +105,10 @@
 #include "gc_regs.h"
 #include "asic.h"
 #include "navi33_dcn321.h"
+#include "navi33_dp_train.h"
 #include "navi33_modeset.h"
 #include "navi33_multipipe.h"
+#include "navi33_vbios_display.h"
 #include "smu13_policy.h"
 #include "rn/hooks.h"
 
@@ -365,6 +367,7 @@ class RedNaviProbe : public IOService {
     void dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link, uint8_t ddcLine, uint32_t edidBytes);
     bool dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool writeSize, bool restoring);
     IOReturn dcn321SetModeLive(uint32_t index);
+    void dcn321ProbeDp();
     bool dcn321ModesetReady {false};
     bool dcn321RestoreFailed {false};
     bool dcn321DmubUp {false};
@@ -3344,6 +3347,269 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
     }
     IOLockUnlock(modeLock);
     return rc;
+}
+
+// Opt-in DCN 3.2.1 DisplayPort probe (rednavi_dcn321_dp=1: VBIOS connector table + HPD + AUX DPCD/EDID;
+// rednavi_dcn321_dp=2: also tests DMUB transmitter + DP 1.4 SST link training and then turns the DP
+// transmitter back off, leaving the active HDMI pipe untouched).
+void RedNaviProbe::dcn321ProbeDp() {
+    uint32_t dpArg = 0;
+    if (!PE_parse_boot_argn("rednavi_dcn321_dp", &dpArg, sizeof(dpArg)) || dpArg == 0u) return;
+    uint32_t b1 = 0, b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    if (!vbiosCopy) dumpVbios();
+    if (!vbiosCopy) {
+        setProperty("dcn321-dp-status", "no vbios");
+        return;
+    }
+
+    rn_navi33::vbios::ConnectorTable tbl {};
+    if (!rn_navi33::vbios::parseDisplayObjects(
+            static_cast<const uint8_t *>(vbiosCopy->getBytesNoCopy()),
+            vbiosCopy->getLength(), &tbl) || !tbl.valid) {
+        setProperty("dcn321-dp-status", "vbios connector parse failed");
+        return;
+    }
+
+    // 1. Read HPD0..4_DC_HPD_INT_STATUS (read-only) and publish connector + HPD inventory.
+    uint32_t hpdRaw[5] {};
+    uint32_t connectedMask = 0, dpConnMask = 0, hdmiConnMask = 0;
+    for (uint32_t i = 0; i < 5u; i++) {
+        const uint32_t off = (b2 + rn_navi33::modeset::reg::kHpd0IntStatus + i * rn_navi33::modeset::reg::kHpdStride) * 4u;
+        hpdRaw[i] = off + 4u <= regs->getLength() ? rd(off) : 0xffffffffu;
+        if (rn_navi33::modeset::hpdSenseConnected(hpdRaw[i])) connectedMask |= (1u << i);
+    }
+
+    uint32_t dpCount = 0, hdmiCount = 0;
+    int pickIdx = -1;
+    for (uint32_t i = 0; i < tbl.count; i++) {
+        const auto &c = tbl.entries[i];
+        if (!c.valid || c.hpdSel >= 5u) continue;
+        const bool conn = (connectedMask & (1u << c.hpdSel)) != 0u;
+        if (c.linkType == rn_navi33::modeset::LinkType::DisplayPort) {
+            dpCount++;
+            if (conn) {
+                dpConnMask |= (1u << c.hpdSel);
+                if (pickIdx < 0 && !(dcn321Link.valid && dcn321Link.dig == c.dig)) pickIdx = static_cast<int>(i);
+            }
+        } else if (c.linkType == rn_navi33::modeset::LinkType::Hdmi) {
+            hdmiCount++;
+            if (conn) hdmiConnMask |= (1u << c.hpdSel);
+        }
+    }
+    {
+        const char *const hn[] = {"hpd0", "hpd1", "hpd2", "hpd3", "hpd4", "connected_mask", "dp_connected_mask", "hdmi_connected_mask", "vbios_count", "dp_count", "hdmi_count"};
+        const uint32_t hv[] = {hpdRaw[0], hpdRaw[1], hpdRaw[2], hpdRaw[3], hpdRaw[4], connectedMask, dpConnMask, hdmiConnMask, tbl.count, dpCount, hdmiCount};
+        rnPublish(this, "dcn321-hpd", hn, hv, sizeof(hv) / sizeof(hv[0]));
+    }
+    if (pickIdx < 0) {
+        setProperty("dcn321-dp-status", "no connected DP monitor detected on HPD");
+        return;
+    }
+
+    const auto &conn = tbl.entries[pickIdx];
+    const uint32_t aux = conn.ddcLine;
+    if (aux >= 5u || conn.dig >= 5u || conn.phyId >= 5u) {
+        setProperty("dcn321-dp-status", "invalid DP connector indices");
+        return;
+    }
+
+    // 2. Configure ONLY this DP connector's AUX pad (DC_GPIO_DDCn_MASK, DC_GPIO_AUX_CTRL_5, DP_AUXn_AUX_CONTROL).
+    const uint32_t maskReg = (b2 + 0x28d0u + aux * 4u) * 4u;
+    const uint32_t ctrlReg = (b2 + 0x291du) * 4u;
+    const uint32_t cntlReg = (b2 + rn_navi33::modeset::reg::kAux0Control + aux * rn_navi33::modeset::reg::kAuxStride) * 4u;
+    const uint32_t rxReg = cntlReg + 0x0bu * 4u;
+    const uint32_t padMaskBefore = rd(maskReg), padCtrlBefore = rd(ctrlReg), auxCntlBefore = rd(cntlReg);
+    wr(maskReg, (padMaskBefore & ~((1u << 0) | (1u << 8))) | (1u << 4) | (1u << 12) | (1u << 16));
+    wr(ctrlReg, padCtrlBefore & ~(1u << (12u + aux)));
+    wr(rxReg, rd(rxReg) | (1u << 16));
+    const uint32_t cntl = (auxCntlBefore & ~(7u << 20)) | (static_cast<uint32_t>(conn.hpdSel) << 20);
+    wr(cntlReg, cntl | (1u << 0) | (1u << 4));
+    for (int i = 0; i < 100 && !(rd(cntlReg) & (1u << 5)); i++) IODelay(10);
+    wr(cntlReg, (rd(cntlReg) | (1u << 0)) & ~(1u << 4));
+    for (int i = 0; i < 100 && (rd(cntlReg) & (1u << 5)); i++) IODelay(10);
+
+    // 3. Read DPCD 0x0000..0x000E via AUX.
+    uint8_t dpcd[16] {};
+    uint32_t auxStatus = 0, auxReply = 0;
+    bool auxOk = false;
+    for (int i = 0; i < 5 && !auxOk; i++) {
+        auxOk = auxTransfer(aux, 0x90, 0, dpcd, 16, &auxStatus, &auxReply);
+        if (!auxOk) IOSleep(2);
+    }
+    rn_navi33::dp_train::SinkCaps caps {};
+    const bool capsOk = auxOk && rn_navi33::dp_train::parseSinkCaps(dpcd, &caps);
+
+    // 4. Read 128/256-byte EDID over I2C-over-AUX (I2C addr 0x50).
+    uint8_t edidRaw[256] {};
+    uint32_t edidBytes = 0;
+    bool edidOk = false;
+    rn_edid_info edidInfo {};
+    if (auxOk) {
+        auto auxI2cBlock = [&](uint8_t offset, uint8_t *dst, uint32_t len) -> bool {
+            uint32_t st = 0, rep = 0;
+            uint8_t offByte = offset;
+            if (!auxTransfer(aux, 0x40, 0x50, &offByte, 1, &st, &rep)) return false;
+            for (uint32_t pos = 0; pos < len; pos += 16) {
+                const uint32_t chunk = (len - pos) < 16 ? (len - pos) : 16;
+                const uint32_t act = (pos + chunk < len) ? 0x50u : 0x10u;
+                bool chunkOk = false;
+                for (int r = 0; r < 6 && !chunkOk; r++) {
+                    chunkOk = auxTransfer(aux, act, 0x50, dst + pos, chunk, &st, &rep);
+                    if (!chunkOk) IODelay(400);
+                }
+                if (!chunkOk) return false;
+            }
+            return true;
+        };
+        static const uint8_t kHdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+        if (auxI2cBlock(0, edidRaw, 128) && memcmp(edidRaw, kHdr, sizeof(kHdr)) == 0) {
+            uint8_t sum = 0;
+            for (int i = 0; i < 128; i++) sum = static_cast<uint8_t>(sum + edidRaw[i]);
+            if (sum == 0) {
+                edidBytes = 128;
+                if (edidRaw[126] >= 1 && auxI2cBlock(128, edidRaw + 128, 128)) {
+                    uint8_t extSum = 0;
+                    for (int i = 128; i < 256; i++) extSum = static_cast<uint8_t>(extSum + edidRaw[i]);
+                    if (extSum == 0) edidBytes = 256;
+                }
+                edidOk = rn_edid_parse(edidRaw, edidBytes, &edidInfo) == 0;
+            }
+        }
+    }
+
+    const uint32_t natW = (edidOk && edidInfo.mode_count > 0) ? edidInfo.modes[0].hactive : 0u;
+    const uint32_t natH = (edidOk && edidInfo.mode_count > 0) ? edidInfo.modes[0].vactive : 0u;
+    const uint32_t natHz = (edidOk && edidInfo.mode_count > 0) ? edidInfo.modes[0].refresh_hz : 0u;
+    {
+        const char *const pn[] = {"conn_idx", "phy", "dig", "hpd", "aux", "aux_ok", "caps_ok",
+                                  "dpcd_rev", "max_rate", "max_lanes", "enhanced", "tps3", "tps4",
+                                  "aux_status", "aux_reply", "edid_ok", "edid_bytes", "edid_modes",
+                                  "native_w", "native_h", "native_hz"};
+        const uint32_t pv[] = {static_cast<uint32_t>(pickIdx), conn.phyId, conn.dig, conn.hpdSel, aux,
+                               auxOk ? 1u : 0u, capsOk ? 1u : 0u, caps.rev, caps.maxLinkRate, caps.maxLaneCount,
+                               caps.enhancedFraming ? 1u : 0u, caps.tps3Supported ? 1u : 0u, caps.tps4Supported ? 1u : 0u,
+                               auxStatus, auxReply, edidOk ? 1u : 0u, edidBytes, edidOk ? edidInfo.mode_count : 0u,
+                               natW, natH, natHz};
+        rnPublish(this, "dcn321-dp-probe", pn, pv, sizeof(pv) / sizeof(pv[0]));
+    }
+    if (edidBytes > 0) {
+        if (OSData *ed = OSData::withBytes(edidRaw, edidBytes)) { setProperty("dcn321-dp-edid", ed); ed->release(); }
+    }
+    IOLog("RedNavi: DCN 3.2.1 DP probe: port[%d] phy=%u dig=%u hpd=%u aux=%u auxOk=%d dpcd=%02x/%02x/%ux edidOk=%d (%ux%u@%u, %u modes)\n",
+          pickIdx, conn.phyId, conn.dig, conn.hpdSel, aux, auxOk ? 1 : 0, caps.rev, caps.maxLinkRate, caps.maxLaneCount,
+          edidOk ? 1 : 0, natW, natH, natHz, edidOk ? edidInfo.mode_count : 0u);
+
+    // 5. Optional Step 2 (rednavi_dcn321_dp=2): test DMUB transmitter + DP 1.4 SST link training, then power DP PHY back off.
+    if (dpArg < 2u || !capsOk) {
+        setProperty("dcn321-dp-status", auxOk ? "probe ok (set rednavi_dcn321_dp=2 to test link training)" : "aux failed");
+        return;
+    }
+    if (!dcn321DmubUp && !dcn321AttachDmub(b2)) {
+        setProperty("dcn321-dp-status", "dmub unavailable for DP training");
+        return;
+    }
+
+    const uint32_t symclkBefore = rd((b1 + rn_navi33::modeset::reg::kSymClkEnable[conn.phyId]) * 4u);
+    auto sendDpTx = [&](uint8_t action, uint8_t modeOrLane, uint8_t lanes, uint32_t symclk10k) -> bool {
+        uint8_t cmd[64] {};
+        cmd[0] = 128; cmd[1] = 1; cmd[3] = 60;
+        cmd[4 + 0] = conn.phyId;
+        cmd[4 + 1] = action;
+        cmd[4 + 2] = modeOrLane;
+        cmd[4 + 3] = lanes;
+        memcpy(cmd + 4 + 4, &symclk10k, 4);
+        cmd[4 + 8] = static_cast<uint8_t>(conn.hpdSel + 1u);
+        cmd[4 + 9] = 0;
+        cmd[4 + 10] = (action == 1) ? 0 : 19;   // CONNECTOR_OBJECT_ID_DISPLAYPORT
+        cmd[4 + 11] = (action == 11) ? 0xf6 : 0xf4;
+        return dcn321DmubCmd(cmd);
+    };
+
+    const uint32_t dig = conn.dig;
+    const uint32_t digBeCntl = (b2 + rn_navi33::modeset::reg::kDig0BeCntl + dig * rn_navi33::modeset::reg::kDigStride) * 4u;
+    const uint32_t dpLinkCntl = (b2 + rn_navi33::dp_train::kRegDpLinkCntl + dig * rn_navi33::modeset::reg::kDigStride) * 4u;
+    const uint32_t dpConfig = (b2 + rn_navi33::dp_train::kRegDpConfig + dig * rn_navi33::modeset::reg::kDigStride) * 4u;
+    const uint32_t dpDphyCntl = (b2 + rn_navi33::dp_train::kRegDpDphyCntl + dig * rn_navi33::modeset::reg::kDigStride) * 4u;
+    const uint32_t dpPatSel = (b2 + rn_navi33::dp_train::kRegDpDphyTrainingPatternSel + dig * rn_navi33::modeset::reg::kDigStride) * 4u;
+    const uint32_t dpScram = (b2 + rn_navi33::dp_train::kRegDpDphyScramCntl + dig * rn_navi33::modeset::reg::kDigStride) * 4u;
+    auto upd = [&](uint32_t regByte, uint32_t mask, uint32_t val) { wr(regByte, (rd(regByte) & ~mask) | (val & mask)); };
+
+    uint8_t startRate = caps.maxLinkRate;
+    uint8_t startLanes = caps.maxLaneCount;
+    if (edidOk && edidInfo.mode_count > 0) {
+        rn_navi33::dp_train::selectConfigForMode(caps, edidInfo.modes[0].pclk_khz, 24u, &startRate, &startLanes);
+    }
+
+    uint8_t d3 = 2, d0 = 1;
+    dpcdWrite(aux, 0x600, &d3, 1);
+    bool initOk = sendDpTx(7, 0, startLanes, 0);
+    bool phyActive = false;
+    uint8_t activeRate = 0, activeLanes = 0;
+    uint32_t symclkAfter = 0;
+
+    auto setPhyLink = [&](uint8_t rate, uint8_t lanes, const uint8_t swing[4], const uint8_t pre[4]) -> bool {
+        const uint32_t symclk10k = static_cast<uint32_t>(rate) * 2700u;
+        if (!phyActive || rate != activeRate || lanes != activeLanes) {
+            if (phyActive) sendDpTx(0, 0, activeLanes, 0);
+            if (!sendDpTx(1, 0, lanes, symclk10k)) return false;
+            symclkAfter = rd((b1 + rn_navi33::modeset::reg::kSymClkEnable[conn.phyId]) * 4u);
+            if (!(symclkAfter & 1u)) return false;   // NEVER touch DIG registers while PHY symbol clock is off
+            upd(digBeCntl, 7u << 28, static_cast<uint32_t>(conn.hpdSel) << 28);
+            upd(digBeCntl, 0xFu << 16, 0);           // DIG_MODE = DP
+            upd(dpConfig, 3u, static_cast<uint32_t>(lanes - 1u));
+            upd(dpScram, 1u << 4, 1u << 4);
+            for (int r = 0; r < 5; r++) { if (dpcdWrite(aux, 0x600, &d0, 1)) break; IOSleep(2); }
+            IOSleep(10);
+            phyActive = true;
+            activeRate = rate;
+            activeLanes = lanes;
+        }
+        for (uint8_t i = 0; i < lanes; i++) {
+            const uint8_t drive = rn_navi33::dp_train::encodeLaneDrive(swing[i], pre[i]);
+            sendDpTx(11, drive, lanes, symclk10k);
+        }
+        return true;
+    };
+
+    auto setHwPattern = [&](uint8_t dpcdTps) {
+        if (!phyActive) return;
+        if (dpcdTps == rn_navi33::dp_train::kTpsDisable) {
+            upd(dpLinkCntl, 1u << 4, 1u << 4);       // DP_LINK_TRAINING_COMPLETE
+            return;
+        }
+        uint32_t hwPat = rn_navi33::dp_train::kHwPatTps1;
+        if (dpcdTps == rn_navi33::dp_train::kTps2) hwPat = rn_navi33::dp_train::kHwPatTps2;
+        else if (dpcdTps == rn_navi33::dp_train::kTps3) hwPat = rn_navi33::dp_train::kHwPatTps3;
+        else if (dpcdTps == rn_navi33::dp_train::kTps4) hwPat = rn_navi33::dp_train::kHwPatTps4;
+        upd(dpPatSel, 3u, hwPat);
+        upd(dpLinkCntl, 1u << 4, 0);
+        upd(dpDphyCntl, 1u << 16, 0);
+    };
+
+    auto auxRd = [&](uint32_t addr, uint8_t *buf, uint32_t len) -> bool { return dpcdRead(aux, addr, buf, len); };
+    auto auxWr = [&](uint32_t addr, const uint8_t *buf, uint32_t len) -> bool { return dpcdWrite(aux, addr, buf, len); };
+    auto delayUs = [&](uint32_t us) { if (us >= 1000u) IOSleep((us + 999u) / 1000u); else IODelay(us); };
+
+    rn_navi33::dp_train::TrainResult tr = rn_navi33::dp_train::trainLink(
+        caps, startRate, startLanes, auxRd, auxWr, setPhyLink, setHwPattern, delayUs);
+
+    uint8_t laneSt[3] {};
+    dpcdRead(aux, 0x202, laneSt, 3);
+    if (phyActive) sendDpTx(0, 0, activeLanes, 0);   // leave DP transmitter cleanly off after test
+
+    {
+        const char *const tn[] = {"init_ok", "ok", "rate", "lanes", "cr_attempts", "eq_attempts", "fallbacks",
+                                  "lane01", "lane23", "align", "symclk_before", "symclk_after"};
+        const uint32_t tv[] = {initOk ? 1u : 0u, tr.ok ? 1u : 0u, tr.trainedRate, tr.trainedLanes,
+                               tr.crAttempts, tr.eqAttempts, tr.fallbackCount,
+                               laneSt[0], laneSt[1], laneSt[2], symclkBefore, symclkAfter};
+        rnPublish(this, "dcn321-dp-train", tn, tv, sizeof(tv) / sizeof(tv[0]));
+    }
+    setProperty("dcn321-dp-status", tr.ok ? "DP link training PASSED" : "DP link training failed");
+    IOLog("RedNavi: DCN 3.2.1 DP train: ok=%d rate=0x%02x lanes=%u cr=%u eq=%u fb=%u st=%02x,%02x,%02x symclk 0x%x->0x%x\n",
+          tr.ok ? 1 : 0, tr.trainedRate, tr.trainedLanes, tr.crAttempts, tr.eqAttempts, tr.fallbackCount,
+          laneSt[0], laneSt[1], laneSt[2], symclkBefore, symclkAfter);
 }
 
 void RedNaviProbe::dcnReplay() {
@@ -6879,6 +7145,7 @@ bool RedNaviProbe::start(IOService *provider) {
             uclkApply(!rnUclkMayChange(selMode));
             IOLockUnlock(modeLock);
         }
+        dcn321ProbeDp();
         registerService();
         if (gpuLive && smuEnabled && !getProperty("gfx-init-error") && !getProperty("sdma-skip") && !getProperty("mes-skip"))
             powerStart();
