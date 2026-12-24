@@ -312,7 +312,7 @@ struct ThermalGovernor {
         const u32 span = ceilingMhz - floorMhz;
         targetMhz = band == ThermalBand::Hot ? floorMhz
                   : band == ThermalBand::Warm ? floorMhz + span / 3
-                  : band == ThermalBand::Light ? floorMhz + span / 2
+                  : band == ThermalBand::Light ? floorMhz + span / 8
                   : ceilingMhz;
         if (targetMhz == appliedMhz || (!appliedMhz && targetMhz == ceilingMhz)) return true;
         const u32 reqArg = targetMhz == ceilingMhz ? 0xFFFFu : targetMhz;

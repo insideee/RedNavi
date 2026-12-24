@@ -3282,6 +3282,8 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool w
     return ok;
 }
 
+static bool rnUclkMayChange(const rn_mode &m);
+
 IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
     if (!modeLock) return kIOReturnNotReady;
     IOLockLock(modeLock);
@@ -3297,6 +3299,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         return kIOReturnUnsupportedMode;
     }
     const bool resChange = (m.hactive != selMode.hactive || m.vactive != selMode.vactive);
+    uclkApply(true);   // keep UCLK at the top while timing changes
     dcn321GuardSet("armed-switch");
     trace("dcn321: setmode start");
     IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u (writeSize=%d)\n",
@@ -3318,6 +3321,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
         dcn321PublishModeset(static_cast<uint32_t>(dcn321RestoreFailed ? rn_navi33::modeset::Reason::RestoreFailed
                                                                         : rn_navi33::modeset::Reason::Ok));
+        uclkApply(!rnUclkMayChange(selMode));
         rc = kIOReturnIOError;
     } else {
         trace("dcn321: setmode ok");
@@ -3334,6 +3338,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         setProperty("fb-current-mode", static_cast<uint64_t>(index), 32);
         if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
         if (cursorHave) cursorProgram(true);
+        uclkApply(!rnUclkMayChange(selMode));
         dcn321GuardSet("idle");
         dcn321PublishModeset(static_cast<uint32_t>(rn_navi33::modeset::Reason::Ok));
     }
@@ -6869,6 +6874,11 @@ bool RedNaviProbe::start(IOService *provider) {
         if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
         setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
         setProperty("gfx-queue-ready", queuesReady ? kOSBooleanTrue : kOSBooleanFalse);
+        if (fbReady && modeLock && selMode.pclk_khz) {
+            IOLockLock(modeLock);
+            uclkApply(!rnUclkMayChange(selMode));
+            IOLockUnlock(modeLock);
+        }
         registerService();
         if (gpuLive && smuEnabled && !getProperty("gfx-init-error") && !getProperty("sdma-skip") && !getProperty("mes-skip"))
             powerStart();
