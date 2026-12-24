@@ -251,10 +251,14 @@ class AMDRedNaviFB : public IOFramebuffer {
 
     thread_call_t deferCall {nullptr};
     static rn_display::MatchGate matchGate;
+    static volatile uint32_t head0Started;
     static void matchAfterAccelerator(thread_call_param_t instance, thread_call_param_t arg) {
         auto *self = static_cast<AMDRedNaviFB *>(instance);
         auto *provider = static_cast<IOService *>(arg);
         const uint64_t provId = provider->getRegistryEntryID();
+        uint64_t provHead = 0;
+        if (OSNumber *hn = OSDynamicCast(OSNumber, provider->getProperty("head-index")))
+            provHead = hn->unsigned64BitValue();
         IOService *pci = provider->getProvider();
         IOService *accel = nullptr;
         uint64_t deadline = 0, now = 0;
@@ -275,6 +279,18 @@ class AMDRedNaviFB : public IOFramebuffer {
         const bool paired = accel && pci && accel->getProvider() == pci &&
                             rn_display::propStringEq(accel, "display-bringup-mode", "ordered-inherit");
         if (accel) accel->release();
+        // Ensure Head 0 (RedNaviProbe) always matches AMDRedNaviFB and claims pipe 0 before Head 1 registers,
+        // preventing IOKit race swaps between pipe 0/1 and AAPL,DisplayPipe / IOFBDependentIndex.
+        if (provHead > 0) {
+            uint64_t h0Deadline = 0, h0Now = 0;
+            clock_interval_to_deadline(1500, NSEC_PER_MSEC, &h0Deadline);
+            while (!__atomic_load_n(&head0Started, __ATOMIC_ACQUIRE)) {
+                clock_get_uptime(&h0Now);
+                if (h0Now >= h0Deadline) break;
+                IOSleep(10);
+            }
+            if (__atomic_load_n(&head0Started, __ATOMIC_ACQUIRE)) IOSleep(20);
+        }
         provider->setProperty("rednavi-fb-match", paired ? "accelerator registered" : (pci ? "fallback" : "no pci parent"));
         matchGate.release(provId);
         if (!(provider->getState() & kIOServiceInactiveState)) provider->registerService();
@@ -405,10 +421,12 @@ public:
                 thread_call_enter1_delayed(pc, pc, dl);
             }
         }
+        if (headIndex == 0) __atomic_store_n(&head0Started, 1u, __ATOMIC_RELEASE);
         return true;
     }
 
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (headIndex == 0) __atomic_store_n(&head0Started, 0u, __ATOMIC_RELEASE);
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
         if (vblTimer) { vblTimer->cancelTimeout(); getWorkLoop()->removeEventSource(vblTimer); vblTimer->release(); vblTimer = nullptr; }
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
@@ -987,5 +1005,6 @@ public:
 };
 
 rn_display::MatchGate AMDRedNaviFB::matchGate;
+volatile uint32_t AMDRedNaviFB::head0Started {0};
 
 OSDefineMetaClassAndStructors(AMDRedNaviFB, IOFramebuffer)

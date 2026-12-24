@@ -424,6 +424,22 @@ public:
     virtual void _RESERVEDAppleGraphicsDeviceControl7();   // slot 275
 };
 static_assert(sizeof(IOService) < 272, "AppleGraphicsDeviceControl is 272 bytes in the registry");
+static uint32_t fbHeadIndex(IOFramebuffer *fb, uint32_t fallback) {
+    if (fb) {
+        if (IOService *prov = fb->getProvider()) {
+            if (OSNumber *hn = OSDynamicCast(OSNumber, prov->getProperty("head-index"))) {
+                uint64_t v = hn->unsigned64BitValue();
+                if (v < kRNMaxPipes) return static_cast<uint32_t>(v);
+            }
+        }
+        if (OSNumber *di = OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex"))) {
+            uint64_t v = di->unsigned64BitValue();
+            if (v < kRNMaxPipes) return static_cast<uint32_t>(v);
+        }
+    }
+    return fallback < kRNMaxPipes ? fallback : 0u;
+}
+
 class RedNaviGraphicsControl : public AppleGraphicsDeviceControl {
     OSDeclareDefaultStructors(RedNaviGraphicsControl)
 public:
@@ -474,8 +490,10 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         RNGpuCaps *c = reinterpret_cast<RNGpuCaps *>(out);
         memset(c, 0, sizeof(*c));
         uint64_t fbPtrs[kRNMaxPipes] {};
-        const uint32_t cnt = gFbCount <= kRNMaxPipes ? gFbCount : kRNMaxPipes;
-        for (uint32_t i = 0; i < cnt; i++) fbPtrs[i] = reinterpret_cast<uint64_t>(gFbs[i]);
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < kRNMaxPipes; i++) {
+            if (gFbs[i]) fbPtrs[cnt++] = reinterpret_cast<uint64_t>(gFbs[i]);
+        }
         const auto caps = rn_navi33::multipipe::buildAgdcCaps(fbPtrs, cnt);
         c->portMask = caps.portMask;
         for (int i = 0; i < 4; i++) c->count[i] = caps.count[i];
@@ -483,7 +501,8 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
         c->pci = reinterpret_cast<uint64_t>(gControlPCI);
         for (uint32_t i = 0; i < caps.maxFramebuffers && i < 20; i++) c->framebuffer[i] = caps.framebuffers[i];
         rnNote("0x980 answered: heads=%u portMask=0x%llx fb0=%p fb1=%p", c->maxFramebuffers, c->portMask,
-               (void *)(cnt > 0 ? gFbs[0] : nullptr), (void *)(cnt > 1 ? gFbs[1] : nullptr));
+               (void *)(cnt > 0 ? reinterpret_cast<void *>(fbPtrs[0]) : nullptr),
+               (void *)(cnt > 1 ? reinterpret_cast<void *>(fbPtrs[1]) : nullptr));
         return kIOReturnSuccess;
     }
     // Command 0x921 (link configuration of one head) and 0x711 (extended capability, type 0x10 = plane scaler): both are what CoreDisplay's display-pipe set-up reads before it builds the
@@ -523,7 +542,7 @@ IOReturn RedNaviGraphicsControl::vendor_doDeviceAttribute(unsigned int cmd, unsi
             *reinterpret_cast<uint32_t *>(o + 0xa4) = 1 + idx;
             *reinterpret_cast<uint32_t *>(o + 0xa8) = 0;
             *reinterpret_cast<uint32_t *>(o + 0xac) = 1;
-            if (n <= 60) rnNote("0x921 answered: %ux%u, %llu Hz pixel clock, htotal %u vtotal %u", m->hactive, m->vactive, hz, m->htotal, m->vtotal);
+            if (n <= 60) rnNote("0x921[idx %u] answered: %ux%u, %llu Hz pixel clock, htotal %u vtotal %u", idx, m->hactive, m->vactive, hz, m->htotal, m->vtotal);
             return kIOReturnSuccess;
         }
         uint32_t type = *reinterpret_cast<uint32_t *>(o + 4);
@@ -706,11 +725,12 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     const RNPipeSlot *ps = slotForPipe(this);
     IOFramebuffer *fb = (ps && ps->fb) ? ps->fb : gFb;
     const uint32_t pipeIdx = ps ? ps->pipeIndex : 0u;
+    const uint32_t headIdx = fbHeadIndex(fb, pipeIdx);
     IOService *prov = fb ? fb->getProvider() : nullptr;
     if (prov) {
         static const OSSymbol *recSym;
         if (!recSym) recSym = OSSymbol::withCString("rednavi-record-surface");
-        if (recSym) prov->callPlatformFunction(recSym, true, reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())), reinterpret_cast<void *>(static_cast<uintptr_t>(pipeIdx)), nullptr, nullptr);
+        if (recSym) prov->callPlatformFunction(recSym, true, reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())), reinterpret_cast<void *>(static_cast<uintptr_t>(headIdx)), nullptr, nullptr);
     }
     {   // The Metal plug-in renders CoreDisplay's passes on the card and copies each finished frame into the scanout itself (RN_PRESENT_FRAME_DONE): then the surface is not read here.
         static const OSSymbol *framesSym;
@@ -1426,13 +1446,14 @@ void *RedNaviAccel2::newDisplayPipe() {
     return p;
 }
 void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
-    rnNote("createDisplayPipe(%p %s, %u)", (void *)fb, fb ? fb->getName() : "-", index);
+    const uint32_t headIdx = fbHeadIndex(fb, index);
+    rnNote("createDisplayPipe(%p %s, pipeIdx=%u head=%u)", (void *)fb, fb ? fb->getName() : "-", index, headIdx);
     bool isOurs = (fb && fb->metaCast("AMDRedNaviFB"));
-    if (isOurs && index < kRNMaxPipes) {
-        if (gFbs[index] != fb) {
-            if (gFbs[index]) gFbs[index]->release();
+    if (isOurs && headIdx < kRNMaxPipes) {
+        if (gFbs[headIdx] != fb) {
+            if (gFbs[headIdx]) gFbs[headIdx]->release();
             fb->retain();
-            gFbs[index] = fb;
+            gFbs[headIdx] = fb;
         }
         uint32_t cnt = 0;
         for (uint32_t i = 0; i < kRNMaxPipes; i++) if (gFbs[i]) cnt = i + 1;
@@ -1441,7 +1462,7 @@ void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
         else if (!gFb) gFb = fb;
     }
     void *r = IOGraphicsAccelerator2::createDisplayPipe(fb, index);
-    rnNote("createDisplayPipe -> %p (idx=%u gFbCount=%u/%u)", r, index, gFbCount, gExpectedHeads);
+    rnNote("createDisplayPipe -> %p (pipeIdx=%u head=%u gFbCount=%u/%u)", r, index, headIdx, gFbCount, gExpectedHeads);
     if (rnOrderedInherit()) {
         if (r && isOurs) {
             IOLockLock(gUpLock);
