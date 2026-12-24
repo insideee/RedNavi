@@ -2677,9 +2677,9 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res, bool i
     gGfxBlk = blk;
     gGfxWptr = 0;
     rn_gc_safe_mode(adev, 1);
-    // gfx_v11_0_cp_set_doorbell_range: the graphics doorbells, from gfx_ring0 to the end of the graphics user queues (0x100)
-    WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_LOWER, (0x8B * 2) << 2);
-    WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_UPPER, (0x100 * 2) << 2);
+    // gfx_v11_0_cp_set_doorbell_range: the graphics doorbells, from gfx_ring0 (0x8B) to 0xFF (0x7f8, matching gfxInitRegisters and Linux capture)
+    WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_LOWER, (0x8Bu * 2) << 2);
+    WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_UPPER, (0xffu * 2) << 2);
     res->step = 1;
     // The hand-programmed graphics ring test left its hardware queue active: the MES maps a free one.
     grbmSelect(adev, 0, 0, 0, 0);
