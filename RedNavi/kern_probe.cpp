@@ -4500,14 +4500,17 @@ bool RedNaviProbe::dcn321BringUpSecondaryDp(uint32_t b1, uint32_t b2, uint32_t b
             compbuf = R2(0x04bau);
             const uint32_t curComp = (compbuf >> 8) & 0x1fu;
             const uint32_t avail = (curComp < 18u) ? (20u - curComp) : 2u;
-            const uint32_t seg = avail / 2u;
-            if (seg == 0u) {
+            const uint32_t det0Cur = (R2(0x04bbu) >> 8) & 0x1fu;
+            const uint32_t seg0 = (det0Cur >= 3u && det0Cur + 6u <= avail) ? det0Cur : (avail * 2u / 3u);
+            const uint32_t seg1 = (avail > seg0) ? (avail - seg0) : 0u;
+            if (seg1 == 0u) {
                 fail(3);
             } else {
-                const uint32_t det0Cur = (R2(0x04bbu) >> 8) & 0x1fu;
-                W2(0x04bbu, seg);
-                W2(0x04bcu, seg);
-                if (det0Cur > seg) waitR2(0x04bbu, 0x1f00u, seg << 8, 200);
+                if (seg0 != det0Cur) {
+                    W2(0x04bbu, seg0);
+                    if (det0Cur > seg0) waitR2(0x04bbu, 0x1f00u, seg0 << 8, 200);
+                }
+                W2(0x04bcu, seg1 > 9u ? 9u : seg1);
                 det0 = R2(0x04bbu);
                 det1 = R2(0x04bcu);
                 compbuf = R2(0x04bau);
@@ -4569,12 +4572,6 @@ bool RedNaviProbe::dcn321BringUpSecondaryDp(uint32_t b1, uint32_t b2, uint32_t b
         W1(0x0086u, kDprefclkHz); // DP_DTO1_MODULO
         W1(0x0085u, phase);       // DP_DTO1_PHASE
         W1(0x0084u, 0x00001090u); // OTG1_PIXEL_RATE_CNTL: DP_DTO1_ENABLE | OTG1_SRC=DP_DTO1 | SRC=DPREFCLK
-        const uint32_t dent = R1(reg::kDentistDispclkCntl);
-        const uint32_t rdiv = (dent & bit::kDentistRdivMask) >> bit::kDentistRdivShift;
-        if (dent != 0xffffffffu && rdiv != 0u) {
-            W1(reg::kDentistDispclkCntl, (dent & ~bit::kDentistWdivMask) | rdiv);
-            IOSleep(1);
-        }
     }
 
     PipeBaseline baseCopy = dcn321Baseline;
