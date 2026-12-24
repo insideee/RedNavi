@@ -2988,26 +2988,37 @@ static void rn_stage_id_locked(int (*present)(uint32_t, int), uint32_t id) {
     if (id != last) { present(0xFFFD0000u | (id & 0xFFFF), 0); present(0xFFFC0000u | (id >> 16), 0); last = id; }
 }
 // Ask the kernel (RN_PRESENT_QUERY_HEAD) which display head owns IOSurface `surfId` (recorded by RedNaviAccel2::performTransaction).
-// Cached per IOSurfaceID so repeated frames on the same ring surface incur zero ioctl overhead.
+// Short TTL (4 ms) keeps multiple queries within one frame zero-cost while immediately following IOSurfaceID recycling across heads
+// (e.g. LoginWindow -> desktop or display reconfiguration when both heads share the same resolution).
 static int rn_query_surf_head(rn_vk *vk, uint32_t surfId) {
     if (!surfId) return -1;
-    typedef struct { uint32_t id; int8_t head; } RNSurfHead;
+    typedef struct { uint32_t id; int8_t head; uint64_t ts; } RNSurfHead;
     static RNSurfHead cache[64]; static unsigned nextSlot;
+    static mach_timebase_info_data_t tb;
     int (*present)(uint32_t, int) = rn_present_fn(vk);
     if (!present) return -1;
     pthread_mutex_lock(&g_stage_mu);
+    if (!tb.denom) mach_timebase_info(&tb);
+    const uint64_t now = mach_absolute_time();
+    int found = -1;
     for (unsigned i = 0; i < 64; i++) {
         if (cache[i].id == surfId) {
-            int hd = cache[i].head;
-            pthread_mutex_unlock(&g_stage_mu);
-            return hd;
+            found = (int)i;
+            if ((now - cache[i].ts) * tb.numer / tb.denom < 4000000ull) {
+                int hd = cache[i].head;
+                pthread_mutex_unlock(&g_stage_mu);
+                return hd;
+            }
+            break;
         }
     }
     rn_stage_id_locked(present, surfId);
     int hd = present(0xFFFF0300u, 0);
     if (hd == 0 || hd == 1) {
-        cache[nextSlot++ & 63u] = (RNSurfHead){surfId, (int8_t)hd};
+        const unsigned slot = found >= 0 ? (unsigned)found : (nextSlot++ & 63u);
+        cache[slot] = (RNSurfHead){surfId, (int8_t)hd, now};
     } else {
+        if (found >= 0) cache[found].id = 0;
         hd = -1;
     }
     pthread_mutex_unlock(&g_stage_mu);
@@ -3184,10 +3195,12 @@ static void rn_last_shown_drop(rn_vk_image *img) {
 static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL create) {
     static NSMutableDictionary<NSNumber *, NSValue *> *cache; static NSMutableArray<NSNumber *> *order;
     if (!rt->surf) return NULL;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(rt->surf);
+    RNScanSet *ss = rn_scan_set(vk, sid, rt->w, rt->h);
+    const unsigned head = (ss && ss->head < 2) ? ss->head : 0;
     @synchronized ([RedNaviMTLTexture class]) {
         if (!cache) { cache = [NSMutableDictionary new]; order = [NSMutableArray new]; }
-        const uint32_t sid = (uint32_t)IOSurfaceGetID(rt->surf);
-        NSNumber *key = @(((unsigned long long)sid << 32) | ((rt->w & 0xFFFF) << 16) | (rt->h & 0xFFFF));
+        NSNumber *key = @(((unsigned long long)sid << 32) | ((unsigned long long)(head & 3u) << 30) | ((rt->w & 0x7FFF) << 15) | (rt->h & 0x7FFF));
         NSValue *v = cache[key];
         if (v) {        // least recently used goes first: the ring surfaces in use stay at the end, and the copy dropped for a new surface is one nothing has touched for longest
             if (order.lastObject != key && ![order.lastObject isEqual:key]) { [order removeObject:key]; [order addObject:key]; }
@@ -3199,8 +3212,6 @@ static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL c
         if (order.count >= 16) { rn_last_shown_drop((rn_vk_image *)cache[order[0]].pointerValue); rn_vram_views_drop(vk, (rn_vk_image *)cache[order[0]].pointerValue); rn_vk_image_destroy(vk, (rn_vk_image *)cache[order[0]].pointerValue); [cache removeObjectForKey:order[0]]; [order removeObjectAtIndex:0]; }
         cache[key] = [NSValue valueWithPointer:img]; [order addObject:key];
         // A new ring surface starts with whatever the card's memory held, and CoreDisplay draws only what changed into it: the picture on the screen is its best starting point.
-        RNScanSet *ss = rn_scan_set(vk, sid, rt->w, rt->h);
-        const unsigned head = (ss && ss->head < 2) ? ss->head : 0;
         rn_vk_image *last = rn_last_shown_get(head, rt->w, rt->h);
         rn_vk_image *shown = last ? last : (ss ? ss->img[0] : NULL);
         int copied = shown ? rn_vk_image_copy(vk, shown, img) : 0;
