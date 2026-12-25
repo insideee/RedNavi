@@ -36,7 +36,11 @@ typedef int (*arg_layout_fn)(const void *, size_t, const char *, uint32_t, void 
 static arg_layout_fn g_arg_layout;
 
 static int g_raster_samples;
+#ifdef RN_AIR_STITCHING_UUID
+static enum rn_air_abi_layout g_abi_layout = RN_AIR_ABI_LEGACY_60;
+#else
 static enum rn_air_abi_layout g_abi_layout = RN_AIR_ABI_NATIVE;
+#endif
 static uint64_t lib_stamp;
 static uint64_t lib_identity(const char *path);
 
@@ -140,10 +144,26 @@ static const char *cache_dir(void) {
             snprintf(dir, sizeof(dir), "/private/var/tmp/rednavi-aircache-%d-", (int)geteuid());
             if (dir_writable(dir)) state = 1;
         }
+        if (state < 0 && !getenv("RN_AIR_NO_CACHE")) {            // ExtensionKit sandboxes (e.g. Wallpaper.appex) block both user cache dir and /private/var/tmp writes, but allow container $TMPDIR
+            const char *td = getenv("TMPDIR");
+            if (td && td[0]) {
+                snprintf(dir, sizeof(dir), "%s%srednavi-aircache-%d-", td, (td[strlen(td) - 1] == '/') ? "" : "/", (int)geteuid());
+                if (dir_writable(dir)) state = 1;
+            }
+        }
     }
     const int ok = state > 0;
     pthread_mutex_unlock(&mu);
     return ok ? dir : NULL;
+}
+static char g_shared_cache_pfx[128];
+static pthread_once_t g_shared_cache_once = PTHREAD_ONCE_INIT;
+static void shared_cache_init(void) {
+    snprintf(g_shared_cache_pfx, sizeof(g_shared_cache_pfx), "/private/var/tmp/rednavi-aircache-%d-", (int)geteuid());
+}
+static const char *shared_cache_prefix(void) {
+    pthread_once(&g_shared_cache_once, shared_cache_init);
+    return g_shared_cache_pfx;
 }
 
 // What identifies this build of the translator: the linker's UUID of the library (the same after the installer copies and signs it again, which changes its time and size on disk);
@@ -234,8 +254,10 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
     char path[1200], tmp[1260];
     snprintf(path, sizeof(path), "%s%016llx.spv", cdir, (unsigned long long)key);
     snprintf(tmp, sizeof(tmp), "%s.%d.%p", path, (int)getpid(), (void *)&path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    const mode_t mode = strncmp(cdir, "/private/var/tmp/", 17) == 0 ? 0644 : 0600;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
     if (fd < 0) return;
+    if (mode == 0644) (void)fchmod(fd, 0644);
     rn_cache_head h = {RN_CACHE_MAGIC, (uint32_t)sizeof(*info), spirv_bytes, key};
     int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && write(fd, spirv, spirv_bytes) == (ssize_t)spirv_bytes;
     close(fd);
@@ -276,17 +298,19 @@ static atomic_int g_running;
 int rn_air_translations_running(void) { return atomic_load(&g_running); }
 
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    const char *cdir = cache_dir();
+    const char *sdir = !getenv("RN_AIR_NO_CACHE") ? shared_cache_prefix() : NULL;
+    uint64_t key = 0;
+    if (cdir || sdir) {
+        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);
+        for (unsigned i = 0; i < ntgs; i++) key = fnv(key, &tgs[i], sizeof(tgs[i]));   // each set of lengths is its own module
+        if (cdir && cache_load(cdir, key, info, spirv, spirv_bytes)) return 0;
+        if (sdir && (!cdir || strcmp(sdir, cdir) != 0) && cache_load(sdir, key, info, spirv, spirv_bytes)) return 0;
+        cache_miss_log(key, stage, bitcode, bytes, entry, consts, nconsts);
+    }
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
     if (ntgs && !g_translate_tg) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_tg (threadgroup lengths)"); return 1; }
-    const char *cdir = cache_dir();
-    uint64_t key = 0;
-    if (cdir) {
-        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);
-        for (unsigned i = 0; i < ntgs; i++) key = fnv(key, &tgs[i], sizeof(tgs[i]));   // each set of lengths is its own module
-        if (cache_load(cdir, key, info, spirv, spirv_bytes)) return 0;
-        cache_miss_log(key, stage, bitcode, bytes, entry, consts, nconsts);
-    }
     atomic_fetch_add(&g_running, 1);
     const int rc = ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
                  : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
