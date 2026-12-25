@@ -6817,7 +6817,12 @@ void RedNaviProbe::vcnInit() {
         D(CACHE_OFFSET1, 0); D(CACHE_SIZE1, 128u * 1024);
         D(CACHE2_BAR_LOW, static_cast<uint32_t>(mem + 0x20000)); D(CACHE2_BAR_HIGH, static_cast<uint32_t>((mem + 0x20000) >> 32)); D(CACHE_OFFSET2, 0); D(CACHE_SIZE2, 512u * 1024);
         D(NC0_BAR_LOW, static_cast<uint32_t>(shared)); D(NC0_BAR_HIGH, static_cast<uint32_t>(shared >> 32)); D(NONCACHE_OFFSET0, 0); D(NONCACHE_SIZE0, 4096);
-        D(GFX10_ADDR_CONFIG, 0x444);
+        uint32_t gbAddrCfg = 0;
+        const uint32_t gc0 = gpu.reg_offset[RN_GC_HWIP][0][0];
+        if (gc0) gbAddrCfg = rd((gc0 + 0x13deu) * 4u);
+        if (!gbAddrCfg || gbAddrCfg == 0xffffffffu) gbAddrCfg = 0x00000444u;
+        rnPublishOne(out, "gfx10_addr_config", gbAddrCfg);
+        D(GFX10_ADDR_CONFIG, gbAddrCfg);
         D(VCPU_CNTL, (0xFFu << 20) | 0x200u);
         D(LMI_CTRL2, 0x1fu << 17);
         D(MASTINT_EN, 0x2u);
