@@ -1639,10 +1639,13 @@ static void image_really_destroy(rn_vk *vk, rn_vk_image *im);
 static void image_release(rn_vk *vk, rn_vk_image *im, int unused) {
     if (!im) return;
     bindless_release(vk, 0, im->bslot); im->bslot = 0;
-    if (!unused) {   // pending is changed under the batch lock by the thread that records: read it there, or an image a batch still uses can go into the pool
-        batch_lock();
-        if ((im->base ? im->base : im)->pending) batch_flush(vk);
-        batch_unlock();
+    if (!unused) {   // fast-path: textures retained by live command buffers have pending==0 at dealloc; avoid blocking on g_bmu during rn_wait_fences
+        rn_vk_image *r = im->base ? im->base : im;
+        if (__atomic_load_n(&r->pending, __ATOMIC_ACQUIRE)) {
+            batch_lock();
+            if (__atomic_load_n(&r->pending, __ATOMIC_RELAXED)) batch_flush(vk);
+            batch_unlock();
+        }
     }
     if (im->base) {                                                  // a view: only its own image view
         if (im->view0 && im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view0, NULL);
@@ -1856,7 +1859,7 @@ static void batch_hold(rn_vk *vk, rn_vk_image *im) {
     rn_vk_image *r = im->base ? im->base : im;
     if (r->pending) return;
     if (vk->nbimg == vk->capbimg) { vk->capbimg = vk->capbimg ? vk->capbimg * 2 : 64; vk->bimg = realloc(vk->bimg, vk->capbimg * sizeof(*vk->bimg)); }
-    vk->bimg[vk->nbimg++] = r; r->pending = 1;
+    vk->bimg[vk->nbimg++] = r; __atomic_store_n(&r->pending, 1, __ATOMIC_RELEASE);
 }
 // Profile of the batched dispatches (/Users/Shared/rednavi-prof): per kernel, the time on the card between two timestamps around each dispatch, and the bytes of the buffers bound
 // to it by where they live (host memory, CPU-visible VRAM, device VRAM). Filled under the batch lock; rn_vk_prof_dump writes the lines and starts over.
@@ -1981,7 +1984,7 @@ static int batch_flush(rn_vk *vk) {
     while (vk->nretired) buffer_destroy_now(vk, vk->retiredBuf[--vk->nretired]);   // released during the recording, the card is done with the batch
     for (unsigned i = 0; i < vk->nbfb; i++) vk->DestroyFramebuffer(vk->dev, vk->bfb[i], NULL);
     vk->nbfb = 0;
-    for (unsigned i = 0; i < vk->nbimg; i++) vk->bimg[i]->pending = 0;
+    for (unsigned i = 0; i < vk->nbimg; i++) __atomic_store_n(&vk->bimg[i]->pending, 0, __ATOMIC_RELEASE);
     vk->nbimg = 0; vk->bounceOff = 0;
     // The sets of the batch go with it. The pool is reset here and not at the next first dispatch or pass: a copy can be the first thing recorded after a flush.
     if (vk->rpool) {
