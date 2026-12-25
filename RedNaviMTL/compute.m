@@ -687,11 +687,11 @@ static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
 // backing store again and again; each started with an empty image and copied the whole surface in (131 copies, 1 GB in 5 s while a window minimized, 2026-12-08). The image is parked with the surface's seed
 // it matched; the next texture over the same surface takes it, and rn_shadow_load copies only if the seed moved. At most 32 entries and 768 MB of VRAM.
 typedef struct { IOSurfaceRef surf; IOSurfaceID id; size_t plane, w, h; int fmt; NSUInteger usage; rn_vk_image *img; uint32_t seed; size_t bytes; uint64_t used; } RNVcPark;
-static RNVcPark g_vcp[32]; static pthread_mutex_t g_vcp_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_vcp_tick; static size_t g_vcp_bytes; static _Atomic uint64_t g_vcp_hit;
+static RNVcPark g_vcp[64]; static pthread_mutex_t g_vcp_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_vcp_tick; static size_t g_vcp_bytes; static _Atomic uint64_t g_vcp_hit;
 static rn_vk_image *rn_vc_take(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fmt, NSUInteger usage, uint32_t *seed) {
     rn_vk_image *r = NULL; IOSurfaceRef rel = NULL; const IOSurfaceID sid = IOSurfaceGetID(io);
     pthread_mutex_lock(&g_vcp_mu);
-    for (int i = 0; i < 32; i++) if (g_vcp[i].img && g_vcp[i].id == sid && g_vcp[i].plane == plane && g_vcp[i].w == w && g_vcp[i].h == h && g_vcp[i].fmt == fmt && g_vcp[i].usage == usage) {
+    for (int i = 0; i < 64; i++) if (g_vcp[i].img && g_vcp[i].id == sid && g_vcp[i].plane == plane && g_vcp[i].w == w && g_vcp[i].h == h && g_vcp[i].fmt == fmt && g_vcp[i].usage == usage) {
         r = g_vcp[i].img; *seed = g_vcp[i].seed; rel = g_vcp[i].surf; g_vcp_bytes -= g_vcp[i].bytes; memset(&g_vcp[i], 0, sizeof g_vcp[i]); break;
     }
     pthread_mutex_unlock(&g_vcp_mu);
@@ -700,12 +700,12 @@ static rn_vk_image *rn_vc_take(IOSurfaceRef io, size_t plane, size_t w, size_t h
     return r;
 }
 static void rn_vc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fmt, NSUInteger usage, uint32_t seed, size_t bytes, rn_vk_image *img) {
-    RNVcPark out[32]; unsigned nout = 0;
+    RNVcPark out[64]; unsigned nout = 0;
     pthread_mutex_lock(&g_vcp_mu);
     int slot = -1;
-    for (int i = 0; i < 32; i++) if (!g_vcp[i].img) { slot = i; break; }
-    while ((slot < 0 || g_vcp_bytes + bytes > ((size_t)768 << 20)) && nout < 32) {
-        int old = -1; for (int i = 0; i < 32; i++) if (g_vcp[i].img && (old < 0 || g_vcp[i].used < g_vcp[old].used)) old = i;
+    for (int i = 0; i < 64; i++) if (!g_vcp[i].img) { slot = i; break; }
+    while ((slot < 0 || g_vcp_bytes + bytes > ((size_t)768 << 20)) && nout < 64) {
+        int old = -1; for (int i = 0; i < 64; i++) if (g_vcp[i].img && (old < 0 || g_vcp[i].used < g_vcp[old].used)) old = i;
         if (old < 0) break;
         out[nout++] = g_vcp[old]; g_vcp_bytes -= g_vcp[old].bytes; memset(&g_vcp[old], 0, sizeof g_vcp[old]); if (slot < 0) slot = old;
     }
@@ -713,6 +713,39 @@ static void rn_vc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     pthread_mutex_unlock(&g_vcp_mu);
     for (unsigned i = 0; i < nout; i++) { rn_vk_image_destroy(rn_vk_shared(), out[i].img); CFRelease(out[i].surf); }
     if (img) rn_vk_image_destroy(rn_vk_shared(), img);
+}
+// Host buffers over unaligned IOSurface planes (e.g. VideoToolbox x420/420v plane 1) kept for the next texture over the same surface so WindowServer does not wire/unmap pages and flush the GPU on every frame.
+typedef struct { IOSurfaceRef surf; IOSurfaceID id; size_t plane; void *base; size_t bytes; rn_vk_buffer *buf; uint64_t used; } RNHbPark;
+static RNHbPark g_hbp[128]; static pthread_mutex_t g_hbp_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_hbp_tick; static size_t g_hbp_bytes; static _Atomic uint64_t g_hbp_hit, g_hbp_miss;
+static rn_vk_buffer *rn_hb_take(IOSurfaceRef io, size_t plane, void *base, size_t bytes) {
+    rn_vk_buffer *r = NULL; IOSurfaceRef rel = NULL; const IOSurfaceID sid = IOSurfaceGetID(io);
+    pthread_mutex_lock(&g_hbp_mu);
+    for (int i = 0; i < 128; i++) if (g_hbp[i].buf && g_hbp[i].id == sid && g_hbp[i].plane == plane && g_hbp[i].base == base && g_hbp[i].bytes == bytes) {
+        r = g_hbp[i].buf; rel = g_hbp[i].surf; g_hbp_bytes -= g_hbp[i].bytes; memset(&g_hbp[i], 0, sizeof g_hbp[i]); break;
+    }
+    pthread_mutex_unlock(&g_hbp_mu);
+    if (rel) CFRelease(rel);
+    atomic_fetch_add(r ? &g_hbp_hit : &g_hbp_miss, 1);
+    return r;
+}
+static void rn_hb_park(IOSurfaceRef io, size_t plane, void *base, size_t bytes, rn_vk_buffer *buf) {
+    RNHbPark out[128]; unsigned nout = 0;
+    pthread_mutex_lock(&g_hbp_mu);
+    int slot = -1;
+    for (int i = 0; i < 128; i++) if (!g_hbp[i].buf) { slot = i; break; }
+    while ((slot < 0 || g_hbp_bytes + bytes > ((size_t)768 << 20)) && nout < 128) {
+        int old = -1; for (int i = 0; i < 128; i++) if (g_hbp[i].buf && (old < 0 || g_hbp[i].used < g_hbp[old].used)) old = i;
+        if (old < 0) break;
+        out[nout++] = g_hbp[old]; g_hbp_bytes -= g_hbp[old].bytes; memset(&g_hbp[old], 0, sizeof g_hbp[old]); if (slot < 0) slot = old;
+    }
+    if (slot >= 0) { CFRetain(io); g_hbp[slot] = (RNHbPark){io, IOSurfaceGetID(io), plane, base, bytes, buf, ++g_hbp_tick}; g_hbp_bytes += bytes; buf = NULL; }
+    pthread_mutex_unlock(&g_hbp_mu);
+    if (nout || buf) {
+        rn_vk *vk = rn_vk_shared();
+        if (vk) rn_vk_batch_sync(vk);
+        for (unsigned i = 0; i < nout; i++) { rn_vk_buffer_destroy(vk, out[i].buf); CFRelease(out[i].surf); }
+        if (buf) rn_vk_buffer_destroy(vk, buf);
+    }
 }
 @interface RedNaviMTLTexture : NSObject {
 @public
@@ -744,6 +777,8 @@ static void rn_vc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     size_t zbytes_;
     uint32_t cardSeed;                            // shadow textures: the surface's seed when the card's image last matched the surface (after a copy in, or after our own copy back and seed bump)
     rn_vk_buffer *hbuf;                           // outside WindowServer, a surface whose pitch the card cannot use as an image: the card copies between its pages (this buffer) and img, rows of hpitch bytes
+    void *hbase_;
+    size_t hbytes_;
     size_t hpitch;
     size_t hoff;                                   // where the surface's rows start in hbuf (a plane need not start on a page)
     BOOL cardValid;                               // cardSeed means something: the card's image is the surface's content as of that seed
@@ -874,7 +909,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     }
     return self;
 }
-- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if (shadow && cardValid && !parent && !displayScan && surf && img != shadow) { rn_vc_park(surf, surfPlane, w, h, zfmt_, usage_, cardSeed, (size_t)w * h * texel, img); img = NULL; } else if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
+- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if ((shadow || hbuf) && cardValid && !parent && !displayScan && surf && zfmt_ && img != shadow) { rn_vc_park(surf, surfPlane, w, h, zfmt_, usage_, cardSeed, (size_t)w * h * texel, img); img = NULL; } else if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) { if (!parent && !displayScan && surf && zbase_ && zfmt_) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, shadow); else rn_vk_image_destroy(rn_vk_shared(), shadow); } if (hbuf) { if (!parent && !displayScan && surf && hbase_ && hbytes_) rn_hb_park(surf, surfPlane, hbase_, hbytes_, hbuf); else { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
 // IOSurface-backed textures (no host memory import in the kext, so a copy): the surface's rows are copied into the host copy of the image before the command buffer runs and, for
 // what the command buffer wrote, back afterwards. The surface's row pitch is its own; the host copy is packed.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane {
@@ -906,8 +941,18 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             if (planes && !z) { static unsigned psaid; if (psaid++ < 6) rn_log("iosurface %u plane %lu %lux%lu: copies (start %s, %s)", (unsigned)IOSurfaceGetID(io), (unsigned long)plane, (unsigned long)w, (unsigned long)h, ((uintptr_t)zbase & 4095) ? "not page aligned" : "aligned", rn_vk_image_last_error()); }
             static unsigned said;
             if (z && !displayScan && rn_zc_gpucopy_for(w, h)) { shadow = z; { uint32_t vs = 0; rn_vk_image *vi = rn_vc_take(io, planes ? plane : 0, w, h, zf, usage_, &vs); if (vi) { rn_vk_image_discard(zvk, img); img = vi; cardSeed = vs; cardValid = YES; } } if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
-            else if (!z && !displayScan && (rn_zc_gpucopy_for(w, h) || planes) && zvk && zbase && zbytes && !(zpitch % texel) && (hbuf = rn_vk_buffer_from_host(zvk, (void *)((uintptr_t)zbase & ~(uintptr_t)4095), zbytes + ((uintptr_t)zbase & 4095)))) {
-                hpitch = zpitch; hoff = (uintptr_t)zbase & 4095; static unsigned hsaid; if (w >= 128 && hsaid++ < 10) rn_log("iosurface %u %lux%lu: copies on the card (pitch %zu, buffer over the pages)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, zpitch);
+            else if (!z && !displayScan && (rn_zc_gpucopy_for(w, h) || planes) && zvk && zf && zbase && zbytes && !(zpitch % texel)) {
+                void *hbBase = (void *)((uintptr_t)zbase & ~(uintptr_t)4095);
+                const size_t planeSpan = (planes && zpitch * sh > 0 && zpitch * sh <= zbytes) ? (zpitch * sh) : zbytes;
+                const size_t hbBytes = planeSpan + ((uintptr_t)zbase & 4095);
+                hbuf = rn_hb_take(io, planes ? plane : 0, hbBase, hbBytes);
+                if (!hbuf) hbuf = rn_vk_buffer_from_host(zvk, hbBase, hbBytes);
+                if (hbuf) {
+                    hbase_ = hbBase; hbytes_ = hbBytes; zfmt_ = zf; hpitch = zpitch; hoff = (uintptr_t)zbase & 4095;
+                    uint32_t vs = 0; rn_vk_image *vi = rn_vc_take(io, planes ? plane : 0, w, h, zf, usage_, &vs);
+                    if (vi) { rn_vk_image_discard(zvk, img); img = vi; cardSeed = vs; cardValid = YES; }
+                    static unsigned hsaid; if (w >= 128 && hsaid++ < 10) rn_log("iosurface %u %lux%lu: copies on the card (pitch %zu, buffer over the pages)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, zpitch);
+                }
             }
             else if (z) { rn_vk_image_discard(zvk, img); img = z; zeroCopy = YES; if (said++ < 6) rn_log("iosurface %u %lux%lu: zero copy", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
             else if (w >= 128 && said++ < 30) rn_log("iosurface %u %lux%lu: copies (%s)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, rn_vk_image_last_error());
@@ -1053,7 +1098,23 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
     // The scratch is shared and only used under the host lock taken above.
     static uint8_t *scratch; static size_t scratchCap;
     const size_t span = srcBpr * (h - 1) + w * texel;
-    if (h > 1 && span <= (8u << 20)) {
+    if (h > 1 && span <= (64u << 20)) {
+        // Fast path for WindowServer backing stores: one mach_vm_region check for the full span, then diff/copy straight from src without a second full-image copy through scratch.
+        if (rn_direct_copy_ok(src, span)) {
+            if (srcBpr == w * texel) {
+                if (rn_differs(dst, src, span)) { memcpy(dst, src, span); changed = YES; }
+            } else {
+                for (NSUInteger y = 0; y < h; y++) {
+                    const uint8_t *s = src + y * srcBpr;
+                    uint8_t *d = dst + y * w * texel;
+                    if (rn_differs(d, s, w * texel)) { memcpy(d, s, w * texel); changed = YES; }
+                }
+            }
+            if (changed) rn_vk_image_host_wrote(img);
+            rn_vk_host_unlock();
+            if (changed) [self rn_clientMips];
+            return;
+        }
         if (span > scratchCap) { free(scratch); scratchCap = span; scratch = malloc(scratchCap); }
         if (scratch && rn_copy_from_caller(scratch, src, span)) {
             for (NSUInteger y = 0; y < h; y++) {
@@ -2025,7 +2086,6 @@ static BOOL rn_plain_image(RedNaviMTLTexture *t) { return t && t->img && !t->par
 static NSString *rn_run_blit(RNBlit *b) {
     // The work before a blit is only recorded in the open batch. A copy the card can do is recorded after it (rn_vk_batch_*); one made on the host runs now, so the batch runs first (rn_vk_batch_sync).
     rn_vk *bvk = rn_vk_shared();
-    if (b->kind == 5 && bvk) rn_vk_batch_sync(bvk);
     if ((b->st && !b->st->img) || (b->dt && !b->dt->img)) {   // a depth or stencil texture (rn_vk_depth, no host copy, not copied by these paths): skipped rather than read through a NULL image
         static atomic_int said; if (atomic_fetch_add(&said, 1) < 8) rn_log("blit kind %d with a depth or stencil texture skipped (source pf %lu, destination pf %lu)", b->kind, b->st ? (unsigned long)b->st->pf : 0ul, b->dt ? (unsigned long)b->dt->pf : 0ul);
         return nil;
@@ -4119,7 +4179,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         [self eachTextureOf:rec draws:NO note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r && rn_cardcopy(r)) [shadowDirty addObject:r]; }];
         if ([rec isKindOfClass:[RNRenderPass class]]) { if (blitRec && vk) { rn_vk_batch_sync(vk); blitRec = NO; } atomic_fetch_add(&g_passes, 1); const uint64_t ph0 = mach_absolute_time(); { static __thread char pkn[56]; RNRenderPass *pr_ = (RNRenderPass *)rec; if (pr_->nt && pr_->tex[0]) { RedNaviMTLTexture *t_ = pr_->tex[0]->parent ? pr_->tex[0]->parent : pr_->tex[0]; RNDraw *d_ = pr_->draws.count ? pr_->draws[0] : nil; snprintf(pkn, sizeof pkn, "%lux%lu%s %.30s", (unsigned long)t_->w, (unsigned long)t_->h, t_->displayScan ? "S" : "", d_ && d_->pso && d_->pso->names[1] ? d_->pso->names[1].UTF8String : "-"); rn_vk_prof_name = pkn; } } [self runRenderPass:rec]; rn_vk_prof_name = NULL; rn_ph(0, ph0); rn_passkind_note((RNRenderPass *)rec, mach_absolute_time() - ph0); continue; }
         if ([rec isKindOfClass:[RNBlit class]] && ((RNBlit *)rec)->kind == 6) { [toSync addObject:((RNBlit *)rec)->db]; continue; }
-        if ([rec isKindOfClass:[RNBlit class]]) { NSString *why = rn_run_blit(rec); if (why) [self fail:why]; blitRec = YES; continue; }
+        if ([rec isKindOfClass:[RNBlit class]]) { const int bk = ((RNBlit *)rec)->kind; NSString *why = rn_run_blit(rec); if (why) [self fail:why]; if (bk == 1 || bk == 3 || bk == 4) blitRec = YES; continue; }
         if ([rec isKindOfClass:[RNEventOp class]]) {
             RNEventOp *o = rec;
             if (![o->event isKindOfClass:[RedNaviMTLSharedEvent class]]) { [self fail:@"an event that is not from RedNavi"]; break; }

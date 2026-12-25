@@ -2213,10 +2213,10 @@ int rn_vk_batch_buffer_fill(rn_vk *vk, rn_vk_buffer *dst, uint64_t off, uint64_t
 }
 // A rectangle between two images inside the open batch; nonzero: no open batch (the caller takes the host path).
 int rn_vk_batch_image_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
-    if (!vk || !src || !dst || src == dst || !cbatch_on() || src->base || dst->base || src->hostmem || dst->hostmem || src->array || dst->array || src->d > 1 || dst->d > 1 || src->levels > 1 || dst->levels > 1) return 1;
+    if (!vk || !src || !dst || src == dst || src->base || dst->base || src->hostmem || dst->hostmem || src->array || dst->array || src->d > 1 || dst->d > 1) return 1;
     batch_lock();
     int rc = 1;
-    if (batch_cb(vk)) { g_readback_vk = vk; rc = rn_vk_image_copy_region(vk, src, dst, sx, sy, dx, dy, w, h); }
+    if (vk->bopen > 0 && batch_cb(vk)) { g_readback_vk = vk; rc = rn_vk_image_copy_region(vk, src, dst, sx, sy, dx, dy, w, h); }
     batch_unlock();
     return rc;
 }
@@ -3605,11 +3605,14 @@ static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, 
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
     if (!src || !dst || src->fmt != dst->fmt || RN_IMG_MS(src) || RN_IMG_MS(dst) || sx + w > src->w || sy + h > src->h || dx + w > dst->w || dy + h > dst->h) return 6;
     batch_lock();
-    if (vk->brec) {                              // a batch is open: the copy is recorded after its passes and runs in the same submit, in order
-        record_copy_region(vk, vk->rcb, src, dst, sx, sy, dx, dy, w, h);
-        batch_hold(vk, src); batch_hold(vk, dst);
-        batch_unlock();
-        return 0;
+    if (vk->bopen > 0) {                         // a batch is open: the copy is recorded after its passes and runs in the same submit, in order
+        VkCommandBuffer bcb = batch_cb(vk);
+        if (bcb) {
+            record_copy_region(vk, bcb, src, dst, sx, sy, dx, dy, w, h);
+            batch_hold(vk, src); batch_hold(vk, dst);
+            batch_unlock();
+            return 0;
+        }
     }
     VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -3662,7 +3665,7 @@ int rn_vk_image_gen_mips(rn_vk *vk, rn_vk_image *im) {
     if (r->levels < 2 || r->hostmem) return 0;
     batch_lock();
     g_readback_vk = vk;
-    if (vk->brec) { record_mips(vk, vk->rcb, r); batch_hold(vk, r); batch_unlock(); return 0; }
+    if (vk->bopen > 0) { VkCommandBuffer bcb = batch_cb(vk); if (bcb) { record_mips(vk, bcb, r); batch_hold(vk, r); batch_unlock(); return 0; } }
     VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { batch_unlock(); return 2; }
