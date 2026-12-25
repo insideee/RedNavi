@@ -414,8 +414,6 @@ static void text_store(const char *cdir, uint64_t key, const char *text, size_t 
 }
 
 int rn_air_stitch_function(const char *dir, const char *function, const rn_air_dag_fn *fns, unsigned nfns, const rn_air_stitch_node *nodes, unsigned nnodes, int output, char **text, size_t *text_bytes, char *err, size_t errlen) {
-    if (load(dir, err, errlen)) return 1;
-    if (!g_stitch_function) { snprintf(err, errlen, "the AIR translator library has no rn_air_stitch_function (DAG functions)"); return 1; }
     const char *cdir = cache_dir();
     uint64_t key = 0;
     if (cdir) {
@@ -433,14 +431,14 @@ int rn_air_stitch_function(const char *dir, const char *function, const rn_air_d
         key = fnv(fnv_nodes(key, nodes, nnodes), &output, sizeof(output));
         if (text_load(cdir, key, text, text_bytes)) return 0;
     }
+    if (load(dir, err, errlen)) return 1;
+    if (!g_stitch_function) { snprintf(err, errlen, "the AIR translator library has no rn_air_stitch_function (DAG functions)"); return 1; }
     const int rc = g_stitch_function(function, fns, nfns, nodes, nnodes, output, text, text_bytes, err, errlen);
     if (!rc && cdir) text_store(cdir, key, *text, *text_bytes);
     return rc;
 }
 
 int rn_air_link_runtime(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen) {
-    if (load(dir, err, errlen)) return 1;
-    if (!g_link_runtime) return rn_air_link_visible(dir, kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
     const char *cdir = cache_dir();
     uint64_t key = 0;
     if (cdir) {
@@ -448,6 +446,8 @@ int rn_air_link_runtime(const char *dir, const void *kernel, size_t bytes, const
         for (unsigned i = 0; i < nfns; i++) { key = fnv_str(key, fns[i].name); key = fnv(key, &fns[i].bytes, sizeof(size_t)); key = fnv(key, fns[i].bitcode, fns[i].bytes); }
         if (text_load(cdir, key, text, text_bytes)) return 0;
     }
+    if (load(dir, err, errlen)) return 1;
+    if (!g_link_runtime) return rn_air_link_visible(dir, kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
     const int rc = g_link_runtime(kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
     if (!rc && cdir) text_store(cdir, key, *text, *text_bytes);
     return rc;
