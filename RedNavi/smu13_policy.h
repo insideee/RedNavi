@@ -274,14 +274,12 @@ struct ThermalGovernor {
         } else if (hotspotC >= 85) {
             band = ThermalBand::Warm;
             light = 0;
-        } else if (pending || loadPct > 15) {
+        } else if (pending || loadPct > 5) {
             band = ThermalBand::Normal;
             light = 0;
-        } else if (loadPct <= 10) {
+        } else {
             if (light < 5) ++light;
             if (light == 5) band = ThermalBand::Light;
-        } else if (band != ThermalBand::Light) {
-            light = 0;
         }
     }
 
@@ -310,9 +308,11 @@ struct ThermalGovernor {
             }
         }
         const u32 span = ceilingMhz - floorMhz;
+        // With DisallowGfxOff active, SMU 13.0.7 holds 2900 MHz / 71 W at 0% idle unless Light
+        // band sets a soft ceiling. Use floor + span/3 (~1136 MHz on RX 7600: ~2x faster than the
+        // old 585 MHz cap, smooth even on frame 1) and exit Light immediately at >5% load (no deadband).
         targetMhz = band == ThermalBand::Hot ? floorMhz
-                  : band == ThermalBand::Warm ? floorMhz + span / 3
-                  : band == ThermalBand::Light ? floorMhz + span / 8
+                  : (band == ThermalBand::Warm || band == ThermalBand::Light) ? floorMhz + span / 3
                   : ceilingMhz;
         if (targetMhz == appliedMhz || (!appliedMhz && targetMhz == ceilingMhz)) return true;
         const u32 reqArg = targetMhz == ceilingMhz ? 0xFFFFu : targetMhz;

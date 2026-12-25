@@ -225,7 +225,11 @@ int main() {
     lastFreq = 0;
     rn_smu13_metrics idle = makeSample(1, 45, 52, 25, 600, 0, 0);
     for (int i = 0; i < 5; ++i) assert(gov2.tick(idle, 5, false, fakeSend));
-    assert(gov2.band == ThermalBand::Light && lastFreq == 762 && gov2.appliedMhz == 762);
+    assert(gov2.band == ThermalBand::Light && lastFreq == 1200 && gov2.appliedMhz == 1200);
+    // Exits Light immediately at >5% load (no 11-15% deadband trap) and restores 0xFFFF.
+    rn_smu13_metrics lightExit = makeSample(2, 50, 55, 35, 1400, 1200, 25);
+    assert(gov2.tick(lightExit, 6, false, fakeSend));
+    assert(gov2.band == ThermalBand::Normal && lastFreq == 0xFFFFu && gov2.appliedMhz == 0);
     rn_smu13_metrics busy = makeSample(2, 60, 70, 90, 2200, 1200, 45);
     assert(gov2.tick(busy, 80, true, fakeSend));
     assert(gov2.band == ThermalBand::Normal && lastFreq == 0xFFFFu && gov2.appliedMhz == 0);
