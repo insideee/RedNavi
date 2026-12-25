@@ -257,7 +257,7 @@ static _Atomic long g_shTotal;                       // bytes of shadow copies i
             static long msdMin = -1; if (msdMin < 0) { const char *e = getenv("RN_MSD_MIN"); msdMin = e ? atol(e) : 65536; }
             static int msdOn = -1; if (msdOn < 0) { const char *e = getenv("RN_MANAGED_SMALL_DEV"); msdOn = e ? e[0] == '1' : !rn_is_ws(); }   // on outside WindowServer; RN_MANAGED_SMALL_DEV=0 turns it off
             const BOOL msd = msdOn && (long)want > msdMin;
-            if ((sm == MTLResourceStorageModePrivate || (sm == MTLResourceStorageModeManaged && !getenv("RN_MANAGED_SMALL_HOST") && !msd)) && want <= (2u << 20)) b = rn_vk_buffer_create_vram(vk, want);
+            if ((sm == MTLResourceStorageModePrivate || (sm == MTLResourceStorageModeManaged && !rn_is_ws() && !getenv("RN_MANAGED_SMALL_HOST") && !msd)) && want <= (2u << 20)) b = rn_vk_buffer_create_vram(vk, want);
             // RN_MANAGED_SMALL_DEV: a small Managed buffer like a large one, in device VRAM with a CPU copy in cached memory (the CPU read the BAR copy at about 44 MB/s; Geekbench
             // Photo Filter and RAW copy out of these between command buffers). Atomics stay in VRAM, unlike RN_MANAGED_SMALL_HOST, which put them in host memory (GPU hangs, 2026-12-14).
             else if (sm == MTLResourceStorageModeManaged && want <= (2u << 20) && msd && !rn_force_host_ && !rn_is_ws() && (b = rn_vk_buffer_create_device(vk, want))) managedDev_ = YES;
