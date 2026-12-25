@@ -477,6 +477,7 @@ class RedNaviProbe : public IOService {
     int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
+    IOLock *vmPtLock {nullptr};                    // VM page-table pool & PTE MMIO writes (never nested with boLock)
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true, IOMemoryDescriptor *umd = nullptr, bool privileged = true);   // umd: caller's memory; privileged: compositor/kernel may use the reserved headroom
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
     friend class IOAccelRedNaviClient;
@@ -7384,6 +7385,7 @@ public:
                     uint32_t nDone = 0, first = 0xffffffffu;
                     bool noWork = false;
                     for (uint32_t i = 0; i < in->count; i++) {
+                        if (!so[i]->used) { noWork = true; break; }
                         const bool ok = availOnly ? isAttached(*so[i], in->points[i]) : isDone(*so[i], in->points[i]);
                         if (ok) { nDone++; if (first == 0xffffffffu) first = i; }
                         else if (!forSubmit && !isAttached(*so[i], in->points[i])) noWork = true;
@@ -7672,35 +7674,56 @@ bool RedNaviProbe::vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOf
 }
 
 int RedNaviProbe::vmAlloc() {
-    RNLockGuard g(boLock);
-    if (!gpuLive) return -1;
     int space = -1;
-    for (uint32_t v = 1; v <= kVmSpaces; v++) if (!vmSpace[v].used) { space = static_cast<int>(v); break; }
-    if (space < 0) return -1;
-    if (!vmReady) {
-        rn_vm_enable_contexts(&gpu, 0, kVmEnd - 1, 3, 1, kVmHw);
-        vmReady = true;
+    {
+        RNLockGuard g(boLock);
+        if (!gpuLive) return -1;
+        for (uint32_t v = 1; v <= kVmSpaces; v++) if (!vmSpace[v].used) { space = static_cast<int>(v); break; }
+        if (space < 0) return -1;
+        if (!vmReady) {
+            rn_vm_enable_contexts(&gpu, 0, kVmEnd - 1, 3, 1, kVmHw);
+            vmReady = true;
+        }
+        vmSpace[space] = VmSpace {};
+        vmSpace[space].used = true;                                       // reserved before releasing boLock
     }
-    VmSpace &sp = vmSpace[space];
-    sp = VmSpace {};
-    sp.used = true;                                                       // so that vmPageAlloc has a space to put the page in
-    const uint64_t root = vmPageAlloc(space);
-    if (!root) { if (sp.pages) IOFree(sp.pages, sp.cap * sizeof(uint32_t)); sp = VmSpace {}; return -1; }
-    sp.root = root;
+    uint64_t root = 0;
+    {
+        RNLockGuard pg(vmPtLock);
+        root = vmPageAlloc(space);
+        if (!root) {
+            VmSpace &sp = vmSpace[space];
+            if (sp.pages) { IOFree(sp.pages, sp.cap * sizeof(uint32_t)); sp.pages = nullptr; sp.cap = 0; sp.npages = 0; }
+        }
+    }
+    RNLockGuard g(boLock);
+    if (!root) { vmSpace[space].used = false; return -1; }
+    vmSpace[space].root = root;
     return space;
 }
 
 void RedNaviProbe::vmFree(int space) {
-    RNLockGuard g(boLock);
-    if (space < 1 || space > static_cast<int>(kVmSpaces) || !vmSpace[space].used) return;
-    VmSpace &sp = vmSpace[space];
-    if (sp.vmid > 0) {
-        rn_vm_bind(&gpu, sp.vmid, 0);
-        vmSlot[sp.vmid].space = 0;
+    if (space < 1 || space > static_cast<int>(kVmSpaces)) return;
+    {
+        RNLockGuard g(boLock);
+        if (!vmSpace[space].used) return;
+        VmSpace &sp = vmSpace[space];
+        if (sp.vmid > 0) {
+            rn_vm_bind(&gpu, sp.vmid, 0);
+            vmSlot[sp.vmid].space = 0;
+            sp.vmid = 0;
+        }
+        sp.root = 0;
     }
-    for (uint32_t i = 0; i < sp.npages; i++) vmPool[sp.pages[i] / 32] &= ~(1u << (sp.pages[i] % 32));
-    if (sp.pages) IOFree(sp.pages, sp.cap * sizeof(uint32_t));
-    sp = VmSpace {};
+    {
+        RNLockGuard pg(vmPtLock);
+        VmSpace &sp = vmSpace[space];
+        for (uint32_t i = 0; i < sp.npages; i++) vmPool[sp.pages[i] / 32] &= ~(1u << (sp.pages[i] % 32));
+        if (sp.pages) IOFree(sp.pages, sp.cap * sizeof(uint32_t));
+        sp.pages = nullptr; sp.npages = 0; sp.cap = 0;
+    }
+    RNLockGuard g(boLock);
+    vmSpace[space].used = false;
 }
 
 // A VMID for the work the connection is about to submit (amdgpu_vmid_grab): the one its space is bound to, else a free one, else the least recently used one whose space has nothing
@@ -7739,10 +7762,15 @@ void RedNaviProbe::vmUnpin(int vmid) {
 }
 
 bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages) {
-    RNLockGuard g(boLock);
-    const uint64_t *bus = bos[boIdx].bus;
-    const bool vram = bos[boIdx].dom != 0;                 // a VRAM buffer is contiguous: page i is at kRNVramMcBase + vramOff + i * 4096
-    const uint64_t vramPa = bos[boIdx].vramOff;           // the PTE of a local page holds the offset in VRAM, not the MC address (measured 2026-11-02: with 0x80_0000_0000 added the GPU's writes vanish)
+    const uint64_t *bus = nullptr;
+    bool vram = false;
+    uint64_t vramPa = 0;
+    {
+        RNLockGuard g(boLock);
+        bus = bos[boIdx].bus;
+        vram = bos[boIdx].dom != 0;                        // a VRAM buffer is contiguous: page i is at kRNVramMcBase + vramOff + i * 4096
+        vramPa = bos[boIdx].vramOff;                       // the PTE of a local page holds the offset in VRAM, not the MC address (measured 2026-11-02: with 0x80_0000_0000 added the GPU's writes vanish)
+    }
     // System pages of a program's address space are mapped MTYPE_NC, as Linux maps GTT buffers (gmc_v11_0_get_vm_pte): the GL2 caches them and does device-scope atomics
     // itself. With MTYPE_UC (all buffers but userptr ones until 2026-11-23) an atomic on host memory goes out as a PCIe AtomicOp, which macOS never enables on the GPU
     // (Linux does, pci_enable_atomic_ops_to_root): every atomic was dropped, and Geekbench's histograms, counters and min/max came out empty. Coherence: each job starts with
@@ -7750,51 +7778,58 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     static int ucUserptr = -1;                             // boot-arg rednavi_userptr_uc=1: map a program's system pages uncached, the way before 2026-11-08 (userptr) and 2026-11-23 (the rest)
     if (ucUserptr < 0) { uint32_t v = 0; ucUserptr = PE_parse_boot_argn("rednavi_userptr_uc", &v, sizeof(v)) && v == 1; }
     const bool ncData = !ucUserptr;
-    uint64_t ptb = 0;
     bool ok = true;
-    uint32_t done = 0;
-    uint64_t ptes[64];
-    while (done < pages) {
-        const uint64_t vp = vaPage + done;
-        const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
-        if (done == 0 || idx == 0) { if (!vmPtb(vmid, vp, true, &ptb)) { ok = false; break; } }
-        uint32_t run = 512u - idx;
-        if (run > pages - done) run = pages - done;
-        if (run > 64u) run = 64u;
-        for (uint32_t j = 0; j < run; j++) {
-            const uint32_t bp = boPage + done + j;
-            ptes[j] = vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(bp) * 4096) : ncData ? rn_system_pte_nc(bus[bp]) : rn_system_pte(bus[bp]);
-        }
-        rn_vram_wr_ptes(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, ptes, run);
-        done += run;
-    }
-    if (!ok) {                                       // leave nothing half mapped
-        uint32_t p = 0;
-        while (p < done) {
-            const uint64_t vp = vaPage + p;
+    {
+        RNLockGuard pg(vmPtLock);
+        uint64_t ptb = 0;
+        uint32_t done = 0;
+        uint64_t ptes[64];
+        while (done < pages) {
+            const uint64_t vp = vaPage + done;
             const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
+            if (done == 0 || idx == 0) { if (!vmPtb(vmid, vp, true, &ptb)) { ok = false; break; } }
             uint32_t run = 512u - idx;
-            if (run > done - p) run = done - p;
-            if (vmPtb(vmid, vp, false, &ptb)) rn_vram_zero_dwords(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, run * 2u);
-            p += run;
+            if (run > pages - done) run = pages - done;
+            if (run > 64u) run = 64u;
+            for (uint32_t j = 0; j < run; j++) {
+                const uint32_t bp = boPage + done + j;
+                ptes[j] = vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(bp) * 4096) : ncData ? rn_system_pte_nc(bus[bp]) : rn_system_pte(bus[bp]);
+            }
+            rn_vram_wr_ptes(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, ptes, run);
+            done += run;
+        }
+        if (!ok) {                                       // leave nothing half mapped
+            uint32_t p = 0;
+            while (p < done) {
+                const uint64_t vp = vaPage + p;
+                const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
+                uint32_t run = 512u - idx;
+                if (run > done - p) run = done - p;
+                if (vmPtb(vmid, vp, false, &ptb)) rn_vram_zero_dwords(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, run * 2u);
+                p += run;
+            }
         }
     }
+    RNLockGuard g(boLock);
     if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);         // an unbound space is flushed when a VMID is bound to it
     return ok;
 }
 
 void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
-    RNLockGuard g(boLock);
-    uint64_t ptb = 0;
-    uint32_t p = 0;
-    while (p < pages) {
-        const uint64_t vp = vaPage + p;
-        const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
-        uint32_t run = 512u - idx;
-        if (run > pages - p) run = pages - p;
-        if (vmPtb(vmid, vp, false, &ptb)) rn_vram_zero_dwords(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, run * 2u);
-        p += run;
+    {
+        RNLockGuard pg(vmPtLock);
+        uint64_t ptb = 0;
+        uint32_t p = 0;
+        while (p < pages) {
+            const uint64_t vp = vaPage + p;
+            const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
+            uint32_t run = 512u - idx;
+            if (run > pages - p) run = pages - p;
+            if (vmPtb(vmid, vp, false, &ptb)) rn_vram_zero_dwords(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, run * 2u);
+            p += run;
+        }
     }
+    RNLockGuard g(boLock);
     if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);
 }
 
@@ -9283,6 +9318,7 @@ bool RedNaviProbe::start(IOService *provider) {
     modeLock = IOLockAlloc();
     smuLock = IOLockAlloc();
     boLock = IOLockAlloc();
+    vmPtLock = IOLockAlloc();
     bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
     if (!bos) return false;
     memset(bos, 0, sizeof(RNBo) * kBoCap);
@@ -9612,6 +9648,7 @@ void RedNaviProbe::stop(IOService *provider) {
     boCount = 0;
     if (bos) { IOFree(bos, sizeof(RNBo) * kBoCap); bos = nullptr; }
     if (boLock) { IOLockFree(boLock); boLock = nullptr; }
+    if (vmPtLock) { IOLockFree(vmPtLock); vmPtLock = nullptr; }
     if (queueLock) { IOLockFree(queueLock); queueLock = nullptr; }
     if (doorbellKeep) { rn_set_doorbell(nullptr, 0); doorbellKeep->release(); doorbellKeep = nullptr; }
     if (hostDma) { hostDma->complete(); hostDma->clearMemoryDescriptor(); hostDma->release(); hostDma = nullptr; }
