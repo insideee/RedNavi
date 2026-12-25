@@ -4550,11 +4550,14 @@ static NSData *rn_pso_key(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air
     for (unsigned t = 0; t < ntgs; t++) { [key appendBytes:&tgs[t].index length:sizeof(tgs[t].index)]; [key appendBytes:&tgs[t].bytes length:sizeof(tgs[t].bytes)]; }
     return key;
 }
-static NSMutableDictionary<NSData *, RedNaviMTLComputePipelineState *> *rn_pso_cache(void) { static NSMutableDictionary *c; static dispatch_once_t o; dispatch_once(&o, ^{ c = [NSMutableDictionary new]; }); return c; }
+static NSMutableDictionary<NSData *, id> *rn_pso_cache(void) { static NSMutableDictionary *c; static dispatch_once_t o; dispatch_once(&o, ^{ c = [NSMutableDictionary new]; }); return c; }
+static NSMutableDictionary<NSData *, dispatch_semaphore_t> *rn_pso_inflight(void) { static NSMutableDictionary *c; static dispatch_once_t o; dispatch_once(&o, ^{ c = [NSMutableDictionary new]; }); return c; }
 
 static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg_length *tgs, unsigned ntgs, NSError **error) {
     if (error) *error = nil;
     NSString *why = nil;
+    NSData *key = nil;
+    dispatch_semaphore_t inflightSem = nil;
     if (![f isKindOfClass:[RedNaviMTLFunction class]]) why = @"the function is not from a RedNavi library";
     else if (f->type != MTLFunctionTypeKernel) why = @"only kernel functions are supported";
     rn_vk *vk = why ? NULL : rn_vk_shared();
@@ -4569,8 +4572,32 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
     const unsigned nfc = rn_fc_array(f->fcs, fcc, 64);
     // WindowServer does not share pipelines: it does not batch dispatches, and a module has one descriptor set that two of its threads could rewrite.
     static int nocache = -1; if (nocache < 0) nocache = rn_is_ws() || access("/Users/Shared/rednavi-nopsocache", F_OK) == 0;
-    NSData *key = nocache ? nil : rn_pso_key(dev, f, fcc, nfc, tgs, ntgs);
-    if (key) { NSMutableDictionary *pc = rn_pso_cache(); @synchronized (pc) { RedNaviMTLComputePipelineState *hit = pc[key]; if (hit) return hit; } }
+    key = nocache ? nil : rn_pso_key(dev, f, fcc, nfc, tgs, ntgs);
+    if (key) {
+        NSMutableDictionary *pc = rn_pso_cache();
+        NSMutableDictionary *inf = rn_pso_inflight();
+        for (;;) {
+            dispatch_semaphore_t waitSem = nil;
+            id hit = nil;
+            @synchronized (pc) {
+                hit = pc[key];
+                if (!hit) {
+                    waitSem = inf[key];
+                    if (!waitSem) { inflightSem = dispatch_semaphore_create(0); inf[key] = inflightSem; }
+                }
+            }
+            if (hit) {
+                if ([hit isKindOfClass:[NSString class]]) {
+                    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: (NSString *)hit}];
+                    return nil;
+                }
+                return hit;
+            }
+            if (!waitSem) break;
+            dispatch_semaphore_wait(waitSem, DISPATCH_TIME_FOREVER);
+            dispatch_semaphore_signal(waitSem);
+        }
+    }
     if (rn_air_translate_stage_tg(NULL, RN_AIR_KERNEL, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String, fcc, nfc, tgs, ntgs, &info, &spv, &spvBytes, err, sizeof(err))) {
             why = [NSString stringWithUTF8String:err];
         } else {
@@ -4613,15 +4640,31 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
                 for (int i = 0; i < 3; i++) p->localSize[i] = info.local_size[i];
                 if (key) {
                     NSMutableDictionary *pc = rn_pso_cache();
+                    NSMutableDictionary *inf = rn_pso_inflight();
+                    id ret = p;
                     @synchronized (pc) {
-                        if (pc[key]) return pc[key];                  // another thread built it meanwhile
-                        if (pc.count < 4096) pc[key] = p;
-                        if (pc.count % 100 == 0) rn_log("compute pipeline cache: %lu pipelines", (unsigned long)pc.count);
+                        if (pc[key] && ![pc[key] isKindOfClass:[NSString class]]) ret = pc[key];
+                        else {
+                            if (pc.count < 4096) pc[key] = p;
+                            if (pc.count % 100 == 0) rn_log("compute pipeline cache: %lu pipelines", (unsigned long)pc.count);
+                        }
+                        if (inflightSem) [inf removeObjectForKey:key];
                     }
+                    if (inflightSem) dispatch_semaphore_signal(inflightSem);
+                    return ret;
                 }
                 return p;
             }
         }
+    }
+    if (key) {
+        NSMutableDictionary *pc = rn_pso_cache();
+        NSMutableDictionary *inf = rn_pso_inflight();
+        @synchronized (pc) {
+            if (why && pc.count < 4096) pc[key] = why;
+            if (inflightSem) [inf removeObjectForKey:key];
+        }
+        if (inflightSem) dispatch_semaphore_signal(inflightSem);
     }
     rn_log("compute pipeline for %s failed: %s", [f isKindOfClass:[RedNaviMTLFunction class]] ? f->name.UTF8String : "?", why.UTF8String);
     // Debugging: with the file /Users/Shared/rednavi-dumpfail present, the bitcode of a function that did not translate goes to /Users/Shared/rnfail/<name>-<size>.bc
