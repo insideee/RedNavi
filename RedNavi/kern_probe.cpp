@@ -4143,13 +4143,19 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
 
     // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
-    IOReturn syncWaitOne(Syncobj &s, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
+    // Releases `lock` around each wait step so concurrent submits/signals on the same user client are never starved by a sleeping waiter.
+    IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
         uint32_t ms = 0, spins = 0;
         for (;;) {
-            if (availableOnly ? isAttached(s, point) : isDone(s, point)) return kIOReturnSuccess;
-            if (!forSubmit && !isAttached(s, point)) return kIOReturnBadArgument;
+            if (fenceIdx < 0 || !gpuOwner) return kIOReturnAborted;
+            Syncobj *s = findSync(handle);
+            if (!s) return kIOReturnBadArgument;
+            if (availableOnly ? isAttached(*s, point) : isDone(*s, point)) return kIOReturnSuccess;
+            if (!forSubmit && !isAttached(*s, point)) return kIOReturnBadArgument;
             if (ms >= timeoutMs) return kIOReturnTimeout;
+            IOLockUnlock(lock);
             RN_WAIT_STEP(spins, ms);
+            IOLockLock(lock);
         }
     }
 
@@ -4327,8 +4333,14 @@ public:
                 for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
                 if (badSync) break;
                 IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
-                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(*findSync(in->in[i].handle), in->in[i].point, 10000, true, false);
+                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(in->in[i].handle, in->in[i].point, 10000, true, false);
                 if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
+                if (in->in_count > 0) {                                             // lock was dropped during syncWaitOne: re-validate mappings and out syncobjs
+                    if (fenceIdx < 0 || !gpuOwner || !inMap(ibVa, in->ib_dwords * 4ull)) { rc = kIOReturnAborted; break; }
+                    for (uint32_t i = 1; i < ibCount && !badIb; i++) badIb = !inMap(chain[i].va, chain[i].dwords * 4ull);
+                    for (uint32_t i = 0; i < in->out_count && !badSync; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                    if (badIb || badSync) { rc = kIOReturnBadArgument; break; }
+                }
                 int hw = -1;                                                         // a VMID for this address space; one that has work in flight is not taken from another space
                 for (uint32_t waited = 0; hw < 0 && waited < 10000; waited++) { hw = gpuOwner->vmGrab(this, space); if (hw < 0) IOSleep(1); }
                 if (hw < 0) { rc = kIOReturnBusy; break; }
@@ -4395,8 +4407,12 @@ public:
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
                 const uint32_t fence0 = fenceWord(ring);
                 uint32_t ms = 0, spins = 0;
+                bool aborted = false;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
+                    IOLockUnlock(lock);
                     RN_WAIT_STEP(spins, ms);
+                    IOLockLock(lock);
+                    if (fenceIdx < 0 || !gpuOwner) { aborted = true; break; }
                     if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0 && ring != 2) {   // the VCN has no reset yet: the wait times out            // no progress for the whole hang time: the queue is stuck
                         uint32_t info[4];
                         IOLockLock(gpuOwner->queueLock);
@@ -4405,6 +4421,7 @@ public:
                         IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
                     }
                 }
+                if (aborted) { rc = kIOReturnAborted; break; }
                 rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 IOLockLock(gpuOwner->queueLock);
@@ -4543,23 +4560,22 @@ public:
             if (sized(args, sizeof(rn_uc_syncobj_wait), sizeof(rn_uc_syncobj_wait_result))) {
                 const rn_uc_syncobj_wait *in = static_cast<const rn_uc_syncobj_wait *>(args->structureInput);
                 if (in->count == 0 || in->count > RN_UC_SYNC_MAX || in->timeout_nsec < 0 || (in->flags & ~7u)) break;
-                Syncobj *so[RN_UC_SYNC_MAX];
-                bool bad = false;
-                for (uint32_t i = 0; i < in->count; i++) { so[i] = findSync(in->handles[i]); if (!so[i]) bad = true; }
-                if (bad) break;
                 const bool all = in->flags & RN_UC_SYNCOBJ_WAIT_ALL, forSubmit = in->flags & RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, availOnly = in->flags & RN_UC_SYNCOBJ_WAIT_AVAILABLE;
                 const uint64_t ns = static_cast<uint64_t>(in->timeout_nsec) > 10000000000ull ? 10000000000ull : static_cast<uint64_t>(in->timeout_nsec);
                 const uint32_t timeoutMs = static_cast<uint32_t>(ns / 1000000);
                 uint32_t ms = 0, spins = 0;
                 for (;;) {
+                    if (fenceIdx < 0 || !gpuOwner) { rc = kIOReturnAborted; break; }
                     uint32_t nDone = 0, first = 0xffffffffu;
-                    bool noWork = false;
+                    bool bad = false, noWork = false;
                     for (uint32_t i = 0; i < in->count; i++) {
-                        const bool ok = availOnly ? isAttached(*so[i], in->points[i]) : isDone(*so[i], in->points[i]);
+                        Syncobj *s = findSync(in->handles[i]);
+                        if (!s) { bad = true; break; }
+                        const bool ok = availOnly ? isAttached(*s, in->points[i]) : isDone(*s, in->points[i]);
                         if (ok) { nDone++; if (first == 0xffffffffu) first = i; }
-                        else if (!forSubmit && !isAttached(*so[i], in->points[i])) noWork = true;
+                        else if (!forSubmit && !isAttached(*s, in->points[i])) noWork = true;
                     }
-                    if (noWork) { rc = kIOReturnBadArgument; break; }       // as drm_syncobj_array_wait_timeout: an object nothing was ever attached to is an error unless the caller waits for a submit
+                    if (bad || noWork) { rc = kIOReturnBadArgument; break; }   // as drm_syncobj_array_wait_timeout: missing handle or an object nothing was ever attached to is an error unless the caller waits for a submit
                     if (all ? nDone == in->count : nDone > 0) {
                         rn_uc_syncobj_wait_result *o = static_cast<rn_uc_syncobj_wait_result *>(args->structureOutput);
                         memset(o, 0, sizeof(*o));
@@ -4568,7 +4584,9 @@ public:
                         break;
                     }
                     if (ms >= timeoutMs) { rc = kIOReturnTimeout; break; }
+                    IOLockUnlock(lock);
                     RN_WAIT_STEP(spins, ms);
+                    IOLockLock(lock);
                 }
             }
             break;
