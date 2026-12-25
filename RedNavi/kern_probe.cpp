@@ -178,8 +178,11 @@
 #define kRNMp0C2pmsg70        0x086
 #define kRNMp0C2pmsg71        0x087
 #define kRNPspMboxMask        0x8000FFFFu      // response flag plus status bits
-#define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000), the CPU-visible pool starts behind it
+#define kRNCursorVramOff      0x0A200000ull    // Pipe 0 hardware cursor image (64 KB right after the scanout surfaces)
+#define kRNCursor1VramOff     0x0A210000ull    // Pipe 1 hardware cursor image (64 KB right after Pipe 0 cursor); visPool starts behind it
 #define kRNCursorVramSize     0x10000ull
+#define kRNPipe1FlipVramOff   0x0A300000ull    // Pipe 1 extra flip surfaces (surfaces 4 & 5, 22 MB up to 0x0B900000)
+#define kRNPipe1FlipVramEnd   0x0B900000ull
 #define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
 #define kRNPspBufSize         (1u << 20)
 #define kRNHwIdMp1            1
@@ -396,6 +399,12 @@ class RedNaviProbe : public IOService {
     rn_mode dcn321Pipe1Mode {};
     uint32_t dcn321Pipe1Pitch {0};
     uint64_t dcn321Pipe1ScanoutOff {0};
+    uint64_t dcn321Pipe1Stride {0};
+    bool dcn321Pipe1FlipEnabled {false};
+    uint32_t pipe1FlipCount {0};
+    uint64_t pipe1SurfaceOff(uint32_t slot) const {
+        return slot == 0u ? dcn321Pipe1ScanoutOff : (kRNPipe1FlipVramOff + static_cast<uint64_t>(slot - 1u) * dcn321Pipe1Stride);
+    }
     uint8_t dcn321Pipe1Dig {0}, dcn321Pipe1Fe {1}, dcn321Pipe1Hpd {2}, dcn321Pipe1Ddc {2};
     uint8_t dcn321Pipe1Edid[256] {};
     uint32_t dcn321Pipe1EdidBytes {0};
@@ -601,6 +610,20 @@ private:
     IOReturn leaseStaged(uint32_t id, uint32_t *surface);
     IOReturn commitStaged(uint32_t surface, uint32_t id);
     IOReturn presentStaged(uint32_t id);
+    StagedFrame p1Staged[3] {};
+    uint64_t p1StagedClock {0};
+    uint32_t p1FrontSurface {0}, p1PrevFront {0};
+    uint32_t p1ShowPending {0}, p1FrontId {0};
+    uint32_t p1StagedStats[6] {};
+    uint32_t p1StagedExpiries {0};
+    bool p1StagedQuarantine {false};
+    void publishPipe1StagedStats();
+    int presentPipe1(uint32_t slot, bool wait);
+    int scannedSurfacePipe1();
+    bool flipLatchedPipe1(uint32_t slot);
+    IOReturn leaseStagedPipe1(uint32_t id, uint32_t *slot);
+    IOReturn commitStagedPipe1(uint32_t slot, uint32_t id);
+    IOReturn presentStagedPipe1(uint32_t id);
     volatile uint32_t gpuDirect {0};   // 1 while the Metal plug-in puts the desktop into the scanout itself (RN_PRESENT_FRAME_DONE), cleared when its connection closes; the display pipe of RedNaviAccel2 reads it ("rednavi-gpu-frames")
     friend class RedNaviDisplayHead;
     IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
@@ -610,21 +633,24 @@ private:
     void runLadder33(uint32_t rung);
     bool programLive(const rn_mode &m);
     IOReturn setModeLive(uint32_t index);
-    // Hardware cursor: the HUBP0 cursor plane and the DPP0 cursor input, fed by RedNaviFB through the platform functions "rednavi-cursor-image" and "rednavi-cursor-state". The image is
-    // 64x64 ARGB8888, pre-multiplied alpha, at kRNCursorVramOff. Register sequences are those of Linux's hubp32_cursor_set_attributes, dpp3_set_cursor_attributes and
-    // hubp1_cursor_set_position; not verified on hardware yet.
-    IOMemoryDescriptor *cursorMd {nullptr};
-    IOMemoryMap *cursorMap {nullptr};
-    bool cursorHave {false};                    // an image is loaded
-    bool cursorAttrsDone {false};               // the plane has its address, size and format (not before the pipe is up)
-    uint32_t cursorW {0}, cursorH {0};
-    int32_t curX {0}, curY {0};
-    bool curVisible {false};
-    uint32_t curImages {0}, curMoves {0};
-    IOReturn cursorImage(const uint32_t *argb, uint32_t w, uint32_t h);
-    IOReturn cursorState(int32_t x, int32_t y, bool visible);
-    void cursorProgram(bool attributes);        // modeLock held
-    void cursorPublish();
+    // Hardware cursor for Pipe 0 (HUBP0/DPP0 at kRNCursorVramOff) and Pipe 1 (HUBP1/DPP1 at kRNCursor1VramOff),
+    // fed by RedNaviFB through "rednavi-cursor-image" and "rednavi-cursor-state". Each image is 64x64 pre-multiplied ARGB8888.
+    struct CursorPlane {
+        IOMemoryDescriptor *md {nullptr};
+        IOMemoryMap *map {nullptr};
+        bool have {false};
+        bool attrsDone {false};
+        uint32_t w {0}, h {0};
+        int32_t x {0}, y {0};
+        bool visible {false};
+        uint32_t images {0}, moves {0};
+    };
+    CursorPlane cursor[2] {};
+    IOReturn cursorImage(uint32_t head, const uint32_t *argb, uint32_t w, uint32_t h);
+    IOReturn cursorState(uint32_t head, int32_t x, int32_t y, bool visible);
+    void cursorProgram(uint32_t head, bool attributes);        // modeLock held
+    void cursorSnapshot(uint32_t head, uint32_t vals[13]);     // modeLock held
+    void cursorPublish(uint32_t head, const uint32_t vals[13]); // modeLock NOT held
     int selIndex {-1};             // index of selMode in edidInfo.modes, -1 when it is the built-in 1080p60
     bool pipeReady {false};        // the pipe has been lit once, a live mode change is possible
     bool liveSwitch {false};       // dcnReplay is running for a mode change: do not repaint the test image
@@ -699,12 +725,22 @@ public:
             return kIOReturnSuccess;
         }
         if (name && name->isEqualTo("rednavi-gpu-present")) {
-            if (owner && p1) owner->recordSurfHead(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), headIndex);
-            return kIOReturnSuccess; // Pipe 1 direct scanout writes straight into Pipe 1 VRAM
+            const uint32_t sid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1));
+            if (owner && sid) return owner->presentStagedPipe1(sid);
+            return kIOReturnSuccess;
         }
-        if (name && (name->isEqualTo("rednavi-cursor-image") ||
-                     name->isEqualTo("rednavi-cursor-state") ||
-                     name->isEqualTo("rednavi-set-mode"))) {
+        if (name && name->isEqualTo("rednavi-cursor-image")) {
+            return owner ? owner->cursorImage(headIndex, static_cast<const uint32_t *>(p1),
+                                              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16,
+                                              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF)
+                         : kIOReturnNotReady;
+        }
+        if (name && name->isEqualTo("rednavi-cursor-state")) {
+            return owner ? owner->cursorState(headIndex, static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)),
+                                              static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr)
+                         : kIOReturnNotReady;
+        }
+        if (name && name->isEqualTo("rednavi-set-mode")) {
             return kIOReturnUnsupported;
         }
         return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
@@ -752,6 +788,29 @@ void RedNaviProbe::publishSecondaryHead(bool queuesReady) {
             h->setProperty("fb-edid", ed);
             h->setProperty("edid", ed);
             ed->release();
+        }
+    }
+    if (kRNCursor1VramOff + kRNCursorVramSize <= static_cast<uint64_t>(bar0->getLength())) {
+        if (!cursor[1].map) {
+            cursor[1].md = IODeviceMemory::withSubRange(bar0, kRNCursor1VramOff, kRNCursorVramSize);
+            cursor[1].map = cursor[1].md ? cursor[1].md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        }
+        if (cursor[1].map) h->setProperty("cursor-hw", kOSBooleanTrue);
+    }
+    {
+        uint32_t flipArg = 1u;
+        PE_parse_boot_argn("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
+        const uint64_t p1Bytes = (static_cast<uint64_t>(pitchBytes) * dcn321Pipe1Mode.vactive + 4095ull) & ~4095ull;
+        const uint64_t p1Stride = (p1Bytes + 0xFFFFFull) & ~0xFFFFFull;
+        if (flipArg != 0u && p1Stride > 0 && kRNPipe1FlipVramOff + 2ull * p1Stride <= kRNPipe1FlipVramEnd &&
+            kRNPipe1FlipVramEnd <= static_cast<uint64_t>(bar0->getLength())) {
+            dcn321Pipe1Stride = p1Stride;
+            dcn321Pipe1FlipEnabled = true;
+            setProperty("pipe1-flip", kOSBooleanTrue);
+            h->setProperty("pipe1-flip", kOSBooleanTrue);
+        } else {
+            dcn321Pipe1FlipEnabled = false;
+            setProperty("pipe1-flip", kOSBooleanFalse);
         }
     }
     h->setProperty("display-mode", "inherit-gop");
@@ -2291,7 +2350,7 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     for (uint16_t d : kClk) add(1, d, d);
     setProperty("dp-regs", text);
     dpStep("dp stream: done");
-    if (cursorHave) cursorProgram(true);
+    if (cursor[0].have) cursorProgram(0, true);
     return otgOn && moving && (R(vidReg) & (1u << 16));
 }
 
@@ -2389,7 +2448,7 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     // one more mode set clears it.
     if ((move || relink) && !ok) ok = hdmiProgram(m);
     if (ok) hdmiRelink = false;
-    if (ok && cursorHave) cursorProgram(true);
+    if (ok && cursor[0].have) cursorProgram(0, true);
     IOLockUnlock(modeLock);
     setProperty("hdmi-replugs", static_cast<uint64_t>(++hdmiReplugs), 32);
     setProperty("hdmi-hpd", static_cast<uint64_t>(hdmiLink.hpd), 32);
@@ -2572,9 +2631,9 @@ void RedNaviProbe::publishFramebuffer() {
     { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }   // struct rn_mode of the mode in use: the graphics control answers (command 0x921) read it
     setProperty("fb-scanout-phys", phys + kRNScanoutVramOff, 64);
     if (kRNCursorVramOff + kRNCursorVramSize <= len) {                          // the hardware cursor image, mapped write-combined
-        cursorMd = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
-        cursorMap = cursorMd ? cursorMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-        if (cursorMap) setProperty("cursor-hw", kOSBooleanTrue);
+        cursor[0].md = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
+        cursor[0].map = cursor[0].md ? cursor[0].md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (cursor[0].map) setProperty("cursor-hw", kOSBooleanTrue);
         else IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
     }
     fbReady = true;
@@ -2858,6 +2917,13 @@ bool RedNaviProbe::inheritGopPipe() {
     if (gopScaled) { fbTiming.hactive = static_cast<uint16_t>(gopFbWidth); fbTiming.vactive = static_cast<uint16_t>(gopFbHeight); }
     if (OSData *t = OSData::withBytes(&fbTiming, sizeof(fbTiming))) { setProperty("fb-timing", t); t->release(); }
     setProperty("fb-scanout-phys", static_cast<uint64_t>(bar0->getPhysicalAddress()) + off, 64);
+    if (!gopScaled && kRNCursorVramOff + kRNCursorVramSize <= static_cast<uint64_t>(bar0->getLength())) {
+        if (!cursor[0].map) {
+            cursor[0].md = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
+            cursor[0].map = cursor[0].md ? cursor[0].md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        }
+        if (cursor[0].map) setProperty("cursor-hw", kOSBooleanTrue);
+    }
     if (rn_dcn_is_321(asic)) {
         uint32_t b1 = 0;
         if (ipBase(kRNHwIdDmu, &b1, 1)) dcn321DetectAndReadEdid(b1, b2);
@@ -4012,7 +4078,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         setProperty("fb-refresh", selMode.refresh_hz, 32);
         setProperty("fb-current-mode", static_cast<uint64_t>(index), 32);
         if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
-        if (cursorHave) cursorProgram(true);
+        if (cursor[0].have) cursorProgram(0, true);
         // Reset staged-flip state and return scanout to surface 0 so live refresh/resolution switches never stall flips.
         prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
         for (auto &f : staged) f = {};
@@ -5727,86 +5793,112 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         setProperty("fb-refresh", selMode.refresh_hz, 32);
         { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }
         setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
-        if (cursorHave) cursorProgram(true);                                // the pipe was reprogrammed: the cursor plane again, with the new clock ratio
+        if (cursor[0].have) cursorProgram(0, true);                                // the pipe was reprogrammed: the cursor plane again, with the new clock ratio
         uclkApply(hdmiPipe || !rnUclkMayChange(selMode));
     }
     IOLockUnlock(modeLock);
     return rc;
 }
 
-// Registers of the cursor plane (HUBP0, base index 2 like the primary surface): CURSOR0_0_* 0x678.., HUBPREQ0_CURSOR_SETTINGS 0x65b; DPP0: CNVC_CUR0_CURSOR0_CONTROL 0xcf1.
+// Registers of the cursor plane (base index 2):
+//   Pipe 0: HUBP0 CURSOR0_0_* 0x678..0x67f, HUBPREQ0_CURSOR_SETTINGS 0x65b; DPP0 CNVC_CUR0_CURSOR0_CONTROL 0xcf1, FP_SCALE_BIAS 0xcf4.
+//   Pipe 1: HUBP1 (+0x0dc: 0x754..0x75b, 0x737); DPP1 (+0x16b: 0xe5c, 0xe5f).
 // attributes: also the image address, size, format and pitch (after a new image or a mode change); otherwise only the position and the enable bits.
-void RedNaviProbe::cursorProgram(bool attributes) {
+void RedNaviProbe::cursorProgram(uint32_t head, bool attributes) {
+    if (head >= 2u) return;
+    CursorPlane &c = cursor[head];
     uint32_t b2 = 0;
-    if (!cursorMap || !pipeReady || !ipBase(kRNHwIdDmu, &b2, 2)) return;
-    const uint32_t ctlOff = (b2 + 0x678) * 4, cnvcOff = (b2 + 0xcf1) * 4;
+    const bool active = (head == 0u) ? (pipeReady || fbReady) : dcn321Pipe1Active;
+    if (!c.map || !active || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const uint32_t hubpOff = (head == 1u) ? 0x0dcu : 0u;
+    const uint32_t dppOff = (head == 1u) ? 0x16bu : 0u;
+    const uint64_t vramOff = (head == 1u) ? kRNCursor1VramOff : kRNCursorVramOff;
+    const rn_mode &mode = (head == 1u) ? dcn321Pipe1Mode : selMode;
+    const uint32_t ctlOff = (b2 + 0x678u + hubpOff) * 4u, cnvcOff = (b2 + 0xcf1u + dppOff) * 4u;
     if (attributes) {
-        const uint64_t mc = kRNVramMcBase + kRNCursorVramOff;
-        wr((b2 + 0x67a) * 4, static_cast<uint32_t>(mc >> 32));
-        wr((b2 + 0x679) * 4, static_cast<uint32_t>(mc));
-        wr((b2 + 0x67b) * 4, (64u << 16) | 64u);                                                 // CURSOR_SIZE: width 31:16, height 15:0 (the image is padded to 64x64)
+        const uint64_t mc = kRNVramMcBase + vramOff;
+        wr((b2 + 0x67au + hubpOff) * 4u, static_cast<uint32_t>(mc >> 32));
+        wr((b2 + 0x679u + hubpOff) * 4u, static_cast<uint32_t>(mc));
+        wr((b2 + 0x67bu + hubpOff) * 4u, (64u << 16) | 64u);                                     // CURSOR_SIZE: width 31:16, height 15:0 (padded to 64x64)
         uint32_t ctl = rd(ctlOff) & ~(0x00000700u | 0x00030000u | 0x1F000000u);
         ctl |= (2u << 8)                                                                          // CURSOR_MODE: color, pre-multiplied alpha
              | (0u << 16)                                                                         // CURSOR_PITCH: 64 pixels
-             | (3u << 24);                                                                        // CURSOR_LINES_PER_CHUNK: 8 (CURSOR_LINE_PER_CHUNK_8, 33 to 64 pixels wide)
+             | (3u << 24);                                                                        // CURSOR_LINES_PER_CHUNK: 8 (33 to 64 pixels wide)
         wr(ctlOff, ctl);
-        wr((b2 + 0x65b) * 4, 0x00000300u);                                                       // HUBPREQ0_CURSOR_SETTINGS: DST_Y_OFFSET 0, CHUNK_HDL_ADJUST 3
-        uint32_t cn = rd(cnvcOff) & ~(0x00000070u | 0x00000002u | 0x00000008u);                  // CUR0_MODE, CUR0_EXPANSION_MODE 0, CUR0_ROM_EN 0
+        wr((b2 + 0x65bu + hubpOff) * 4u, 0x00000300u);                                            // HUBPREQ*_CURSOR_SETTINGS: DST_Y_OFFSET 0, CHUNK_HDL_ADJUST 3
+        const uint32_t biasOff = (b2 + 0xcf4u + dppOff) * 4u;
+        if (rd(biasOff) == 0u) wr(biasOff, 0x00003c00u);                                          // CNVC_CUR*_CURSOR0_FP_SCALE_BIAS = FP16 1.0 (Pipe 1 resets to 0)
+        uint32_t cn = rd(cnvcOff) & ~(0x00000070u | 0x00000002u | 0x00000008u);                   // CUR0_MODE, CUR0_EXPANSION_MODE 0, CUR0_ROM_EN 0
         wr(cnvcOff, cn | (2u << 4));
-        cursorAttrsDone = true;
+        c.attrsDone = true;
     }
     // As amdgpu_dm and hubp1_cursor_set_position do: the position is not negative, a cursor partly off the left or top edge moves its hot spot instead.
-    const int32_t w = static_cast<int32_t>(cursorW), h = static_cast<int32_t>(cursorH);
-    bool en = curVisible && cursorHave;
-    if (curX >= static_cast<int32_t>(selMode.hactive) || curX + w <= 0 || curY >= static_cast<int32_t>(selMode.vactive) || curY + h <= 0) en = false;
-    const uint32_t posX = curX < 0 ? 0u : static_cast<uint32_t>(curX), posY = curY < 0 ? 0u : static_cast<uint32_t>(curY);
-    const uint32_t hotX = curX < 0 ? static_cast<uint32_t>(-curX) : 0u, hotY = curY < 0 ? static_cast<uint32_t>(-curY) : 0u;
-    // CURSOR_DST_X_OFFSET: the visible x scaled from pixel clocks to DCHUB reference clocks (50 MHz: HUBPREQ0_REF_FREQ_TO_PIX_FREQ of the 1080p60 capture is 50000/148500 in 0.19 fixed point).
-    const uint32_t dstX = selMode.pclk_khz ? static_cast<uint32_t>(static_cast<uint64_t>(posX) * 50000u / selMode.pclk_khz) : 0u;
+    const int32_t w = static_cast<int32_t>(c.w), h = static_cast<int32_t>(c.h);
+    bool en = c.visible && c.have;
+    if (c.x >= static_cast<int32_t>(mode.hactive) || c.x + w <= 0 || c.y >= static_cast<int32_t>(mode.vactive) || c.y + h <= 0) en = false;
+    const uint32_t posX = c.x < 0 ? 0u : static_cast<uint32_t>(c.x), posY = c.y < 0 ? 0u : static_cast<uint32_t>(c.y);
+    const uint32_t hotX = c.x < 0 ? static_cast<uint32_t>(-c.x) : 0u, hotY = c.y < 0 ? static_cast<uint32_t>(-c.y) : 0u;
+    // CURSOR_DST_X_OFFSET: visible x scaled from pixel clocks to 50 MHz DCHUB refclk.
+    const uint32_t dstX = mode.pclk_khz ? static_cast<uint32_t>(static_cast<uint64_t>(posX) * 50000u / mode.pclk_khz) : 0u;
     if (en) {
-        wr((b2 + 0x67c) * 4, (posX << 16) | posY);
-        wr((b2 + 0x67d) * 4, (hotX << 16) | hotY);
-        wr((b2 + 0x67f) * 4, dstX);
+        wr((b2 + 0x67cu + hubpOff) * 4u, (posX << 16) | posY);
+        wr((b2 + 0x67du + hubpOff) * 4u, (hotX << 16) | hotY);
+        wr((b2 + 0x67fu + hubpOff) * 4u, dstX);
     }
     wr(ctlOff, (rd(ctlOff) & ~1u) | (en ? 1u : 0u));
     wr(cnvcOff, (rd(cnvcOff) & ~1u) | (en ? 1u : 0u));
 }
 
-void RedNaviProbe::cursorPublish() {
+void RedNaviProbe::cursorSnapshot(uint32_t head, uint32_t vals[13]) {
     uint32_t b2 = 0;
-    if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
-    const char *names[] = {"images", "moves", "x", "y", "visible", "width", "height", "hubp_cursor_control", "hubp_cursor_addr", "hubp_cursor_addr_hi", "hubp_cursor_pos", "dpp_cursor_control", "settings"};
-    const uint32_t vals[] = {curImages, curMoves, static_cast<uint32_t>(curX), static_cast<uint32_t>(curY), curVisible, cursorW, cursorH,
-                             rd((b2 + 0x678) * 4), rd((b2 + 0x679) * 4), rd((b2 + 0x67a) * 4), rd((b2 + 0x67c) * 4), rd((b2 + 0xcf1) * 4), rd((b2 + 0x65b) * 4)};
-    rnPublish(this, "cursor-diag", names, vals, sizeof(vals) / sizeof(vals[0]));
+    if (head >= 2u || !ipBase(kRNHwIdDmu, &b2, 2)) { memset(vals, 0, 13 * sizeof(uint32_t)); return; }
+    const CursorPlane &c = cursor[head];
+    const uint32_t hubpOff = (head == 1u) ? 0x0dcu : 0u;
+    const uint32_t dppOff = (head == 1u) ? 0x16bu : 0u;
+    vals[0] = c.images; vals[1] = c.moves; vals[2] = static_cast<uint32_t>(c.x); vals[3] = static_cast<uint32_t>(c.y);
+    vals[4] = c.visible; vals[5] = c.w; vals[6] = c.h;
+    vals[7] = rd((b2 + 0x678u + hubpOff) * 4u); vals[8] = rd((b2 + 0x679u + hubpOff) * 4u);
+    vals[9] = rd((b2 + 0x67au + hubpOff) * 4u); vals[10] = rd((b2 + 0x67cu + hubpOff) * 4u);
+    vals[11] = rd((b2 + 0xcf1u + dppOff) * 4u); vals[12] = rd((b2 + 0x65bu + hubpOff) * 4u);
+}
+
+void RedNaviProbe::cursorPublish(uint32_t head, const uint32_t vals[13]) {
+    static const char *const names[13] = {"images", "moves", "x", "y", "visible", "width", "height", "hubp_cursor_control", "hubp_cursor_addr", "hubp_cursor_addr_hi", "hubp_cursor_pos", "dpp_cursor_control", "settings"};
+    rnPublish(this, head == 1u ? "cursor-diag-pipe1" : "cursor-diag", names, vals, 13);
 }
 
 // A new cursor image: argb holds w x h pixels with a pitch of 64 (RedNaviFB converts into that layout), copied into the cursor surface, then the plane is told about it.
-IOReturn RedNaviProbe::cursorImage(const uint32_t *argb, uint32_t w, uint32_t h) {
-    if (!cursorMap || !modeLock) return kIOReturnNotReady;
+IOReturn RedNaviProbe::cursorImage(uint32_t head, const uint32_t *argb, uint32_t w, uint32_t h) {
+    if (head >= 2u || !cursor[head].map || !modeLock) return kIOReturnNotReady;
     if (!argb || w == 0 || h == 0 || w > 64 || h > 64) return kIOReturnBadArgument;
+    uint32_t snap[13]; bool pub = false;
     IOLockLock(modeLock);
-    volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(cursorMap->getVirtualAddress());
-    const bool wasOn = curVisible && cursorHave;
-    if (wasOn) { curVisible = false; cursorProgram(false); curVisible = true; }               // hide while the image changes
+    CursorPlane &c = cursor[head];
+    volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(c.map->getVirtualAddress());
+    const bool wasOn = c.visible && c.have;
+    if (wasOn) { c.visible = false; cursorProgram(head, false); c.visible = true; }               // hide while the image changes
     for (uint32_t i = 0; i < 64 * 64; i++) dst[i] = argb[i];
     __asm__ volatile("sfence" ::: "memory");
-    cursorW = w; cursorH = h; cursorHave = true;
-    curImages++;
-    cursorProgram(true);
-    if (curImages <= 4 || (curImages & 63) == 0) cursorPublish();
+    c.w = w; c.h = h; c.have = true;
+    c.images++;
+    cursorProgram(head, true);
+    if (c.images <= 4 || (c.images & 63) == 0) { cursorSnapshot(head, snap); pub = true; }
     IOLockUnlock(modeLock);
+    if (pub) cursorPublish(head, snap);
     return kIOReturnSuccess;
 }
 
-IOReturn RedNaviProbe::cursorState(int32_t x, int32_t y, bool visible) {
-    if (!cursorMap || !modeLock) return kIOReturnNotReady;
+IOReturn RedNaviProbe::cursorState(uint32_t head, int32_t x, int32_t y, bool visible) {
+    if (head >= 2u || !cursor[head].map || !modeLock) return kIOReturnNotReady;
+    uint32_t snap[13]; bool pub = false;
     IOLockLock(modeLock);
-    curX = x; curY = y; curVisible = visible;
-    curMoves++;
-    cursorProgram(!cursorAttrsDone && cursorHave);
-    if (curMoves == 1 || (curMoves & 1023) == 0) cursorPublish();
+    CursorPlane &c = cursor[head];
+    c.x = x; c.y = y; c.visible = visible;
+    c.moves++;
+    cursorProgram(head, !c.attrsDone && c.have);
+    if (c.moves == 1 || (c.moves & 1023) == 0) { cursorSnapshot(head, snap); pub = true; }
     IOLockUnlock(modeLock);
+    if (pub) cursorPublish(head, snap);
     return kIOReturnSuccess;
 }
 
@@ -5985,9 +6077,161 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id) {
     return kIOReturnSuccess;
 }
 
+// Pipe 1 (HUBP1, +0x0dc from HUBP0) triple-buffered hardware VSync flip: completely independent of Pipe 0.
+int RedNaviProbe::presentPipe1(uint32_t slot, bool wait) {
+    uint32_t b2 = 0;
+    if (!dcn321Pipe1Active || !dcn321Pipe1FlipEnabled || slot >= 3u || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
+    constexpr uint32_t kHubpOff = 0x0dcu;
+    const uint64_t mc = kRNVramMcBase + pipe1SurfaceOff(slot);
+    const uint32_t flipCtl = (b2 + 0x61bu + kHubpOff) * 4u;
+    const uint32_t addr = (b2 + 0x60au + kHubpOff) * 4u, addrHi = (b2 + 0x60bu + kHubpOff) * 4u;
+    const uint32_t earliest = (b2 + 0x624u + kHubpOff) * 4u, earliestHi = (b2 + 0x625u + kHubpOff) * 4u;
+    wr(flipCtl, rd(flipCtl) & ~(1u << 1));
+    wr(addrHi, static_cast<uint32_t>(mc >> 32));
+    wr(addr, static_cast<uint32_t>(mc));
+    if (slot != p1FrontSurface) p1PrevFront = p1FrontSurface;
+    p1FrontSurface = slot;
+    const uint32_t fc = ++pipe1FlipCount;
+    if (fc == 1u || !(fc & 63u)) setProperty("pipe1-flip-count", fc, 32);
+    if (!wait) return 0;
+    for (int i = 0; i < 5000; i++) {
+        if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && (rd(earliestHi) & 0xffffu) == static_cast<uint32_t>((mc >> 32) & 0xffffu)) return 0;
+        IODelay(10);
+    }
+    return 1;
+}
+
+int RedNaviProbe::scannedSurfacePipe1() {
+    uint32_t b2 = 0;
+    if (!dcn321Pipe1Active || !dcn321Pipe1FlipEnabled || !ipBase(kRNHwIdDmu, &b2, 2)) return -1;
+    constexpr uint32_t kHubpOff = 0x0dcu;
+    const uint64_t inUse = (static_cast<uint64_t>(rd((b2 + 0x625u + kHubpOff) * 4u) & 0xffffu) << 32) | rd((b2 + 0x624u + kHubpOff) * 4u);
+    for (uint32_t i = 0; i < 3u; i++) if (inUse == kRNVramMcBase + pipe1SurfaceOff(i)) return static_cast<int>(i);
+    return -1;
+}
+
+bool RedNaviProbe::flipLatchedPipe1(uint32_t slot) {
+    uint32_t b2 = 0;
+    if (!dcn321Pipe1Active || !dcn321Pipe1FlipEnabled || slot >= 3u || !ipBase(kRNHwIdDmu, &b2, 2)) return true;
+    constexpr uint32_t kHubpOff = 0x0dcu;
+    const uint64_t mc = kRNVramMcBase + pipe1SurfaceOff(slot);
+    return !(rd((b2 + 0x61bu + kHubpOff) * 4u) & (1u << 8)) &&
+           rd((b2 + 0x624u + kHubpOff) * 4u) == static_cast<uint32_t>(mc) &&
+           (rd((b2 + 0x625u + kHubpOff) * 4u) & 0xffffu) == static_cast<uint32_t>((mc >> 32) & 0xffffu);
+}
+
+void RedNaviProbe::publishPipe1StagedStats() {
+    static const char *const names[] = {"tx-flipped", "tx-pending", "tx-nothing", "commit-pending-flip", "commit-rest-flip", "tx-wait-timeout"};
+    uint32_t v[6];
+    IOLockLock(modeLock);
+    memcpy(v, p1StagedStats, sizeof(v));
+    IOLockUnlock(modeLock);
+    rnPublish(this, "pipe1-staged-stats", names, v, 6);
+}
+
+IOReturn RedNaviProbe::leaseStagedPipe1(uint32_t id, uint32_t *slotOut) {
+    if (!modeLock || !dcn321Pipe1Active || !id) return kIOReturnNotReady;
+    if (!dcn321Pipe1FlipEnabled || p1StagedQuarantine) return kIOReturnUnsupported;
+    StageLock guard(modeLock);
+    const int scanned = scannedSurfacePipe1();
+    int best = -1;
+    for (uint32_t i = 0; i < 3u; i++) {
+        if (i == p1FrontSurface || static_cast<int>(i) == scanned || (scanned < 0 && i == p1PrevFront)) continue;
+        if (p1Staged[i].id == id) { best = static_cast<int>(i); break; }
+        if (best < 0 || (p1Staged[i].id == 0 && p1Staged[best].id != 0) || (p1Staged[i].id != 0 && p1Staged[best].id != 0 && p1Staged[i].stamp < p1Staged[best].stamp)) best = static_cast<int>(i);
+    }
+    if (best < 0) return kIOReturnNoResources;
+    for (uint32_t i = 0; i < 3u; i++) if (i != static_cast<uint32_t>(best) && p1Staged[i].id == id) p1Staged[i] = {};
+    p1Staged[best] = {id, 0, ++p1StagedClock};
+    *slotOut = static_cast<uint32_t>(best);
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::commitStagedPipe1(uint32_t slot, uint32_t id) {
+    if (!modeLock || slot >= 3u) return kIOReturnBadArgument;
+    StageLock guard(modeLock);
+    if (p1Staged[slot].id != id) return kIOReturnNotFound;
+    p1Staged[slot].committed = 1;
+    p1Staged[slot].stamp = ++p1StagedClock;
+    const bool pending = p1ShowPending == id, rest = !pending && p1FrontId == id;
+    if (pending || rest) {
+        p1ShowPending = 0;
+        if (slot != p1FrontSurface && presentPipe1(slot, false) < 0) return kIOReturnIOError;
+        p1Staged[slot] = {};
+        p1FrontId = id;
+        p1StagedStats[pending ? 3 : 4]++;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::presentStagedPipe1(uint32_t id) {
+    if (!modeLock || !dcn321Pipe1Active || !id) return kIOReturnNotReady;
+    recordSurfHead(id, 1u);
+    if (!dcn321Pipe1FlipEnabled) return kIOReturnSuccess;
+    {
+        StageLock guard(modeLock);
+        if (p1StagedQuarantine) return kIOReturnSuccess;
+    }
+    const uint32_t hz = dcn321Pipe1Mode.refresh_hz ? dcn321Pipe1Mode.refresh_hz : 60u;
+    const uint64_t budgetNs = (1250000000ull + hz - 1) / hz;
+    const uint64_t startNs = rn_now_ns();
+    const uint64_t deadline = startNs + budgetNs;
+    bool timedOut = true;
+    for (;;) {
+        IOLockLock(modeLock);
+        const uint32_t prev = p1FrontSurface;
+        IOLockUnlock(modeLock);
+        if (flipLatchedPipe1(prev)) { timedOut = false; break; }
+        const uint64_t now = rn_now_ns();
+        if (now >= deadline) break;
+        const uint64_t rem = deadline - now;
+        if (now - startNs >= 1500000ull && rem > 2000000ull) IOSleep(1);
+        else IODelay(rem > 150000ull ? 150u : static_cast<uint32_t>(rem / 1000u + 1u));
+    }
+    if (timedOut && ++p1StagedExpiries >= 30) {
+        p1StagedExpiries = 0;
+        bool latched = false;
+        for (int i = 0; i < 100 && !latched; i++) { IOLockLock(modeLock); const uint32_t prev = p1FrontSurface; IOLockUnlock(modeLock); latched = flipLatchedPipe1(prev); if (!latched) IOSleep(1); }
+        if (!latched) {
+            StageLock guard(modeLock);
+            p1StagedQuarantine = true;
+            for (auto &f : p1Staged) f = {};
+            p1ShowPending = 0; p1FrontId = 0;
+            presentPipe1(0, false);
+            IOLog("RedNavi: pipe1 staged frames: HUBP1 did not latch in 100 ms; staged frames off, surface 3 shown\n");
+            setProperty("pipe1-staged-quarantine", true);
+            return kIOReturnSuccess;
+        }
+    } else if (!timedOut) p1StagedExpiries = 0;
+    uint32_t total = 0;
+    {
+        StageLock guard(modeLock);
+        if (p1StagedQuarantine) return kIOReturnSuccess;
+        if (timedOut) p1StagedStats[5]++;
+        total = p1StagedStats[0] + p1StagedStats[1] + p1StagedStats[2] + 1;
+        int best = -1;
+        for (uint32_t i = 0; i < 3u; i++) if (p1Staged[i].id == id && p1Staged[i].committed && (best < 0 || p1Staged[i].stamp > p1Staged[best].stamp)) best = static_cast<int>(i);
+        if (best < 0) {
+            bool leased = false;
+            for (uint32_t i = 0; i < 3u; i++) if (p1Staged[i].id == id) leased = true;
+            p1ShowPending = leased ? id : 0;
+            if (!leased) p1FrontId = id;
+            p1StagedStats[leased ? 1 : 2]++;
+        } else {
+            p1ShowPending = 0;
+            if (static_cast<uint32_t>(best) != p1FrontSurface && presentPipe1(static_cast<uint32_t>(best), false) < 0) return kIOReturnIOError;
+            p1Staged[best] = {};
+            p1FrontId = id;
+            p1StagedStats[0]++;
+        }
+    }
+    if ((total & 511) == 0) publishPipe1StagedStats();
+    return kIOReturnSuccess;
+}
+
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
-    if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
-    if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
+    if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(0u, static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
+    if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(0u, static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-record-surface")) {
         // RedNaviProbe is always Head 0 (regardless of IOKit FB probe order / Accel2 pipeIdx)
@@ -6729,7 +6973,7 @@ public:
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
             if (setDirect) { gpuOwner->gpuDirect = 0; setDirect = false; for (auto &f : gpuOwner->staged) f = {}; gpuOwner->stagedQuarantine = false; }       // the plug-in is gone: the display pipe copies surfaces again
-            if (gpuOwner->frontSurface != 0) gpuOwner->present(0, false);   // a program that flipped to its own surface and went away: the desktop's surface is shown again
+            if (gpuOwner->frontSurface != 0) gpuOwner->present(0, false); if (gpuOwner->p1FrontSurface != 0) gpuOwner->presentPipe1(0, false);   // a program that flipped to its own surface and went away: the desktop's surface is shown again
         }
         if (!isInactive()) terminate();
         return kIOReturnSuccess;
@@ -6958,20 +7202,27 @@ public:
                     rc = kIOReturnSuccess;
                     break;
                 }
-                if ((in->surface & 0xFFFE0000u) == 0xFFFC0000u || in->surface == RN_PRESENT_LEASE || in->surface == RN_PRESENT_QUERY_HEAD || (in->surface & ~0xFFu) == RN_PRESENT_COMMIT) {
+                if ((in->surface & 0xFFFE0000u) == 0xFFFC0000u || in->surface == RN_PRESENT_LEASE || in->surface == RN_PRESENT_LEASE_P1 || in->surface == RN_PRESENT_QUERY_HEAD || (in->surface & ~0xFFu) == RN_PRESENT_COMMIT) {
                     rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
+                    const uint32_t sid = (stageIdHi << 16) | stageIdLo;
                     if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_LO) { stageIdLo = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
                     else if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_HI) { stageIdHi = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
                     else if (in->surface == RN_PRESENT_QUERY_HEAD) {
                         uint32_t hd = 0;
-                        if (gpuOwner->lookupSurfHead((stageIdHi << 16) | stageIdLo, &hd)) { o->status = hd; rc = kIOReturnSuccess; }
+                        if (gpuOwner->lookupSurfHead(sid, &hd)) { o->status = hd; rc = kIOReturnSuccess; }
                         else rc = kIOReturnNotFound;
                     } else if (in->surface == RN_PRESENT_LEASE) {
                         uint32_t sf = 0;
-                        rc = gpuOwner->leaseStaged((stageIdHi << 16) | stageIdLo, &sf);
+                        rc = gpuOwner->leaseStaged(sid, &sf);
                         if (rc == kIOReturnSuccess) o->status = sf;
-                    } else rc = gpuOwner->commitStaged(in->surface & 0xFFu, (stageIdHi << 16) | stageIdLo);
+                    } else if (in->surface == RN_PRESENT_LEASE_P1) {
+                        uint32_t sf = 0;
+                        rc = gpuOwner->leaseStagedPipe1(sid, &sf);
+                        if (rc == kIOReturnSuccess) o->status = sf;
+                    } else if ((in->surface & ~0x0Fu) == RN_PRESENT_COMMIT_P1) {
+                        rc = gpuOwner->commitStagedPipe1(in->surface & 0x0Fu, sid);
+                    } else rc = gpuOwner->commitStaged(in->surface & 0xFFu, sid);
                     break;
                 }
                 if ((in->flags & ~RN_PRESENT_WAIT) != 0) break;
@@ -7301,15 +7552,16 @@ void RedNaviProbe::destroyBo(int idx) {
         }
         if (bos[idx].dom) {
             if (!bos[idx].fixed) (bos[idx].dom == RN_BO_VRAM_VISIBLE ? visPool : devPool).release(bos[idx].vramOff, bos[idx].size);
-            if (bos[idx].vmd) bos[idx].vmd->release();
+            dying = bos[idx];
             bos[idx] = {};
-            return;
+        } else {
+            dying = bos[idx];
+            boBytes -= dying.size;
+            bos[idx] = {};
         }
-        dying = bos[idx];
-        boBytes -= dying.size;
-        bos[idx] = {};
     }
-    // Unwire and free host backing pages outside boLock so WindowServer is never stalled by another process freeing a large BO.
+    // Release VRAM descriptors and unwire/free host backing pages outside boLock so WindowServer is never stalled.
+    if (dying.vmd) dying.vmd->release();
     if (dying.bus) IOFree(dying.bus, sizeof(uint64_t) * (dying.size / 4096));
     if (dying.dma) { dying.dma->complete(); dying.dma->clearMemoryDescriptor(); dying.dma->release(); }
     if (dying.umd) { dying.umd->complete(); dying.umd->release(); } else if (dying.md) dying.md->release();
@@ -7580,25 +7832,43 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMe
 // A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture; a device-local
 // one is not (nothing but the GPU can write it: rn_uapi.h).
 int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
-    RNLockGuard g(boLock);
-    int slot = -1;
-    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-    if (!gpuLive || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
+    if (size == 0 || size > kBoMaxBytes) return -1;
     size = (size + 4095u) & ~4095u;
-    VramPool &pool = visible ? visPool : devPool;
+    int slot = -1;
     uint64_t off = 0;
-    if (!pool.alloc(size, &off)) return -1;
-    IOMemoryDescriptor *vmd = nullptr;
-    if (visible) {
-        vmd = bar0Mem ? IODeviceMemory::withSubRange(bar0Mem, off, size) : nullptr;
-        IOMemoryMap *km = vmd ? vmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-        if (!km) { if (vmd) vmd->release(); pool.release(off, size); return -1; }
-        memset(reinterpret_cast<void *>(km->getVirtualAddress()), 0, size);
-        km->release();
+    {
+        RNLockGuard g(boLock);
+        for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+        if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+        if (!gpuLive || !bos || slot < 0) return -1;
+        VramPool &pool = visible ? visPool : devPool;
+        if (!pool.alloc(size, &off)) return -1;
+        if (static_cast<uint32_t>(slot) == boCount) boCount++;
+        // Reserve the slot and VRAM range under boLock, then map and zero visible BAR0 outside boLock so
+        // another process allocating a visible VRAM slab never stalls WindowServer's vmGrab/RN_UC_SUBMIT.
+        bos[slot] = {nullptr, nullptr, 0, size, nullptr, false, nullptr, off, visible ? RN_BO_VRAM_VISIBLE : RN_BO_VRAM};
     }
-    if (static_cast<uint32_t>(slot) == boCount) boCount++;
-    bos[slot] = {nullptr, nullptr, 0, size, nullptr, false, vmd, off, visible ? RN_BO_VRAM_VISIBLE : RN_BO_VRAM};
+    if (!visible) return slot;
+    IOMemoryDescriptor *vmd = bar0Mem ? IODeviceMemory::withSubRange(bar0Mem, off, size) : nullptr;
+    IOMemoryMap *km = vmd ? vmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (!km) {
+        if (vmd) vmd->release();
+        RNLockGuard g(boLock);
+        visPool.release(off, size);
+        bos[slot] = {};
+        return -1;
+    }
+    // Zero with 64-bit stores instead of kernel memset (rep stosb): byte-by-byte stores over BAR0 take ~420 ms for 4 MB.
+    volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(km->getVirtualAddress());
+    const size_t n64 = size / sizeof(uint64_t);
+    for (size_t i = 0; i < n64; i += 4) {
+        p[i] = 0; p[i + 1] = 0; p[i + 2] = 0; p[i + 3] = 0;
+    }
+    km->release();
+    {
+        RNLockGuard g(boLock);
+        bos[slot].vmd = vmd;
+    }
     return slot;
 }
 
@@ -7658,9 +7928,11 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
     if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
     uint64_t off = 0, bytes = 0;
-    if (surface == 3u) {
+    if (surface >= 3u && surface <= 5u) {
+        const uint32_t slot = surface - 3u;
         if (!dcn321Pipe1Active || !dcn321Pipe1Pitch || !dcn321Pipe1Mode.vactive) return -1;
-        off = dcn321Pipe1ScanoutOff;
+        if (slot > 0u && !dcn321Pipe1FlipEnabled) return -1;
+        off = pipe1SurfaceOff(slot);
         bytes = (static_cast<uint64_t>(dcn321Pipe1Pitch) * 4 * dcn321Pipe1Mode.vactive + 4095) & ~4095ull;
     } else {
         if (surface >= scanoutSurfaces()) return -1;
@@ -7930,7 +8202,7 @@ void RedNaviProbe::sdmaTest() {
         const uint64_t devBase = kVmTables + static_cast<uint64_t>(kVmPoolTotal) * 4096;
         if (devTop > devBase) devPool.init(devBase, devTop - devBase);
         if (apLen >= 0x10000000ull) {
-            visPool.init(kRNCursorVramOff + kRNCursorVramSize, 0x0C000000ull - (kRNCursorVramOff + kRNCursorVramSize));
+            visPool.init(kRNPipe1FlipVramEnd, 0x0C000000ull - kRNPipe1FlipVramEnd);
             visPool.add(0x0D000000ull, 0x10000000ull - 0x0D000000ull);
         }
         IOLog("RedNavi: VRAM allocator: %llu MB device-local, %llu MB CPU-visible\n", (uint64_t)(devPool.totalPages >> 8), (uint64_t)(visPool.totalPages >> 8));

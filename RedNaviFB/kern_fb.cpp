@@ -552,7 +552,7 @@ public:
     }
     // Hardware cursor: the probe publishes cursor-hw when it mapped the cursor image; boot-arg rednavi_hwcursor=0 turns it off.
     bool hwCursor() {
-        if (headIndex != 0) return false;
+        if (headIndex >= 2) return false;
         static uint32_t on = 1, read;
         if (!read) { read = 1; uint32_t v; if (PE_parse_boot_argn("rednavi_hwcursor", &v, sizeof(v))) on = v != 0; }
         IOService *probe = getProvider();

@@ -1377,7 +1377,7 @@ rn_vk_image *rn_vk_image_create_mips(rn_vk *vk, int format, uint32_t w, uint32_t
     im->dirty = 1;                              // the zeroes reach the image at its first use
     return im;
 fail:
-    rn_vk_image_destroy(vk, im);
+    rn_vk_image_discard(vk, im);
     return NULL;
 }
 uint32_t rn_vk_sample_counts(const rn_vk *vk) { return vk ? vk->sampleCounts : 1; }
@@ -1423,7 +1423,7 @@ rn_vk_image *rn_vk_image_create_ms(rn_vk *vk, int format, uint32_t w, uint32_t h
     im->dirty = 1;                              // cleared to zero at its first use (images_in)
     return im;
 fail:
-    rn_vk_image_destroy(vk, im);
+    rn_vk_image_discard(vk, im);
     return NULL;
 }
 // A view of an image with another format of the same texel size and optionally swizzled components: an alias that shares the image, its memory and its host copy with the root
@@ -1545,7 +1545,7 @@ rn_vk_image *rn_vk_image_from_host(rn_vk *vk, int format, uint32_t w, uint32_t h
     im->view0 = im->view;
     return im;
 fail:
-    rn_vk_image_destroy(vk, im);
+    rn_vk_image_discard(vk, im);
     return NULL;
 }
 int rn_vk_image_is_host(rn_vk_image *im) { return (im->base ? im->base : im)->hostmem; }
