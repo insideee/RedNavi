@@ -198,8 +198,9 @@ const char *rn_vk_dir(void) {
 static void pipecache_path(char *path, size_t n) {
     static int use_tmp = -1;
     if (use_tmp < 0) {
-        char probe[96]; snprintf(probe, sizeof(probe), "/private/var/tmp/rednavi-pipecache-%d.bin", (int)getuid());
-        if (access("/private/var/tmp", W_OK) == 0 || access(probe, R_OK) == 0) use_tmp = 0;
+        char probe[128]; snprintf(probe, sizeof(probe), "/private/var/tmp/.rn-pc-probe-%d.%d", (int)getuid(), (int)getpid());
+        int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd >= 0) { close(fd); unlink(probe); use_tmp = 0; }
         else use_tmp = (getenv("TMPDIR") && getenv("TMPDIR")[0]) ? 1 : 0;
     }
     if (use_tmp == 1) {
@@ -213,6 +214,10 @@ static void pipecache_load(rn_vk *vk) {
     char path[512]; pipecache_path(path, sizeof(path));
     void *data = NULL; size_t len = 0;
     FILE *f = fopen(path, "rb");
+    if (!f && strncmp(path, "/private/var/tmp/", 17) != 0) {
+        char shared[128]; snprintf(shared, sizeof(shared), "/private/var/tmp/rednavi-pipecache-%d.bin", (int)getuid());
+        f = fopen(shared, "rb");
+    }
     if (f) {
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
         if (sz > 0 && sz < (64 << 20) && (data = malloc((size_t)sz)) && fread(data, 1, (size_t)sz, f) == (size_t)sz) len = (size_t)sz; else { free(data); data = NULL; }
@@ -1933,7 +1938,7 @@ static int batch_flush(rn_vk *vk) {
                 // Outside WindowServer the fence is polled for up to 20 ms first: the kext's wait checks every 20 us for 2 ms and then sleeps 1 ms at a time, so a longer
                 // command buffer was reported up to 1 ms late (Geekbench times commit to completion). RN_FENCE_SPIN_US sets the limit (0: off).
                 static int spinUs = -1;
-                if (spinUs < 0) { const char *e = getenv("RN_FENCE_SPIN_US"); spinUs = e ? atoi(e) : strcmp(getprogname(), "WindowServer") ? 500 : 0; }   // 500 us outside WindowServer (RN_FENCE_CHECK found no early fence, 2026-12-14; an early version reported fences done too soon)
+                if (spinUs < 0) { const char *e = getenv("RN_FENCE_SPIN_US"); spinUs = e ? atoi(e) : 0; }   // 500 us outside WindowServer (RN_FENCE_CHECK found no early fence, 2026-12-14; an early version reported fences done too soon)
                 VkResult wr = VK_TIMEOUT;
                 if (spinUs > 0) {
                     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
