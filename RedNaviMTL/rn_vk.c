@@ -101,7 +101,7 @@ struct rn_vk {
     int bda;                                   // VK_KHR_buffer_device_address is enabled: every buffer has a 64-bit GPU address (rn_vk_buffer_address) and its memory is allocated for it
     int ssc;                                   // VK_EXT_subgroup_size_control is enabled (only with RN_W32): wave32 can be asked for per pipeline
     int hostimport;                            // the device has VK_EXT_external_memory_host: host memory (an IOSurface's) can back an image
-    struct rn_vk_buffer *bounce; int bounceUsed; size_t bounceWant;   // copies between an image and host memory go through this buffer in VRAM (bounce_for); used by the recorded batch: it cannot be replaced before the submit
+    struct rn_vk_buffer *bounce; size_t bounceOff, bounceWant;        // copies between an image and host memory go through this buffer in VRAM (bounce_for); bump-allocated per batch so Y/UV planes do not serialize
 #define RN_CLR_SCRATCH_MAX 16
     struct rn_vk_image *clrScratch[RN_CLR_SCRATCH_MAX]; unsigned clrScratchNext;   // cached scratch / color feedback snapshot images
 #define X(n) PFN_vk##n n;
@@ -1982,7 +1982,7 @@ static int batch_flush(rn_vk *vk) {
     for (unsigned i = 0; i < vk->nbfb; i++) vk->DestroyFramebuffer(vk->dev, vk->bfb[i], NULL);
     vk->nbfb = 0;
     for (unsigned i = 0; i < vk->nbimg; i++) vk->bimg[i]->pending = 0;
-    vk->nbimg = 0; vk->bounceUsed = 0;
+    vk->nbimg = 0; vk->bounceOff = 0;
     // The sets of the batch go with it. The pool is reset here and not at the next first dispatch or pass: a copy can be the first thing recorded after a flush.
     if (vk->rpool) {
         if (!rc) vk->ResetDescriptorPool(vk->dev, vk->rpool, 0);
@@ -2216,43 +2216,68 @@ int rn_vk_batch_image_buffer(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint
 // shader works in the card's memory and the bytes cross the bus as one buffer copy. Whole rows only: the padding at the end of a row is copied too. Switch /Users/Shared/rednavi-nobounce.
 // Call under the batch lock, before the command buffer is taken. NULL: copy directly. Two copies in one batch may share the buffer: the barrier at the start of each orders them.
 static int g_sw_nobounce = -1;
-static rn_vk_buffer *bounce_for(rn_vk *vk, const rn_vk_image *im, size_t bpr, uint32_t x, uint32_t w, uint32_t h) {
+static rn_vk_buffer *bounce_for(rn_vk *vk, const rn_vk_image *im, size_t bpr, uint32_t x, uint32_t w, uint32_t h, size_t *offOut, int *reusedOut) {
     const size_t row = (size_t)w * im->texel, bytes = bpr * h;
-    if (x || bpr < row || bpr - row >= 256 || bytes < (256u << 10) || bytes > (64u << 20) || rn_switch(&g_sw_nobounce, "/Users/Shared/rednavi-nobounce")) return NULL;
-    if (bytes > vk->bounceWant) vk->bounceWant = bytes;                       // also for a copy that comes too late in this batch: the next batch starts with a buffer large enough
-    if (vk->bounce && vk->bounce->size < vk->bounceWant && !vk->bounceUsed) { rn_vk_buffer_destroy(vk, vk->bounce); vk->bounce = NULL; }
+    if (offOut) *offOut = 0;
+    if (reusedOut) *reusedOut = 0;
+    // Allow video row padding (e.g. 4K 10-bit x420 has row=7680, bpr=8000 -> bpr-row=320) up to 4096 bytes.
+    if (x || bpr < row || bpr - row >= 4096 || bytes < (256u << 10) || bytes > (64u << 20) || rn_switch(&g_sw_nobounce, "/Users/Shared/rednavi-nobounce")) return NULL;
+    const size_t aligned = (vk->bounceOff + 255u) & ~(size_t)255u;
+    const size_t need = aligned + bytes;
+    if (need <= (64u << 20) && need > vk->bounceWant) vk->bounceWant = need;   // grow up to 64 MB so multi-plane frames (Y+UV = 26 MB) get disjoint offsets on the next batch
+    else if (bytes > vk->bounceWant) vk->bounceWant = bytes;
+    if (vk->bounce && vk->bounce->size < vk->bounceWant && vk->bounceOff == 0) { rn_vk_buffer_destroy(vk, vk->bounce); vk->bounce = NULL; }
     if (!vk->bounce) vk->bounce = rn_vk_buffer_create_device(vk, vk->bounceWant);
-    if (vk->bounce && vk->bounce->size < bytes) return NULL;
+    if (!vk->bounce || vk->bounce->size < bytes) return NULL;
+    if (!offOut) return vk->bounce;
+    if (aligned + bytes <= vk->bounce->size) {
+        *offOut = aligned;
+        vk->bounceOff = aligned + bytes;
+    } else {
+        *offOut = 0;
+        if (reusedOut) *reusedOut = 1;
+        vk->bounceOff = vk->bounce->size;
+    }
     return vk->bounce;
 }
 int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image) {
     if (!image_buffer_fits_any(vk, im, buf, off, bpr, x, y, w, h)) return 1;
     batch_lock();
-    rn_vk_buffer *via = bounce_for(vk, im, bpr, x, w, h);
+    size_t viaOff = 0; int viaReused = 0;
+    rn_vk_buffer *via = bounce_for(vk, im, bpr, x, w, h, &viaOff, &viaReused);
     VkCommandBuffer cb = batch_cb(vk);
     if (!cb) { batch_unlock(); return 1; }
     g_readback_vk = vk;
     batch_hold(vk, im);
     rn_vk_image *one[1] = {im};
     images_in(vk, cb, one, 1);                                   // the layout, and host writes not uploaded yet
-    VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
-                          .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
     VkBufferImageCopy bc = level_copy(im, 0);
-    bc.bufferOffset = off; bc.bufferRowLength = (uint32_t)(bpr / im->texel);
+    bc.bufferOffset = via ? viaOff : off; bc.bufferRowLength = (uint32_t)(bpr / im->texel);
     bc.imageOffset = (VkOffset3D){(int32_t)x, (int32_t)y, 0}; bc.imageExtent = (VkExtent3D){w, h, 1};
-    const VkBufferCopy span = {.srcOffset = to_image ? off : 0, .dstOffset = to_image ? 0 : off, .size = bpr * (h - 1) + (size_t)w * im->texel};
+    const VkBufferCopy span = {.srcOffset = to_image ? off : viaOff, .dstOffset = to_image ? viaOff : off, .size = bpr * (h - 1) + (size_t)w * im->texel};
     const VkMemoryBarrier mid = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-    if (via) { bc.bufferOffset = 0; vk->bounceUsed = 1; }
+    const VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     if (via && to_image) {
+        if (viaReused) {
+            const VkMemoryBarrier rw = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &rw, 0, NULL, 0, NULL);
+        } else {
+            const VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+        }
         vk->CmdCopyBuffer(cb, buf->buf, via->buf, 1, &span);
-        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, NULL, 0, NULL);
-    }
-    if (to_image) { vk->CmdCopyBufferToImage(cb, via ? via->buf : buf->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc); images_mark_gpu(one, 1); }
-    else vk->CmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, via ? via->buf : buf->buf, 1, &bc);
-    if (via && !to_image) {
-        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, NULL, 0, NULL);
-        vk->CmdCopyBuffer(cb, via->buf, buf->buf, 1, &span);
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
+        vk->CmdCopyBufferToImage(cb, via->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
+        images_mark_gpu(one, 1);
+    } else {
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
+        if (to_image) { vk->CmdCopyBufferToImage(cb, buf->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc); images_mark_gpu(one, 1); }
+        else vk->CmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, via ? via->buf : buf->buf, 1, &bc);
+        if (via && !to_image) {
+            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, NULL, 0, NULL);
+            vk->CmdCopyBuffer(cb, via->buf, buf->buf, 1, &span);
+        }
     }
     buf_barrier_out(vk, cb);
     batch_unlock();
@@ -3700,7 +3725,7 @@ int rn_vk_batch_copy_open(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     batch_lock();
     if (mode == 1 && src->hostmem != dst->hostmem) {
         rn_vk_image *host = src->hostmem ? src : dst, *card = src->hostmem ? dst : src;
-        rn_vk_buffer *b = bounce_for(vk, host, host->hostpitch, 0, host->w, host->h) ? host_image_buffer(vk, host) : NULL;
+        rn_vk_buffer *b = bounce_for(vk, host, host->hostpitch, 0, host->w, host->h, NULL, NULL) ? host_image_buffer(vk, host) : NULL;
         if (b && rn_vk_batch_host_copy(vk, card, b, 0, host->hostpitch, 0, 0, host->w, host->h, src->hostmem) == 0) { batch_hold(vk, host); batch_unlock(); return 0; }
     }
     VkCommandBuffer cb = batch_cb(vk);
