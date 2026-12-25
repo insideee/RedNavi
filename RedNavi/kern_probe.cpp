@@ -518,9 +518,11 @@ private:
     uint32_t smuRunningLow {~0u};
     bool smuEnabled {false}, gfxPinRequested {false}, managedPower {false};
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
-    uint32_t uclkTopMhz {0}, uclkLowMhz {0};
+    uint32_t uclkTopMhz {0}, uclkLowMhz {0}, uclkReasserts {0};
     bool uclkAuto {false}, uclkLocked {false};
+    bool uclkMustLock(const rn_mode &m) const;
     void uclkApply(bool lock);
+    int uclkReassertLocked(const char *why);
     void powerStart();
     void powerStop();
     void powerStatus(const char *status);
@@ -1550,10 +1552,13 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
                         uint32_t result = 0;
                         int mrc = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | mhz, &result, &resp, 1000000);
                         IOLog("RedNavi: SMU uclk floor %u MHz (DPM %u/%u): soft min rc %d, response 0x%x\n", mhz, n - 1, n, mrc, resp);
-                        uint32_t low = 0;
-                        if (mrc == 0 && uclkLock != 1 && rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, 2u << 16, &low, &resp, 1000000) == 0) {
-                            uclkTopMhz = mhz; uclkLowMhz = low & 0x7fffffffu; uclkLocked = true;
-                            uclkAuto = uclkLowMhz >= 50 && uclkLowMhz < uclkTopMhz;
+                        if (mrc == 0) {
+                            uclkTopMhz = mhz; uclkLocked = true;
+                            uint32_t low = 0;
+                            if (uclkLock != 1 && rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, 2u << 16, &low, &resp, 1000000) == 0) {
+                                uclkLowMhz = low & 0x7fffffffu;
+                                uclkAuto = uclkLowMhz >= 50 && uclkLowMhz < uclkTopMhz;
+                            }
                         }
                         rnPublishOne(out, "uclk_floor_mhz", mhz);
                         rnPublishOne(out, "uclk_floor_rc", static_cast<uint64_t>(static_cast<uint32_t>(mrc)));
@@ -4039,6 +4044,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         return kIOReturnUnsupportedMode;
     }
     const bool resChange = (m.hactive != selMode.hactive || m.vactive != selMode.vactive);
+    uclkApply(true);
     dcn321GuardSet("armed-switch");
     trace("dcn321: setmode start");
     IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u (writeSize=%d)\n",
@@ -4089,6 +4095,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         dcn321GuardSet("idle");
         dcn321PublishModeset(static_cast<uint32_t>(rn_navi33::modeset::Reason::Ok));
     }
+    uclkApply(uclkMustLock(selMode));
     IOLockUnlock(modeLock);
     return rc;
 }
@@ -5738,6 +5745,22 @@ static bool rnUclkMayChange(const rn_mode &m) {
     return m.pclk_khz <= 150000 && static_cast<uint64_t>(m.pclk_khz) * 1000 <= 61ull * m.htotal * m.vtotal;
 }
 
+bool RedNaviProbe::uclkMustLock(const rn_mode &m) const {
+    return hdmiPipe || dcn321Pipe1Active || !rnUclkMayChange(m);
+}
+
+int RedNaviProbe::uclkReassertLocked(const char *why) {
+    if (!uclkLocked || uclkTopMhz < 96u) return 0;
+    uint32_t result = 0, resp = 0;
+    const int rc = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | uclkTopMhz, &result, &resp, 100000);
+    uclkReasserts++;
+    if (uclkReasserts <= 8u || (uclkReasserts % 60u) == 0u) {
+        IOLog("RedNavi: SMU uclk floor re-assert %u MHz (%s, #%u): rc %d, response 0x%x\n",
+              uclkTopMhz, why ? why : "?", uclkReasserts, rc, resp);
+    }
+    return rc;
+}
+
 void RedNaviProbe::uclkApply(bool lock) {
     if (!uclkAuto || !smuLock || lock == uclkLocked) return;
     IOLockLock(smuLock);
@@ -5795,7 +5818,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }
         setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
         if (cursor[0].have) cursorProgram(0, true);                                // the pipe was reprogrammed: the cursor plane again, with the new clock ratio
-        uclkApply(hdmiPipe || !rnUclkMayChange(selMode));
+        uclkApply(uclkMustLock(selMode));
     }
     IOLockUnlock(modeLock);
     return rc;
@@ -8794,9 +8817,11 @@ void RedNaviProbe::powerStepManaged() {
         jobLoad = {};
         if (result != SampleResult::Stale) {
             IOLockLock(smuLock);
+            const bool wasOd = fanCtrl.odActive;
             fanCtrl.restoreOdAuto([this](const rn_smu13_0_7_od_table *in) {
                 return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, in);
             });
+            if (wasOd) (void)uclkReassertLocked("od-restore");
             fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
                 return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
             });
@@ -8863,7 +8888,14 @@ void RedNaviProbe::powerStepManaged() {
                 fanCtrl.error = 0;
                 fanOk = fanCtrl.applyOdCurve(smuRunningLow, false, readOdFn, writeOdFn);
                 publishOd = true;
+                if (fanCtrl.odActive) {
+                    (void)uclkReassertLocked("od-fan-curve");
+                    thermalGov.appliedMhz = 0;  // re-apply GFXCLK soft-max cleanly on next tick if PMFW reset soft limits
+                }
             }
+        }
+        if (uclkLocked && uclkTopMhz >= 200u && m.currClock[2] > 0u && m.currClock[2] + 100u < uclkTopMhz) {
+            (void)uclkReassertLocked("watchdog");
         }
         IOLockUnlock(smuLock);
         if (publishOd && fanCtrl.odReadOk) {
@@ -8918,6 +8950,8 @@ void RedNaviProbe::powerStepManaged() {
         add("fan_target_pwm_pct", fanCtrl.lastTargetPwm);
         if (fanCtrl.appliedPwm != kFanAuto) add("fan_applied_pwm_pct", fanCtrl.appliedPwm);
         if (fanCtrl.duty100) add("fan_duty100", fanCtrl.duty100);
+        add("uclk_locked", uclkLocked ? 1u : 0u);
+        if (uclkReasserts) add("uclk_reasserts", uclkReasserts);
         add("fan_override_allowed", fanOverrideAllowed ? 1u : 0u);
         if (complete) {
             OSString *cm = OSString::withCString(counterModeName(smuMonitor.counterMode));
@@ -9465,7 +9499,7 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: hpd");
     hpdStart();
     powerStart();
-    if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
+    if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(uclkMustLock(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
     setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
     setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
