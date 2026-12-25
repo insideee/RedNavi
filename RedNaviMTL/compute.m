@@ -1052,7 +1052,8 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
     const uint8_t *src = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
     const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
-    uint8_t *dst = rn_vk_image_staging(img);
+    int fresh = 0;
+    uint8_t *dst = rn_vk_image_staging_overwrite(img, &fresh);
     if (!dst) { IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL); return; }
     {   // Experiment switch /Users/Shared/rednavi-yuvgrey: the planes of a planar surface are mid grey (luma and neutral chroma) instead of the surface's contents
         static int grey = -1;
@@ -1069,7 +1070,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         NSNumber *key = @((uint64_t)IOSurfaceGetID(surf) * 8 + surfPlane); const unsigned n = uses[key].unsignedIntValue + 1; uses[key] = @(n);
         if ((n == 1 || n % 300 == 0) && uses.count < 400) rn_log("cpu copy of iosurface %u plane %lu (%lux%lu, %u bytes per texel, %zu planes, plane start %s): use %u", (unsigned)IOSurfaceGetID(surf), (unsigned long)surfPlane, (unsigned long)w, (unsigned long)h, texel, IOSurfaceGetPlaneCount(surf), ((uintptr_t)src & 4095) ? "not page aligned" : "aligned", n);
     }
-    BOOL changed = NO;      // rows that are the same are not written, and an image that did not change is not uploaded to the card again
+    BOOL changed = fresh != 0;      // rows that are the same are not written, and an image that did not change is not uploaded to the card again
     for (NSUInteger y = 0; y < h; y++) {
         uint8_t *d = dst + y * w * texel; const uint8_t *r = src + y * pitch;
         if (!changed && !rn_differs(d, r, w * texel)) continue;
@@ -1167,7 +1168,8 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
     if (srcBuf) { [self rn_bufferToImage:NO]; return; }
     rn_vk_host_lock();
     const uint8_t *src = srcBuf ? (const uint8_t *)[(id<MTLBuffer>)srcBuf contents] + srcOff : srcRaw;
-    uint8_t *dst = rn_vk_image_staging(img);
+    int fresh = 0;
+    uint8_t *dst = rn_vk_image_staging_overwrite(img, &fresh);
     // Only what differs is written, and an image that did not change is not uploaded to the card again. The caller's memory is read through the kernel copy (it can vanish under us), a row at a time.
     BOOL changed = NO;
     // One kernel call for the whole image when it fits the scratch (the row loop below cost one mach message per row: Launchpad's folder animation spent most of a frame in vm_read_overwrite, 2026-11-21).
@@ -1178,12 +1180,12 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         // Fast path for WindowServer backing stores: one mach_vm_region check for the full span, then diff/copy straight from src without a second full-image copy through scratch.
         if (rn_direct_copy_ok(src, span)) {
             if (srcBpr == w * texel) {
-                if (rn_differs(dst, src, span)) { memcpy(dst, src, span); changed = YES; }
+                if (fresh || rn_differs(dst, src, span)) { memcpy(dst, src, span); changed = YES; }
             } else {
                 for (NSUInteger y = 0; y < h; y++) {
                     const uint8_t *s = src + y * srcBpr;
                     uint8_t *d = dst + y * w * texel;
-                    if (rn_differs(d, s, w * texel)) { memcpy(d, s, w * texel); changed = YES; }
+                    if (fresh || rn_differs(d, s, w * texel)) { memcpy(d, s, w * texel); changed = YES; }
                 }
             }
             if (changed) rn_vk_image_host_wrote(img);
@@ -1196,7 +1198,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
             for (NSUInteger y = 0; y < h; y++) {
                 const uint8_t *s = scratch + y * srcBpr;
                 uint8_t *d = dst + y * w * texel;
-                if (rn_differs(d, s, w * texel)) { memcpy(d, s, w * texel); changed = YES; }
+                if (fresh || rn_differs(d, s, w * texel)) { memcpy(d, s, w * texel); changed = YES; }
             }
             if (changed) rn_vk_image_host_wrote(img);
             rn_vk_host_unlock();
@@ -1205,6 +1207,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         }
         // not readable as a whole (the last row may end the mapping, or it vanished): the row loop below skips what cannot be read
     }
+    if (fresh && dst) memset(dst, 0, (size_t)w * h * texel);
     uint8_t rowbuf[16384];
     const BOOL small = w * texel <= sizeof(rowbuf);
     for (NSUInteger y = 0; y < h; y++) {
@@ -2251,7 +2254,8 @@ static NSString *rn_run_blit(RNBlit *b) {
         }
         rn_vk_image *scard = rn_display_vram_peek((__bridge void *)s2);
         const uint8_t *sp = rn_vk_image_staging(scard ? scard : s2->img);
-        uint8_t *dp = rn_vk_image_staging(d2->img);
+        const BOOL fullDst = b->dorg.x == 0 && b->dorg.y == 0 && b->sz.width == d2->w && b->sz.height == rn_tex_rows(d2);
+        uint8_t *dp = fullDst ? rn_vk_image_staging_overwrite(d2->img, NULL) : rn_vk_image_staging(d2->img);
         const size_t spitch = rn_vk_image_row_bytes(scard ? scard : s2->img), dpitch = rn_vk_image_row_bytes(d2->img);     // a zero-copy IOSurface image has the surface's row pitch
         for (NSUInteger y = 0; y < b->sz.height; y++) memmove(dp + (b->dorg.y + y) * dpitch + b->dorg.x * d2->texel, sp + (b->so.y + y) * spitch + b->so.x * s2->texel, b->sz.width * s2->texel);
         rn_vk_image_host_wrote(d2->img);

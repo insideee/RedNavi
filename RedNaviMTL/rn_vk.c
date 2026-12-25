@@ -123,12 +123,13 @@ static inline VkResult rn_qsubmit(rn_vk *vk, VkQueue q, uint32_t n, const VkSubm
 // buffer). So they are written at the first use of the copy: every path that reads it, or hands it to the host, calls this first on the root image.
 static pthread_mutex_t g_zero_mu = PTHREAD_MUTEX_INITIALIZER;
 static rn_vk *g_stage_vk;
-static rn_vk_buffer *stage_ensure(rn_vk *vk, rn_vk_image *r) {
+static rn_vk_buffer *rn_vk_buffer_create_opt(rn_vk *vk, size_t bytes, int zero_cached);
+static rn_vk_buffer *stage_ensure_opt(rn_vk *vk, rn_vk_image *r, int zero_cached) {
     rn_vk_buffer *st = __atomic_load_n(&r->stage, __ATOMIC_ACQUIRE);
     if (st) return st;
     rn_vk *use = vk ? vk : (r->vk ? r->vk : g_stage_vk);
     if (!use || !r->hbytes) return NULL;
-    rn_vk_buffer *nb = rn_vk_buffer_create(use, r->hbytes);
+    rn_vk_buffer *nb = rn_vk_buffer_create_opt(use, r->hbytes, zero_cached);
     if (!nb) return NULL;
     pthread_mutex_lock(&g_zero_mu);
     st = r->stage;
@@ -137,6 +138,7 @@ static rn_vk_buffer *stage_ensure(rn_vk *vk, rn_vk_image *r) {
     if (nb) rn_vk_buffer_destroy(use, nb);
     return st;
 }
+static rn_vk_buffer *stage_ensure(rn_vk *vk, rn_vk_image *r) { return stage_ensure_opt(vk, r, 1); }
 static void stage_zero(rn_vk_image *r) {
     rn_vk_buffer *st = stage_ensure(NULL, r);
     if (!st || !__atomic_load_n(&r->unzeroed, __ATOMIC_ACQUIRE)) return;
@@ -497,7 +499,8 @@ uint64_t rn_vk_bytesstat[2];                                  // setBytes copies
 uint64_t rn_vk_bufstat[6];                                    // hit, miss (small), big, kept on free, dropped on free (cache full), largest big size; read by the commit statistics
 static __thread char g_buf_err[96];                           // why the last rn_vk_buffer_create failed (the image creation reports it)
 const char *rn_vk_buffer_last_error(void) { return g_buf_err[0] ? g_buf_err : "no reason recorded"; }
-rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
+rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) { return rn_vk_buffer_create_opt(vk, bytes, 1); }
+static rn_vk_buffer *rn_vk_buffer_create_opt(rn_vk *vk, size_t bytes, int zero_cached) {
     g_buf_err[0] = 0;
     if (bytes > RN_BUF_CACHE_MAX_BYTES) { __atomic_fetch_add(&rn_vk_bufstat[2], 1, __ATOMIC_RELAXED); if (bytes > rn_vk_bufstat[5]) rn_vk_bufstat[5] = bytes; }
     if (bytes <= RN_BUF_CACHE_MAX_BYTES) {                       // size classes (powers of two from 256 bytes): sizes of setBytes data vary, an exact match almost never hit
@@ -508,7 +511,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
         for (unsigned i = 0; i < g_buf_cache_n; i++)
             if (g_buf_cache[i]->size == bytes) { hit = g_buf_cache[i]; g_buf_cache[i] = g_buf_cache[--g_buf_cache_n]; break; }
         pthread_mutex_unlock(&g_buf_cache_lock);
-        if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); memset(hit->map, 0, bytes ? bytes : 1); return hit; }
+        if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); if (zero_cached) memset(hit->map, 0, bytes ? bytes : 1); return hit; }
         __atomic_fetch_add(&rn_vk_bufstat[1], 1, __ATOMIC_RELAXED);
     }
     if (bytes > RN_BUF_CACHE_MAX_BYTES && bytes <= RN_BIG_CACHE_MAX_BYTES && !big_cache_off()) {
@@ -518,7 +521,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
         for (unsigned i = 0; i < g_big_cache_n; i++)
             if (g_big_cache[i]->size == bytes) { hit = g_big_cache[i]; g_big_cache[i] = g_big_cache[--g_big_cache_n]; g_big_cache_bytes -= bytes; g_big_last = mach_absolute_time(); break; }
         pthread_mutex_unlock(&g_big_cache_lock);
-        if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); memset(hit->map, 0, bytes); return hit; }
+        if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); if (zero_cached) memset(hit->map, 0, bytes); return hit; }
     }
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
@@ -1633,6 +1636,23 @@ void *rn_vk_image_staging(rn_vk_image *im) {
     if (r->hostmem) return r->hostptr;
     stage_zero(r);
     return r->stage ? rn_vk_buffer_contents(r->stage) : NULL;
+}
+void *rn_vk_image_staging_overwrite(rn_vk_image *im, int *was_unzeroed) {
+    if (was_unzeroed) *was_unzeroed = 0;
+    if (!im) return NULL;
+    rn_vk_image *r = im->base ? im->base : im;
+    if (im != r || r->levels > 1 || r->d > 1 || r->array) return rn_vk_image_staging(im);
+    if (r->pending && g_readback_vk) bsync(g_readback_vk);
+    if (r->hostmem) return r->hostptr;
+    if (r->gpudirty) { batch_lock(); r->gpudirty = 0; batch_unlock(); }
+    rn_vk_buffer *st = stage_ensure_opt(NULL, r, 0);
+    if (!st) return NULL;
+    if (__atomic_load_n(&r->unzeroed, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&g_zero_mu);
+        if (r->unzeroed) { __atomic_store_n(&r->unzeroed, 0, __ATOMIC_RELEASE); if (was_unzeroed) *was_unzeroed = 1; }
+        pthread_mutex_unlock(&g_zero_mu);
+    }
+    return rn_vk_buffer_contents(st);
 }
 void rn_vk_image_host_wrote(rn_vk_image *im) { (im->base ? im->base : im)->dirty = 1; }
 static void image_really_destroy(rn_vk *vk, rn_vk_image *im);
