@@ -6686,7 +6686,7 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
 // A wait for the GPU polls: the first 2 ms in 20 us steps (a frame's fence is usually done within a few hundred microseconds; IOSleep(1) alone made every wait cost a millisecond or more,
 // several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
-#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
+#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else if ((spins) < 160) { IODelay(50); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
 
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
@@ -7211,7 +7211,9 @@ public:
                 const uint32_t fence0 = fenceWord(ring);
                 uint32_t ms = 0, spins = 0;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
+                    IOLockUnlock(lock);
                     RN_WAIT_STEP(spins, ms);
+                    IOLockLock(lock);
                     if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
                         uint32_t info[4];
                         IOLockLock(gpuOwner->queueLock);
@@ -7395,7 +7397,9 @@ public:
                         break;
                     }
                     if (ms >= timeoutMs) { rc = kIOReturnTimeout; break; }
+                    IOLockUnlock(lock);
                     RN_WAIT_STEP(spins, ms);
+                    IOLockLock(lock);
                 }
             }
             break;
