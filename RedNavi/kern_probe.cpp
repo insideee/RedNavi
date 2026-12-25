@@ -421,7 +421,7 @@ class RedNaviProbe : public IOService {
     static constexpr uint32_t kBoMaxBytes = 1u << 30;     // one buffer
     RNBo *bos {nullptr};
     uint64_t boBytes {0};                                 // host memory wired for buffers now
-    uint64_t boBudget {2048ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
+    uint64_t boBudget {4096ull << 20};                    // wired host memory cap across all clients (boot-arg rednavi_bo_budget_mb); 512 MB reserved for compositor
     uint32_t boCount {0};
     uint32_t gartNextPage {16};                    // the first pages of the window are used by the boot-time tests
     struct rn_gmc gmcLive {};
@@ -467,7 +467,7 @@ class RedNaviProbe : public IOService {
     int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
-    int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true, IOMemoryDescriptor *umd = nullptr);   // umd: the pages of a caller's memory instead of fresh ones
+    int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true, IOMemoryDescriptor *umd = nullptr, bool privileged = true);   // umd: caller's memory; privileged: compositor/kernel may use the reserved headroom
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
     friend class IOAccelRedNaviClient;
 public:
@@ -6257,6 +6257,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     static constexpr uint32_t kMaxHandles = 32768;
     uint32_t stageIdLo {0}, stageIdHi {0};          // the IOSurface the next lease or commit is for (RN_PRESENT_ID_LO / _HI)
     bool setDirect {false};                        // this connection set RedNaviProbe::gpuDirect
+    bool isCompositor {false};                     // WindowServer connection (scanout / present): may draw from the reserved host-BO cushion
     RedNaviProbe *gpuOwner {nullptr};
     IOLock *lock {nullptr};
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
@@ -6642,9 +6643,10 @@ public:
                 uint32_t h = 0;
                 while (h < kMaxHandles && boIdx[h] >= 0) h++;
                 if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                if (scan) isCompositor = true;
                 const int idx = scan ? gpuOwner->createScanoutBo(in->pad)
                                 : in->flags ? gpuOwner->createVramBo(static_cast<uint32_t>(in->size), in->flags == RN_BO_VRAM_VISIBLE)
-                                          : gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false);   // not in the GART window: the address spaces map it from its page list
+                                          : gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false, nullptr, isCompositor || setDirect);   // not in the GART window: the address spaces map it from its page list
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
                 boUsed++;
@@ -6668,7 +6670,7 @@ public:
                 if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
                 IOMemoryDescriptor *umd = IOMemoryDescriptor::withAddressRange(in->addr, in->size, kIODirectionInOut, ownerTask);
                 if (!umd) { rc = kIOReturnVMError; break; }
-                const int idx = gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false, umd);   // like any host buffer: the address spaces map it from its page list
+                const int idx = gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false, umd, isCompositor || setDirect);   // like any host buffer: the address spaces map it from its page list
                 if (idx < 0) { umd->release(); rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
                 boUsed++;
@@ -6799,6 +6801,7 @@ public:
             break;
         case RN_UC_PRESENT:
             if (sized(args, sizeof(rn_uc_present), sizeof(rn_uc_present_result))) {
+                isCompositor = true;
                 const rn_uc_present *in = static_cast<const rn_uc_present *>(args->structureInput);
                 if (in->surface == RN_PRESENT_FRAME_DONE) {          // not a flip: a desktop frame was rendered into the scanout by the GPU, the next display transaction need not copy
                     gpuOwner->gpuDirect = 1; setDirect = true;
@@ -7325,7 +7328,7 @@ void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
     if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);
 }
 
-int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMemoryDescriptor *umd) {
+int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMemoryDescriptor *umd, bool privileged) {
     RNLockGuard g(boLock);
     int slot = -1;
     for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
@@ -7334,7 +7337,8 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMe
     size = (size + 4095u) & ~4095u;
     const uint32_t pages = size / 4096;
     if (gart && gartNextPage + pages > 16384) return -1;
-    if (boBytes + size > boBudget) return -1;
+    const uint64_t limit = (!privileged && boBudget >= (1024ull << 20)) ? (boBudget - (512ull << 20)) : boBudget;
+    if (boBytes + size > limit) return -1;
     IOBufferMemoryDescriptor *md = nullptr;
     IOMemoryDescriptor *mdAny;                               // what the DMA command and the page list are made from
     if (umd) {                                               // a caller's memory: wired for as long as the buffer lives, pages are the caller's
@@ -8715,7 +8719,11 @@ bool RedNaviProbe::start(IOService *provider) {
     bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
     if (!bos) return false;
     memset(bos, 0, sizeof(RNBo) * kBoCap);
-    { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 8192) boBudget = static_cast<uint64_t>(mb) << 20; }
+    {
+        uint32_t mb = 0;
+        if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 16384) boBudget = static_cast<uint64_t>(mb) << 20;
+        IOLog("RedNavi: host BO budget %llu MB (512 MB reserved for compositor)\n", (unsigned long long)(boBudget >> 20));
+    }
     queueLock = IOLockAlloc();
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_hang_ms", &v, sizeof(v)) && v >= 100 && v <= 9000) hangMs = v; }
     rn_compute_lock_init();
