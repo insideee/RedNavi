@@ -2358,7 +2358,7 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
                 if (vk->rpool) vk->DestroyDescriptorPool(vk->dev, vk->rpool, NULL);
                 vk->rpool = VK_NULL_HANDLE;
                 VkDescriptorPoolSize bigps[5]; uint32_t bigCnt[5];
-                for (int k = 0; k < 5; k++) { const uint32_t most = k == 0 ? 8192 : 1024; bigCnt[k] = cnt[k] * 2 > most ? cnt[k] * 2 : most; bigps[k] = (VkDescriptorPoolSize){ty[k], bigCnt[k]}; }
+                for (int k = 0; k < 5; k++) { const uint32_t most = (k == 0 || k == 1) ? 8192u : 4096u; bigCnt[k] = cnt[k] * 2 > most ? cnt[k] * 2 : most; bigps[k] = (VkDescriptorPoolSize){ty[k], bigCnt[k]}; }
                 const uint32_t bigSets = vk->rpoolSets > 4 * RN_BATCH_DISPATCHES ? vk->rpoolSets : 4 * RN_BATCH_DISPATCHES;
                 VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = bigSets, .poolSizeCount = 5, .pPoolSizes = bigps};
                 if (vk->CreateDescriptorPool(vk->dev, &dpi, NULL, &vk->rpool) != VK_SUCCESS) { vk->rpool = VK_NULL_HANDLE; vk->rpoolSets = 0; goto out; }
@@ -3174,23 +3174,41 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     static const VkDescriptorType ty[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT};
     uint32_t nps = 0;
     for (int k = 0; k < 5; k++) if (cnt[k]) ps[nps++] = (VkDescriptorPoolSize){ty[k], cnt[k]};
-    {   // One pool for all passes (they are committed one at a time): reset when it is big enough, rebuilt larger when not. Each count gets headroom so that the rebuilds stop quickly.
-        if (vk->brec) {                          // the recorded passes keep their sets: the pass goes on only if the pool still has room for it, else the batch is submitted first
+    {   // One pool for all passes in a batch: sized for full compositor frames (4096+ sets) and grown if a batch
+        // ever overflows mid-frame so WindowServer does not stall on mid-frame batch_flush/rn_wait_fences every ~60 draws.
+        int overflowSets = 0, overflowCnt[5] = {0, 0, 0, 0, 0};
+        if (vk->brec) {
             int room = vk->rpool && vk->rpoolUsedSets + 3 * nd <= vk->rpoolSets;
-            for (int k = 0; k < 5 && room; k++) if (vk->rpoolUsed[k] + cnt[k] > vk->rpoolCnt[k]) room = 0;
+            if (vk->rpool && vk->rpoolUsedSets + 3 * nd > vk->rpoolSets) overflowSets = 1;
+            for (int k = 0; k < 5; k++) if (vk->rpool && vk->rpoolUsed[k] + cnt[k] > vk->rpoolCnt[k]) { room = 0; overflowCnt[k] = 1; }
             if (!room) { const int fr = batch_flush(vk); if (fr) { rc = fr; goto done; } }
         }
-        int fits = vk->rpool && 3 * nd <= vk->rpoolSets;
-        for (int k = 0; k < 5 && fits; k++) if (cnt[k] > vk->rpoolCnt[k]) fits = 0;
+        int grow = (overflowSets && vk->rpoolSets < 32768);
+        for (int k = 0; k < 5; k++) if (overflowCnt[k] && vk->rpoolCnt[k] < 32768) grow = 1;
+        int fits = !grow && vk->rpool && vk->rpoolSets >= 4096 && 3 * nd <= vk->rpoolSets;
+        for (int k = 0; k < 5 && fits; k++) {
+            const uint32_t minCnt = (k == 0 || k == 1) ? 8192u : 4096u;
+            if (cnt[k] > vk->rpoolCnt[k] || vk->rpoolCnt[k] < minCnt) fits = 0;
+        }
         if (fits) {
             if (!vk->brec) vk->ResetDescriptorPool(vk->dev, vk->rpool, 0);
         } else {
+            if (vk->brec) { const int fr = batch_flush(vk); if (fr) { rc = fr; goto done; } }
             if (vk->rpool) vk->DestroyDescriptorPool(vk->dev, vk->rpool, NULL);
             vk->rpool = VK_NULL_HANDLE;
-            uint32_t bigSets = 3 * nd * 2 > 192 ? 3 * nd * 2 : 192;
+            uint32_t bigSets = 3 * nd * 2 > 4096u ? 3 * nd * 2 : 4096u;
+            if (vk->rpoolSets > bigSets) bigSets = vk->rpoolSets;
+            if (overflowSets && bigSets < 32768u) { bigSets *= 2u; if (bigSets > 32768u) bigSets = 32768u; }
             VkDescriptorPoolSize bigps[5];
             uint32_t bigCnt[5], nb = 0;
-            for (int k = 0; k < 5; k++) { bigCnt[k] = cnt[k] * 2 > 256 ? cnt[k] * 2 : 256; bigps[nb++] = (VkDescriptorPoolSize){ty[k], bigCnt[k]}; }
+            for (int k = 0; k < 5; k++) {
+                const uint32_t minCnt = (k == 0 || k == 1) ? 8192u : 4096u;
+                uint32_t want = cnt[k] * 2 > minCnt ? cnt[k] * 2 : minCnt;
+                if (vk->rpoolCnt[k] > want) want = vk->rpoolCnt[k];
+                if (overflowCnt[k] && want < 32768u) { want *= 2u; if (want > 32768u) want = 32768u; }
+                bigCnt[k] = want;
+                bigps[nb++] = (VkDescriptorPoolSize){ty[k], bigCnt[k]};
+            }
             VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = bigSets, .poolSizeCount = nb, .pPoolSizes = bigps};
             if (vk->CreateDescriptorPool(vk->dev, &dpi, NULL, &vk->rpool) != VK_SUCCESS) { vk->rpool = VK_NULL_HANDLE; goto done; }
             vk->rpoolSets = bigSets;
