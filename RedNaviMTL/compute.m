@@ -126,6 +126,7 @@ static void rn_sites_report(void) {                    // the four sites with th
 
 static int rn_vk_format_of(MTLPixelFormat pf);
 static rn_vk_image *rn_display_vram_peek(void *tex);
+static int rn_park_drain(rn_vk *vk);
 static void rn_srcdump(IOSurfaceRef surf, const uint8_t *src, size_t pitch, size_t w, size_t h);
 static void rn_cmpdump(IOSurfaceRef surf, size_t w, size_t h, const uint8_t *gpu, unsigned seq);
 static void rn_display_host_write_note(void *tex, const char *how);
@@ -136,6 +137,7 @@ static rn_vk *rn_vk_shared(void) {
         char err[200] = "";
         vk = rn_vk_open(NULL, err, sizeof(err));
         if (vk) {
+            rn_vk_set_oom_drain(rn_park_drain);
             rn_log("RADV opened: %s", rn_vk_device_name(vk));
             // VCN video decode for VideoToolbox clients (RedNaviVideo, darrenintr's bridge). Opt-in while it is new: RN_VT_BRIDGE=1 or the file /Users/Shared/rednavi-video.
             if (getenv("RN_VT_BRIDGE") || access("/Users/Shared/rednavi-video", F_OK) == 0) {
@@ -654,6 +656,7 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
 // and the next one over the same surface, plane and size takes it. At most 64 entries and 384 MB. Surfaces are compared by ID, not by pointer: a process gets a new IOSurfaceRef each time
 // it looks up a surface of another one (75 objects for 9 surfaces in 3 s of a Discord screen share, 2026-12-23), so a comparison of pointers never found the video frames and every one was
 // imported again. The parked entry keeps the surface alive, so its ID cannot pass to another surface meanwhile.
+static void rn_park_touch(void);
 typedef struct { IOSurfaceRef surf; IOSurfaceID id; size_t plane, w, h; int fmt; uint8_t *base; size_t bytes; rn_vk_image *img; uint64_t used; } RNZcPark;
 static RNZcPark g_zcp[64]; static pthread_mutex_t g_zcp_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_zcp_tick; static _Atomic uint64_t g_zcp_hit, g_zcp_miss;
 static size_t g_zcp_bytes;
@@ -673,7 +676,7 @@ static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     pthread_mutex_lock(&g_zcp_mu);
     int slot = -1;
     for (int i = 0; i < 64; i++) if (!g_zcp[i].img) { slot = i; break; }
-    while ((slot < 0 || g_zcp_bytes + bytes > ((size_t)384 << 20)) && nout < 64) {      // the least recently parked goes
+    while ((slot < 0 || g_zcp_bytes + bytes > ((size_t)192 << 20)) && nout < 64) {      // the least recently parked goes
         int old = -1; for (int i = 0; i < 64; i++) if (g_zcp[i].img && (old < 0 || g_zcp[i].used < g_zcp[old].used)) old = i;
         if (old < 0) break;
         out[nout++] = g_zcp[old]; g_zcp_bytes -= g_zcp[old].bytes; memset(&g_zcp[old], 0, sizeof g_zcp[old]); if (slot < 0) slot = old;
@@ -682,6 +685,7 @@ static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     pthread_mutex_unlock(&g_zcp_mu);
     for (unsigned i = 0; i < nout; i++) { rn_vk_image_destroy(rn_vk_shared(), out[i].img); CFRelease(out[i].surf); }
     if (img) rn_vk_image_destroy(rn_vk_shared(), img);
+    rn_park_touch();
 }
 // The card's VRAM image of a surface (the copy-on-the-card path, rn_zc_gpucopy_for) kept for the next texture over the same surface. Core Animation makes a new texture over a window's
 // backing store again and again; each started with an empty image and copied the whole surface in (131 copies, 1 GB in 5 s while a window minimized, 2026-12-08). The image is parked with the surface's seed
@@ -704,7 +708,7 @@ static void rn_vc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     pthread_mutex_lock(&g_vcp_mu);
     int slot = -1;
     for (int i = 0; i < 64; i++) if (!g_vcp[i].img) { slot = i; break; }
-    while ((slot < 0 || g_vcp_bytes + bytes > ((size_t)768 << 20)) && nout < 64) {
+    while ((slot < 0 || g_vcp_bytes + bytes > ((size_t)256 << 20)) && nout < 64) {
         int old = -1; for (int i = 0; i < 64; i++) if (g_vcp[i].img && (old < 0 || g_vcp[i].used < g_vcp[old].used)) old = i;
         if (old < 0) break;
         out[nout++] = g_vcp[old]; g_vcp_bytes -= g_vcp[old].bytes; memset(&g_vcp[old], 0, sizeof g_vcp[old]); if (slot < 0) slot = old;
@@ -713,6 +717,7 @@ static void rn_vc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     pthread_mutex_unlock(&g_vcp_mu);
     for (unsigned i = 0; i < nout; i++) { rn_vk_image_destroy(rn_vk_shared(), out[i].img); CFRelease(out[i].surf); }
     if (img) rn_vk_image_destroy(rn_vk_shared(), img);
+    rn_park_touch();
 }
 // Host buffers over unaligned IOSurface planes (e.g. VideoToolbox x420/420v plane 1) kept for the next texture over the same surface so WindowServer does not wire/unmap pages and flush the GPU on every frame.
 typedef struct { IOSurfaceRef surf; IOSurfaceID id; size_t plane; void *base; size_t bytes; rn_vk_buffer *buf; uint64_t used; } RNHbPark;
@@ -733,7 +738,7 @@ static void rn_hb_park(IOSurfaceRef io, size_t plane, void *base, size_t bytes, 
     pthread_mutex_lock(&g_hbp_mu);
     int slot = -1;
     for (int i = 0; i < 128; i++) if (!g_hbp[i].buf) { slot = i; break; }
-    while ((slot < 0 || g_hbp_bytes + bytes > ((size_t)768 << 20)) && nout < 128) {
+    while ((slot < 0 || g_hbp_bytes + bytes > ((size_t)256 << 20)) && nout < 128) {
         int old = -1; for (int i = 0; i < 128; i++) if (g_hbp[i].buf && (old < 0 || g_hbp[i].used < g_hbp[old].used)) old = i;
         if (old < 0) break;
         out[nout++] = g_hbp[old]; g_hbp_bytes -= g_hbp[old].bytes; memset(&g_hbp[old], 0, sizeof g_hbp[old]); if (slot < 0) slot = old;
@@ -746,6 +751,49 @@ static void rn_hb_park(IOSurfaceRef io, size_t plane, void *base, size_t bytes, 
         for (unsigned i = 0; i < nout; i++) { rn_vk_buffer_destroy(vk, out[i].buf); CFRelease(out[i].surf); }
         if (buf) rn_vk_buffer_destroy(vk, buf);
     }
+    rn_park_touch();
+}
+static _Atomic uint64_t g_park_gen;
+static _Atomic int g_park_timer_armed;
+static int rn_park_drain(rn_vk *vk) {
+    if (!vk) return 0;
+    RNZcPark zout[64]; unsigned nz = 0;
+    pthread_mutex_lock(&g_zcp_mu);
+    for (int i = 0; i < 64; i++) if (g_zcp[i].img) { zout[nz++] = g_zcp[i]; memset(&g_zcp[i], 0, sizeof g_zcp[i]); }
+    g_zcp_bytes = 0;
+    pthread_mutex_unlock(&g_zcp_mu);
+    RNVcPark vout[64]; unsigned nv = 0;
+    pthread_mutex_lock(&g_vcp_mu);
+    for (int i = 0; i < 64; i++) if (g_vcp[i].img) { vout[nv++] = g_vcp[i]; memset(&g_vcp[i], 0, sizeof g_vcp[i]); }
+    g_vcp_bytes = 0;
+    pthread_mutex_unlock(&g_vcp_mu);
+    RNHbPark hout[128]; unsigned nh = 0;
+    pthread_mutex_lock(&g_hbp_mu);
+    for (int i = 0; i < 128; i++) if (g_hbp[i].buf) { hout[nh++] = g_hbp[i]; memset(&g_hbp[i], 0, sizeof g_hbp[i]); }
+    g_hbp_bytes = 0;
+    pthread_mutex_unlock(&g_hbp_mu);
+    for (unsigned i = 0; i < nz; i++) { rn_vk_image_destroy_direct(vk, zout[i].img); CFRelease(zout[i].surf); }
+    for (unsigned i = 0; i < nv; i++) { rn_vk_image_destroy_direct(vk, vout[i].img); CFRelease(vout[i].surf); }
+    for (unsigned i = 0; i < nh; i++) { rn_vk_buffer_destroy_direct(vk, hout[i].buf); CFRelease(hout[i].surf); }
+    return (nz + nv + nh) != 0;
+}
+static void rn_park_idle_check(void *ctx) {
+    (void)ctx;
+    const uint64_t g0 = atomic_load(&g_park_gen);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10000000000ll), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (atomic_load(&g_park_gen) == g0) {
+            rn_vk *vk = rn_vk_shared();
+            if (vk) { rn_vk_batch_sync(vk); rn_park_drain(vk); }
+            atomic_store(&g_park_timer_armed, 0);
+        } else {
+            rn_park_idle_check(NULL);
+        }
+    });
+}
+static void rn_park_touch(void) {
+    atomic_fetch_add(&g_park_gen, 1);
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&g_park_timer_armed, &expected, 1)) rn_park_idle_check(NULL);
 }
 @interface RedNaviMTLTexture : NSObject {
 @public
@@ -1005,6 +1053,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     const uint8_t *src = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
     const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
     uint8_t *dst = rn_vk_image_staging(img);
+    if (!dst) { IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL); return; }
     {   // Experiment switch /Users/Shared/rednavi-yuvgrey: the planes of a planar surface are mid grey (luma and neutral chroma) instead of the surface's contents
         static int grey = -1;
         if (grey < 0) grey = access("/Users/Shared/rednavi-yuvgrey", F_OK) == 0;
@@ -1042,6 +1091,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
 - (void)syncToSurface {
     if (!surf || zeroCopy) return;
     const uint8_t *src = rn_vk_image_staging(img);      // before the IOSurface lock: it can take the batch lock, and syncFromSurface takes the batch lock first
+    if (!src) return;
     if (IOSurfaceLock(surf, 0, NULL) != kIOReturnSuccess) return;
     const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
     uint8_t *dst = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);

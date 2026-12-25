@@ -111,7 +111,7 @@ struct rn_vk {
 };
 
 struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int slow; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // slow: the CPU reads it over the bus (reads_slowly)   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel, bslice, blayers; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; rn_vk_buffer *over; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; uint32_t listed; };   // listed: see image_first_in_list; memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; rn_vk *vk; VkImage img; VkImageView view, view0; uint32_t levels, blevel, bslice, blayers; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; rn_vk_buffer *over; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; uint32_t listed; };   // listed: see image_first_in_list; memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 // Every submit goes through here. The CPU writes CPU-visible VRAM (setBytes arena, small buffers) through the BAR, which is write-combined: those stores can still sit in the
 // core's write-combining buffers when the card starts, and the card then reads older bytes (Geekbench's Feature Matching failed its validation about every second run). sfence drains them.
 static inline VkResult rn_qsubmit(rn_vk *vk, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) { __builtin_ia32_sfence(); return vk->QueueSubmit(q, n, si, f); }
@@ -122,10 +122,26 @@ static inline VkResult rn_qsubmit(rn_vk *vk, VkQueue q, uint32_t n, const VkSubm
 // A new image's host copy reads as zeros, but writing them takes milliseconds for a large image, and most images never use the copy (the card writes them, or fills them from a
 // buffer). So they are written at the first use of the copy: every path that reads it, or hands it to the host, calls this first on the root image.
 static pthread_mutex_t g_zero_mu = PTHREAD_MUTEX_INITIALIZER;
-static void stage_zero(rn_vk_image *r) {
-    if (!__atomic_load_n(&r->unzeroed, __ATOMIC_ACQUIRE)) return;
+static rn_vk *g_stage_vk;
+static rn_vk_buffer *stage_ensure(rn_vk *vk, rn_vk_image *r) {
+    rn_vk_buffer *st = __atomic_load_n(&r->stage, __ATOMIC_ACQUIRE);
+    if (st) return st;
+    rn_vk *use = vk ? vk : (r->vk ? r->vk : g_stage_vk);
+    if (!use || !r->hbytes) return NULL;
+    rn_vk_buffer *nb = rn_vk_buffer_create(use, r->hbytes);
+    if (!nb) return NULL;
     pthread_mutex_lock(&g_zero_mu);
-    if (r->unzeroed) { memset(rn_vk_buffer_contents(r->stage), 0, r->hbytes); __atomic_store_n(&r->unzeroed, 0, __ATOMIC_RELEASE); }
+    st = r->stage;
+    if (!st) { __atomic_store_n(&r->stage, nb, __ATOMIC_RELEASE); st = nb; nb = NULL; }
+    pthread_mutex_unlock(&g_zero_mu);
+    if (nb) rn_vk_buffer_destroy(use, nb);
+    return st;
+}
+static void stage_zero(rn_vk_image *r) {
+    rn_vk_buffer *st = stage_ensure(NULL, r);
+    if (!st || !__atomic_load_n(&r->unzeroed, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_zero_mu);
+    if (r->unzeroed) { memset(rn_vk_buffer_contents(st), 0, r->hbytes); __atomic_store_n(&r->unzeroed, 0, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&g_zero_mu);
 }
 // Mipmap levels: the host copy holds them one after the other, level 0 first, each with all its layers (or depth slices). A level halves width, height and the depth of a 3D image,
@@ -179,9 +195,22 @@ const char *rn_vk_dir(void) {
 
 // The pipeline cache: loaded from /private/var/tmp/rednavi-pipecache-<uid>.bin (the driver ignores data that is not its own or is from another version), saved after new pipelines were
 // compiled, at most every 20 s. A file written by one user is not readable by the same uid's other processes only if the mode says so, hence 0644 and a write through a temporary name.
-static void pipecache_path(char *path, size_t n) { snprintf(path, n, "/private/var/tmp/rednavi-pipecache-%d.bin", (int)getuid()); }
+static void pipecache_path(char *path, size_t n) {
+    static int use_tmp = -1;
+    if (use_tmp < 0) {
+        char probe[96]; snprintf(probe, sizeof(probe), "/private/var/tmp/rednavi-pipecache-%d.bin", (int)getuid());
+        if (access("/private/var/tmp", W_OK) == 0 || access(probe, R_OK) == 0) use_tmp = 0;
+        else use_tmp = (getenv("TMPDIR") && getenv("TMPDIR")[0]) ? 1 : 0;
+    }
+    if (use_tmp == 1) {
+        const char *td = getenv("TMPDIR");
+        snprintf(path, n, "%s%srednavi-pipecache-%d.bin", td, (td[strlen(td) - 1] == '/') ? "" : "/", (int)getuid());
+    } else {
+        snprintf(path, n, "/private/var/tmp/rednavi-pipecache-%d.bin", (int)getuid());
+    }
+}
 static void pipecache_load(rn_vk *vk) {
-    char path[96]; pipecache_path(path, sizeof(path));
+    char path[512]; pipecache_path(path, sizeof(path));
     void *data = NULL; size_t len = 0;
     FILE *f = fopen(path, "rb");
     if (f) {
@@ -206,7 +235,7 @@ static void pipecache_note(rn_vk *vk) {
     void *data = malloc(len);
     if (!data) return;
     if (vk->GetPipelineCacheData(vk->dev, vk->pcache, &len, data) == VK_SUCCESS || len) {
-        char path[96], tmp[112]; pipecache_path(path, sizeof(path)); snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+        char path[512], tmp[544]; pipecache_path(path, sizeof(path)); snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
         const mode_t old = umask(0);
         FILE *f = fopen(tmp, "wb");
         umask(old);
@@ -399,6 +428,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = vk->family};
     r = vk->CreateCommandPool(vk->dev, &cpci, NULL, &vk->pool);
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateCommandPool", r); goto fail; }
+    g_stage_vk = vk;
     pipecache_load(vk);
     return vk;
 fail:
@@ -539,7 +569,9 @@ rn_vk_buffer *rn_vk_buffer_from_host(rn_vk *vk, void *ptr, size_t bytes) {
     if (mt < 0 || mr.size > bytes) { g_image_err = mt < 0 ? "no memory type for the host pointer (buffer)" : "the buffer is larger than the surface"; goto fail; }
     VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = ptr};
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = bytes, .memoryTypeIndex = (uint32_t)mt};
-    if (vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem) != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the host pointer (buffer)"; goto fail; }
+    { VkResult ar = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
+      if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && image_pool_drain(vk)) ar = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
+      if (ar != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the host pointer (buffer)"; goto fail; } }
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) { g_image_err = "vkBindBufferMemory (host)"; goto fail; }
     return b;
 fail:
@@ -793,6 +825,15 @@ static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
         if (evict) { if (evict->buf) vk->DestroyBuffer(vk->dev, evict->buf, NULL); if (evict->mem) vk->FreeMemory(vk->dev, evict->mem, NULL); free(evict); }
         if (kept) { __atomic_fetch_add(&rn_vk_bufstat[3], 1, __ATOMIC_RELAXED); return; }
     }
+    if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
+    if (b->mem) vk->FreeMemory(vk->dev, b->mem, NULL);
+    free(b);
+}
+void rn_vk_buffer_destroy_direct(rn_vk *vk, rn_vk_buffer *b) {
+    if (!b) return;
+    if (b->sub) { if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL); free(b); return; }
+    if (b->vram) atomic_fetch_sub(&g_vram_bytes, b->size);
+    if (b->dev && b->mem) atomic_fetch_sub(&g_dev_bytes, b->size);
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->mem) vk->FreeMemory(vk->dev, b->mem, NULL);
     free(b);
@@ -1286,12 +1327,35 @@ static rn_vk_image *image_pool_take(int format, uint32_t w, uint32_t h, uint32_t
 }
 // An allocation that failed for lack of device memory is tried once more after the idle images kept for reuse are freed: they are the only memory this process can give back at once.
 static void image_really_destroy(rn_vk *vk, rn_vk_image *im);
+static int (*g_oom_drain)(rn_vk *);
+void rn_vk_set_oom_drain(int (*fn)(rn_vk *)) { g_oom_drain = fn; }
+void rn_vk_image_destroy_direct(rn_vk *vk, rn_vk_image *im) {
+    if (!im) return;
+    if (im->base) {
+        if (im->view0 && im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view0, NULL);
+        if (im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
+        free(im);
+        return;
+    }
+    if (im->pending) { rn_vk_image_destroy(vk, im); return; }
+    bindless_release(vk, 0, im->bslot); im->bslot = 0;
+    if (im->storeProxy) { rn_vk_image_destroy_direct(vk, im->storeProxy); im->storeProxy = NULL; }
+    if (im->view0 && im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view0, NULL);
+    if (im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
+    if (im->over) { vk->DestroyBuffer(vk->dev, im->over->buf, NULL); free(im->over); }
+    if (im->img) vk->DestroyImage(vk->dev, im->img, NULL);
+    if (im->mem) vk->FreeMemory(vk->dev, im->mem, NULL);
+    if (im->stage) rn_vk_buffer_destroy_direct(vk, im->stage);
+    free(im->rec); free(im->sub); free(im->aft);
+    free(im);
+}
 static int image_pool_drain(rn_vk *vk) {
+    int ext = g_oom_drain ? g_oom_drain(vk) : 0;
     pthread_mutex_lock(&g_img_pool_lock);
     unsigned n = g_img_pool_n; rn_vk_image *all[RN_IMG_POOL_MAX];
     memcpy(all, g_img_pool, n * sizeof(*all)); g_img_pool_n = 0; g_img_pool_bytes = 0;
     pthread_mutex_unlock(&g_img_pool_lock);
-    for (unsigned i = 0; i < n; i++) image_really_destroy(vk, all[i]);
+    for (unsigned i = 0; i < n; i++) rn_vk_image_destroy_direct(vk, all[i]);
     unsigned nm; pthread_mutex_lock(&g_mem_pool_lock); nm = g_mem_pool_n; pthread_mutex_unlock(&g_mem_pool_lock); image_mem_drain(vk); n += nm;
     // The small buffers kept for reuse are host memory the kext counts against its budget too.
     pthread_mutex_lock(&g_buf_cache_lock);
@@ -1309,7 +1373,7 @@ static int image_pool_drain(rn_vk *vk) {
     memcpy(big, g_big_cache, nbig * sizeof(*big)); g_big_cache_n = 0; g_big_cache_bytes = 0;
     pthread_mutex_unlock(&g_big_cache_lock);
     for (unsigned i = 0; i < nbig; i++) { if (big[i]->buf) vk->DestroyBuffer(vk->dev, big[i]->buf, NULL); if (big[i]->mem) vk->FreeMemory(vk->dev, big[i]->mem, NULL); free(big[i]); }
-    return n != 0 || nb != 0 || nbig != 0;
+    return n != 0 || nb != 0 || nbig != 0 || ext != 0;
 }
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) { return rn_vk_image_create3d(vk, format, w, h, 1); }
 static __thread const char *g_image_err = "";
@@ -1330,7 +1394,7 @@ rn_vk_image *rn_vk_image_create_mips(rn_vk *vk, int format, uint32_t w, uint32_t
     __atomic_fetch_add(&rn_vk_imgstat[1], 1, __ATOMIC_RELAXED);
     rn_vk_image *im = calloc(1, sizeof(*im));
     if (!im) return NULL;
-    im->fmt = vk_format(format); im->rnfmt = format; im->w = w; im->h = h; im->d = d; im->array = array; im->texel = texel; im->levels = levels; im->hbytes = all_levels_bytes(im);
+    im->vk = vk; im->fmt = vk_format(format); im->rnfmt = format; im->w = w; im->h = h; im->d = d; im->array = array; im->texel = texel; im->levels = levels; im->hbytes = all_levels_bytes(im);
     VkFormatProperties fp;
     vk->GetPhysicalDeviceFormatProperties(vk->pd, im->fmt, &fp);
     const VkFormatFeatureFlags f = fp.optimalTilingFeatures;
@@ -1371,8 +1435,7 @@ rn_vk_image *rn_vk_image_create_mips(rn_vk *vk, int format, uint32_t w, uint32_t
     if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view) != VK_SUCCESS) { g_image_err = "vkCreateImageView"; goto fail; }
     im->view0 = im->view;
     if (levels > 1) { vci.subresourceRange.levelCount = 1; if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view0) != VK_SUCCESS) { im->view0 = VK_NULL_HANDLE; g_image_err = "vkCreateImageView (level 0)"; goto fail; } }
-    im->stage = rn_vk_buffer_create(vk, im->hbytes);
-    if (!im->stage) { snprintf(g_image_buf, sizeof(g_image_buf), "the host copy of the image (buffer allocation failed: %s)", rn_vk_buffer_last_error()); g_image_err = g_image_buf; goto fail; }
+    im->stage = NULL;
     im->unzeroed = 1;
     im->dirty = 1;                              // the zeroes reach the image at its first use
     return im;
@@ -1391,7 +1454,7 @@ rn_vk_image *rn_vk_image_create_ms(rn_vk *vk, int format, uint32_t w, uint32_t h
     if (!texel || !w || !h || samples < 2 || (samples & (samples - 1)) || !(vk->sampleCounts & samples)) return NULL;
     rn_vk_image *im = calloc(1, sizeof(*im));
     if (!im) return NULL;
-    im->fmt = vk_format(format); im->rnfmt = format; im->w = w; im->h = h; im->d = 1; im->texel = texel; im->levels = 1; im->samples = samples; im->hbytes = all_levels_bytes(im);
+    im->vk = vk; im->fmt = vk_format(format); im->rnfmt = format; im->w = w; im->h = h; im->d = 1; im->texel = texel; im->levels = 1; im->samples = samples; im->hbytes = all_levels_bytes(im);
     VkFormatProperties fp;
     vk->GetPhysicalDeviceFormatProperties(vk->pd, im->fmt, &fp);
     const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -1417,8 +1480,7 @@ rn_vk_image *rn_vk_image_create_ms(rn_vk *vk, int format, uint32_t w, uint32_t h
                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view) != VK_SUCCESS) { g_image_err = "vkCreateImageView"; goto fail; }
     im->view0 = im->view;
-    im->stage = rn_vk_buffer_create(vk, im->hbytes);
-    if (!im->stage) { snprintf(g_image_buf, sizeof(g_image_buf), "the host copy of the image (buffer allocation failed: %s)", rn_vk_buffer_last_error()); g_image_err = g_image_buf; goto fail; }
+    im->stage = NULL;
     im->unzeroed = 1;
     im->dirty = 1;                              // cleared to zero at its first use (images_in)
     return im;
@@ -1509,7 +1571,7 @@ rn_vk_image *rn_vk_image_from_host(rn_vk *vk, int format, uint32_t w, uint32_t h
     if (!texel || !w || !h || !ptr || ((uintptr_t)ptr & 4095) || !bytes) return NULL;
     rn_vk_image *im = calloc(1, sizeof(*im));
     if (!im) return NULL;
-    im->fmt = vk_format(format); im->rnfmt = format; im->w = w; im->h = h; im->d = 1; im->texel = texel; im->levels = 1; im->hbytes = (size_t)w * h * texel; im->hostmem = 1; im->hostptr = ptr; im->hostpitch = pitch;
+    im->vk = vk; im->fmt = vk_format(format); im->rnfmt = format; im->w = w; im->h = h; im->d = 1; im->texel = texel; im->levels = 1; im->hbytes = (size_t)w * h * texel; im->hostmem = 1; im->hostptr = ptr; im->hostpitch = pitch;
     VkFormatProperties fp;
     vk->GetPhysicalDeviceFormatProperties(vk->pd, im->fmt, &fp);
     const VkFormatFeatureFlags f = fp.linearTilingFeatures;
@@ -1536,7 +1598,9 @@ rn_vk_image *rn_vk_image_from_host(rn_vk *vk, int format, uint32_t w, uint32_t h
     if (mt < 0) { g_image_err = "no memory type for the host pointer"; goto fail; }
     VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = ptr};
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = (bytes + 4095) & ~(size_t)4095, .memoryTypeIndex = (uint32_t)mt};
-    if (vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem) != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the host pointer"; goto fail; }
+    { VkResult ar = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
+      if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && image_pool_drain(vk)) ar = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
+      if (ar != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the host pointer"; goto fail; } }
     if (vk->BindImageMemory(vk->dev, im->img, im->mem, 0) != VK_SUCCESS) { g_image_err = "vkBindImageMemory (host)"; goto fail; }
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = im->fmt,
                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
@@ -1563,7 +1627,7 @@ void *rn_vk_image_staging(rn_vk_image *im) {
     if (r->gpudirty && !r->hostmem && g_readback_vk) { batch_lock(); if (r->gpudirty) image_readback_now(g_readback_vk, r); batch_unlock(); }
     if (r->hostmem) return r->hostptr;
     stage_zero(r);
-    return rn_vk_buffer_contents(im->stage);
+    return r->stage ? rn_vk_buffer_contents(r->stage) : NULL;
 }
 void rn_vk_image_host_wrote(rn_vk_image *im) { (im->base ? im->base : im)->dirty = 1; }
 static void image_really_destroy(rn_vk *vk, rn_vk_image *im);
@@ -1582,7 +1646,7 @@ static void image_release(rn_vk *vk, rn_vk_image *im, int unused) {
         return;
     }
     if (im->storeProxy) { rn_vk_image_destroy(vk, im->storeProxy); im->storeProxy = NULL; }
-    if (!im->hostmem && !im->swizzled && !RN_IMG_MS(im) && im->img && im->stage && im->view && im->texel && !rn_switch(&g_sw_nopool, "/Users/Shared/rednavi-nopool")) {          // kept for reuse
+    if (!im->hostmem && !im->swizzled && !RN_IMG_MS(im) && im->img && im->view && im->texel && !rn_switch(&g_sw_nopool, "/Users/Shared/rednavi-nopool")) {          // kept for reuse
         const unsigned long long bytes = im->hbytes;
         rn_vk_image *evict[RN_IMG_POOL_MAX]; unsigned ne = 0; int kept = 0;
         pthread_mutex_lock(&g_img_pool_lock);
@@ -2004,6 +2068,7 @@ static void images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, uns
             const uint32_t nl = r->levels > 16 ? 16 : r->levels ? r->levels : 1;
             for (uint32_t l = 0; l < nl; l++) bcl[l] = level_copy(r, l);
             stage_zero(r);
+            if (!r->stage) continue;
             vk->CmdCopyBufferToImage(cb, r->stage->buf, r->img, VK_IMAGE_LAYOUT_GENERAL, nl, bcl);
             r->dirty = 0;
             copied = 1;
@@ -2045,10 +2110,12 @@ static void images_out(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, un
         VkBufferImageCopy bcl[16];
         const uint32_t nl = r->levels > 16 ? 16 : r->levels ? r->levels : 1;
         for (uint32_t l = 0; l < nl; l++) bcl[l] = level_copy(r, l);
+        rn_vk_buffer *st = stage_ensure(vk, r);
+        if (!st) continue;
         pthread_mutex_lock(&g_zero_mu);                           // the card writes every level and layer of the copy: no zeroes owed any more (and none being written now)
         __atomic_store_n(&r->unzeroed, 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&g_zero_mu);
-        vk->CmdCopyImageToBuffer(cb, r->img, VK_IMAGE_LAYOUT_GENERAL, r->stage->buf, nl, bcl);
+        vk->CmdCopyImageToBuffer(cb, r->img, VK_IMAGE_LAYOUT_GENERAL, st->buf, nl, bcl);
         r->gpudirty = 0;
         done++;
     }
@@ -2104,10 +2171,10 @@ static int image_buffer_fits_any(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, 
     if (!vk || !im || !buf) return 0;
     {   // RN_IBF_LOG: why a texture over a buffer takes the host path
         static int lg = -1; static int said; if (lg < 0) lg = getenv("RN_IBF_LOG") != NULL;
-        const int ok = !(im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || im->levels > 1 || !im->texel || !im->stage) && w && h && x + w <= im->w && y + h <= im->h && !(off % 4) && !(off % im->texel) && !(bpr % im->texel) && bpr >= (size_t)w * im->texel && off + bpr * (h - 1) + (size_t)w * im->texel <= buf->size;
+        const int ok = !(im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || im->levels > 1 || !im->texel) && w && h && x + w <= im->w && y + h <= im->h && !(off % 4) && !(off % im->texel) && !(bpr % im->texel) && bpr >= (size_t)w * im->texel && off + bpr * (h - 1) + (size_t)w * im->texel <= buf->size;
         if (lg && !ok && said++ < 200) fprintf(stderr, "rnibf %ux%u texel %u base %d hostmem %d ms %d array %d d %u levels %u stage %d off %llu bpr %zu bufsize %zu rect %u,%u %ux%u\n", im->w, im->h, im->texel, im->base != NULL, im->hostmem, RN_IMG_MS(im) ? 1 : 0, im->array, im->d, im->levels, im->stage != NULL, (unsigned long long)off, bpr, buf->size, x, y, w, h);
     }
-    if (im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || im->levels > 1 || !im->texel || !im->stage) return 0;
+    if (im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || im->levels > 1 || !im->texel) return 0;
     return w && h && x + w <= im->w && y + h <= im->h && !(off % 4) && !(off % im->texel) && !(bpr % im->texel) && bpr >= (size_t)w * im->texel && off + bpr * (h - 1) + (size_t)w * im->texel <= buf->size;
 }
 // A new image that will be filled from a buffer by the card before every use: its zeroed host copy need not be uploaded. Returns 0 when the card path will take the whole image,
