@@ -2628,7 +2628,7 @@ bool RedNaviProbe::inheritGopPipe() {
     // A surface WindowServer can draw into as it reads it back: ARGB8888 (format 8), linear, no DCC, no TMZ, no rotation.
     // Tolerate UEFI GOP letterboxing/scaling (e.g. 1920x1080 viewport inside 2560x1080 HDMI) by exposing the HUBP viewport size.
     if (!s.timingAgrees) return fail("timing of pipe 0 does not decode");
-    const bool scaled = (s.hActive != s.viewportWidth || s.vActive != s.viewportHeight);
+    bool scaled = (s.hActive != s.viewportWidth || s.vActive != s.viewportHeight);
     if (s.updateLocked) return fail("pipe 0 update is locked");
     if (s.pixelFormat != 8u || s.swizzle || s.rotated || s.dccEnabled || s.tmzEnabled) return fail("surface of pipe 0 is not linear ARGB8888");
     if (!s.viewportWidth || !s.viewportHeight || s.pitchPixels < s.viewportWidth) return fail("viewport of pipe 0 is empty");
@@ -2637,7 +2637,7 @@ bool RedNaviProbe::inheritGopPipe() {
     const uint64_t earliestMc = s.earliestMcAddress & kSurfaceAddressMask;
     if (surfMc < kRNVramMcBase) return fail("surface of pipe 0 is not in VRAM");
     const uint64_t off = surfMc - kRNVramMcBase;
-    const uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
+    uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
     // On Navi 33 (PSP TMR at 8128 MB) the kext's own fixed VRAM regions start at kRNScanoutVramOff (128 MB), allowing 4K/padded GOP surfaces;
     // keep the 32 MB limit (kRNPspTmrVramOffset) when TMR sits low.
     const uint64_t gopCeiling = (board && board->psp_tmr_mb >= 256) ? kRNScanoutVramOff : kRNPspTmrVramOffset;
@@ -2681,6 +2681,146 @@ bool RedNaviProbe::inheritGopPipe() {
             (s2.earliestMcAddress & kSurfaceAddressMask) != surfMc || s2.pitchPixels != s.pitchPixels ||
             s2.hTotal != s.hTotal || s2.vTotal != s.vTotal)
             return fail("pipe 0 scanout changed during bring-up");
+    }
+    // DCN 3.2.1 native GOP unscale: when UEFI GOP lights an ultrawide/native monitor (e.g. 2560x1080 HDMI)
+    // with a scaled 1920x1080 HUBP0 viewport, bypass DSCL0 and widen HUBP0/HUBPREQ0 in-place to 1:1 native
+    // without touching OTG0, PHY, or the HDMI link. Opt-out: rednavi_unscale_gop=0.
+    if (scaled && rn_dcn_is_321(asic) &&
+        s.hActive >= s.viewportWidth && s.vActive >= s.viewportHeight &&
+        s.hActive <= rn_navi33::modeset::kMaxModeWidth && s.vActive <= rn_navi33::modeset::kMaxModeHeight) {
+        uint32_t unscaleArg = 1u;
+        PE_parse_boot_argn("rednavi_unscale_gop", &unscaleArg, sizeof(unscaleArg));
+        const uint32_t nativePitch = rn_navi33::modeset::pitchPixels(s.hActive);
+        const uint64_t nativeBytes = (static_cast<uint64_t>(nativePitch) * 4ull * s.vActive + 4095ull) & ~4095ull;
+        if (unscaleArg != 0u && nativePitch >= s.hActive &&
+            off <= gopCeiling && nativeBytes <= gopCeiling - off &&
+            off <= static_cast<uint64_t>(bar0->getLength()) && nativeBytes <= static_cast<uint64_t>(bar0->getLength()) - off) {
+            using namespace rn_navi33::modeset;
+            auto R2 = [&](uint32_t r) { return rd((b2 + r) * 4u); };
+            auto W2 = [&](uint32_t r, uint32_t v) { wr((b2 + r) * 4u, v); };
+            constexpr uint32_t kOtg0Lock = 0x1b8au;
+            constexpr uint32_t kDsclSclMode = 0x0cfbu;
+            constexpr uint32_t kDsclTapCtrl = 0x0cfcu;
+            constexpr uint32_t kDsclCtrl = 0x0cfdu;
+            constexpr uint32_t kDsclHRatio = 0x0d00u;
+            constexpr uint32_t kDsclHInit = 0x0d01u;
+            constexpr uint32_t kDsclVRatio = 0x0d04u;
+            constexpr uint32_t kDsclVInit = 0x0d05u;
+            constexpr uint32_t kDsclVInitBot = 0x0d06u;
+            constexpr uint32_t kDsclRecoutStart = 0x0d11u;
+
+            // Save every register we touch so we can roll back cleanly if verification fails.
+            const uint32_t svHubpCntl = R2(reg::kHubp0Cntl);
+            const uint32_t svPriStart = R2(0x05e9u), svPriDim = R2(0x05eau);
+            const uint32_t svPriStartC = R2(0x05ebu), svPriDimC = R2(0x05ecu);
+            const uint32_t svSecStart = R2(0x05edu), svSecDim = R2(0x05eeu);
+            const uint32_t svSecStartC = R2(0x05efu), svSecDimC = R2(0x05f0u);
+            const uint32_t svPitch = R2(reg::kHubpreqPitch);
+            const uint32_t svSclMode = R2(kDsclSclMode), svTapCtrl = R2(kDsclTapCtrl), svDsclCtrl = R2(kDsclCtrl);
+            const uint32_t svHRatio = R2(kDsclHRatio), svHInit = R2(kDsclHInit);
+            const uint32_t svVRatio = R2(kDsclVRatio), svVInit = R2(kDsclVInit), svVInitBot = R2(kDsclVInitBot);
+            const uint32_t svRecoutStart = R2(kDsclRecoutStart), svRecoutSize = R2(reg::kDsclRecoutSize);
+            const uint32_t svMpcSize = R2(reg::kDsclMpcSize), svLbCtrl = R2(reg::kDsclLbMemoryCtrl);
+            const uint32_t svPerLinePre = R2(reg::kHubpreqPerLineDelPre), svPerLine = R2(reg::kHubpreqPerLineDel);
+            const uint32_t svTtu0 = R2(reg::kHubpreqTtuCntl0), svTtu1 = R2(reg::kHubpreqTtuCntl1);
+
+            const uint32_t hubpClean = (svHubpCntl & bit::kHubpConfigMask) & ~(bit::kHubpBlankEn | bit::kHubpTtuDisable);
+            const uint32_t dim = static_cast<uint32_t>(s.hActive) | (static_cast<uint32_t>(s.vActive) << 16);
+            const uint32_t parts = lbPartitions(s.hActive);
+            const uint32_t newLb = (svLbCtrl & 0x0000ffffu) | (parts << 24) | (parts << 16);
+            const uint32_t newPitchReg = (svPitch & 0xffff0000u) | (nativePitch - 1u);
+            const uint32_t newPerLinePre = scaleU32(svPerLinePre, s.hActive, s.viewportWidth);
+            const uint32_t newPerLine = scaleU32(svPerLine, s.hActive, s.viewportWidth);
+            const uint32_t newTtu0 = (svTtu0 & 0xff800000u) | (scaleU32(svTtu0 & 0x007fffffu, s.viewportWidth, s.hActive) & 0x007fffffu);
+            const uint32_t newTtu1 = scaleU32(svTtu1, s.viewportWidth, s.hActive);
+
+            // Blank HUBP0, lock OTG0 master update, reprogram HUBP0 + DSCL0 + HUBPREQ0 to 1:1 native.
+            W2(reg::kHubp0Cntl, hubpClean | bit::kHubpBlankEn);
+            for (int i = 0; i < 50; i++) {
+                const uint32_t hc = R2(reg::kHubp0Cntl);
+                if ((hc & bit::kHubpNoOutstandingReq) && (hc & bit::kHubpInBlank)) break;
+                IOSleep(1);
+            }
+            W2(kOtg0Lock, 1u);
+            W2(0x05e9u, 0u); W2(0x05ebu, 0u); W2(0x05edu, 0u); W2(0x05efu, 0u);
+            W2(0x05eau, dim); W2(0x05ecu, dim); W2(0x05eeu, dim); W2(0x05f0u, dim);
+            W2(reg::kHubpreqPitch, newPitchReg);
+            W2(kDsclSclMode, 0u);
+            W2(kDsclTapCtrl, 0u);
+            W2(kDsclCtrl, 0u);
+            W2(kDsclHRatio, 0u); W2(kDsclHInit, 0x01000000u);
+            W2(kDsclVRatio, 0u); W2(kDsclVInit, 0x01000000u); W2(kDsclVInitBot, 0x01000000u);
+            W2(kDsclRecoutStart, 0u);
+            W2(reg::kDsclRecoutSize, dim);
+            W2(reg::kDsclMpcSize, dim);
+            W2(reg::kDsclLbMemoryCtrl, newLb);
+            W2(reg::kDsclLbMemoryCtrl, newLb);
+            W2(reg::kHubpreqPerLineDelPre, newPerLinePre);
+            W2(reg::kHubpreqPerLineDel, newPerLine);
+            W2(reg::kHubpreqTtuCntl0, newTtu0);
+            W2(reg::kHubpreqTtuCntl1, newTtu1);
+            W2(reg::kOptcInputGlobalControl, (R2(reg::kOptcInputGlobalControl) & bit::kOptcConfigMask) | bit::kOptcUnderflowClear);
+            W2(kOtg0Lock, 0u);
+            W2(reg::kHubp0Cntl, hubpClean | bit::kHubpUnderflowClear);
+            W2(reg::kHubp0Cntl, hubpClean);
+
+            // Wait two frames and verify native viewport + zero HUBP0 underflow.
+            uint32_t uf0 = 0, uf = 0;
+            bool framesAdvanced = (dcn::readFrameCounter(dev, reader, 0, &uf0) == dcn::Error::Ok);
+            if (framesAdvanced) {
+                const uint64_t lim = rn_now_ns() + 120000000ull;
+                do { IODelay(200); if (dcn::readFrameCounter(dev, reader, 0, &uf) != dcn::Error::Ok) { framesAdvanced = false; break; } }
+                while (((uf - uf0) & dcn::kFrameMask) < 2u && rn_now_ns() < lim);
+                if (((uf - uf0) & dcn::kFrameMask) < 2u) framesAdvanced = false;
+            }
+            dcn::Snapshot sCheck {};
+            const uint32_t hubpAfter = R2(reg::kHubp0Cntl);
+            const bool underflow = (hubpAfter & bit::kHubpUnderflowStatus) != 0u;
+            const bool snapOk = framesAdvanced && !underflow &&
+                                dcn::snapshot(dev, reader, 0, sCheck) == dcn::Error::Ok &&
+                                !sCheck.updateLocked &&
+                                sCheck.viewportWidth == s.hActive && sCheck.viewportHeight == s.vActive &&
+                                sCheck.pitchPixels == nativePitch;
+            if (snapOk) {
+                const uint32_t oldW = s.viewportWidth, oldH = s.viewportHeight;
+                s = sCheck;
+                scaled = false;
+                bytes = nativeBytes;
+                setProperty("gop-unscaled", 1ull, 32);
+                const char *const gn[] = {"h_total", "v_total", "h_active", "v_active", "viewport_w", "viewport_h", "pitch_px", "format", "swizzle", "dcc", "surface_lo", "surface_hi", "timing_agrees"};
+                const uint32_t gv[] = {s.hTotal, s.vTotal, s.hActive, s.vActive, s.viewportWidth, s.viewportHeight, s.pitchPixels, s.pixelFormat, s.swizzle, s.dccEnabled,
+                                       static_cast<uint32_t>(s.surfaceMcAddress), static_cast<uint32_t>(s.surfaceMcAddress >> 32), s.timingAgrees};
+                rnPublish(this, "gop-pipe", gn, gv, sizeof(gn) / sizeof(gn[0]));
+                IOLog("RedNavi: GOP pipe 0 unscaled %ux%u -> %ux%u (pitch %u, %llu bytes)\n", oldW, oldH, s.viewportWidth, s.viewportHeight, s.pitchPixels * 4, bytes);
+            } else {
+                // Roll back cleanly to UEFI GOP scaled state.
+                W2(reg::kHubp0Cntl, hubpClean | bit::kHubpBlankEn);
+                for (int i = 0; i < 50; i++) {
+                    const uint32_t hc = R2(reg::kHubp0Cntl);
+                    if ((hc & bit::kHubpNoOutstandingReq) && (hc & bit::kHubpInBlank)) break;
+                    IOSleep(1);
+                }
+                W2(kOtg0Lock, 1u);
+                W2(0x05e9u, svPriStart); W2(0x05eau, svPriDim);
+                W2(0x05ebu, svPriStartC); W2(0x05ecu, svPriDimC);
+                W2(0x05edu, svSecStart); W2(0x05eeu, svSecDim);
+                W2(0x05efu, svSecStartC); W2(0x05f0u, svSecDimC);
+                W2(reg::kHubpreqPitch, svPitch);
+                W2(kDsclSclMode, svSclMode); W2(kDsclTapCtrl, svTapCtrl); W2(kDsclCtrl, svDsclCtrl);
+                W2(kDsclHRatio, svHRatio); W2(kDsclHInit, svHInit);
+                W2(kDsclVRatio, svVRatio); W2(kDsclVInit, svVInit); W2(kDsclVInitBot, svVInitBot);
+                W2(kDsclRecoutStart, svRecoutStart); W2(reg::kDsclRecoutSize, svRecoutSize);
+                W2(reg::kDsclMpcSize, svMpcSize);
+                W2(reg::kDsclLbMemoryCtrl, svLbCtrl); W2(reg::kDsclLbMemoryCtrl, svLbCtrl);
+                W2(reg::kHubpreqPerLineDelPre, svPerLinePre); W2(reg::kHubpreqPerLineDel, svPerLine);
+                W2(reg::kHubpreqTtuCntl0, svTtu0); W2(reg::kHubpreqTtuCntl1, svTtu1);
+                W2(kOtg0Lock, 0u);
+                W2(reg::kHubp0Cntl, hubpClean | bit::kHubpUnderflowClear);
+                W2(reg::kHubp0Cntl, hubpClean);
+                setProperty("gop-unscaled", 0ull, 32);
+                IOLog("RedNavi: GOP pipe 0 unscale rollback (frames=%d underflow=%d hubp=0x%08x)\n", framesAdvanced ? 1 : 0, underflow ? 1 : 0, hubpAfter);
+            }
+        }
     }
     rn_mode m {};
     m.pclk_khz = static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs);
@@ -7142,24 +7282,29 @@ struct RNLockGuard {
 };
 
 void RedNaviProbe::destroyBo(int idx) {
-    RNLockGuard g(boLock);
-    if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size) return;
-    if (bos[idx].gart) {
-        const uint32_t firstPage = static_cast<uint32_t>((bos[idx].gpuVa - 0x2000000000ull) / 4096);
-        for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, &gmcLive, firstPage + p);
-        rn_gart_flush(&gpu);
-    }
-    if (bos[idx].dom) {
-        if (!bos[idx].fixed) (bos[idx].dom == RN_BO_VRAM_VISIBLE ? visPool : devPool).release(bos[idx].vramOff, bos[idx].size);
-        if (bos[idx].vmd) bos[idx].vmd->release();
+    RNBo dying {};
+    {
+        RNLockGuard g(boLock);
+        if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size) return;
+        if (bos[idx].gart) {
+            const uint32_t firstPage = static_cast<uint32_t>((bos[idx].gpuVa - 0x2000000000ull) / 4096);
+            for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, &gmcLive, firstPage + p);
+            rn_gart_flush(&gpu);
+        }
+        if (bos[idx].dom) {
+            if (!bos[idx].fixed) (bos[idx].dom == RN_BO_VRAM_VISIBLE ? visPool : devPool).release(bos[idx].vramOff, bos[idx].size);
+            if (bos[idx].vmd) bos[idx].vmd->release();
+            bos[idx] = {};
+            return;
+        }
+        dying = bos[idx];
+        boBytes -= dying.size;
         bos[idx] = {};
-        return;
     }
-    if (bos[idx].bus) IOFree(bos[idx].bus, sizeof(uint64_t) * (bos[idx].size / 4096));
-    boBytes -= bos[idx].size;
-    if (bos[idx].dma) { bos[idx].dma->complete(); bos[idx].dma->clearMemoryDescriptor(); bos[idx].dma->release(); }
-    if (bos[idx].umd) { bos[idx].umd->complete(); bos[idx].umd->release(); } else bos[idx].md->release();
-    bos[idx] = {};
+    // Unwire and free host backing pages outside boLock so WindowServer is never stalled by another process freeing a large BO.
+    if (dying.bus) IOFree(dying.bus, sizeof(uint64_t) * (dying.size / 4096));
+    if (dying.dma) { dying.dma->complete(); dying.dma->clearMemoryDescriptor(); dying.dma->release(); }
+    if (dying.umd) { dying.umd->complete(); dying.umd->release(); } else if (dying.md) dying.md->release();
 }
 
 static inline uint64_t rnRd64(struct rn_device *adev, uint64_t off) {
@@ -7183,7 +7328,7 @@ uint64_t RedNaviProbe::vmPageAlloc(int space) {
         const uint32_t page = w * 32 + b;
         sp.pages[sp.npages++] = page;
         const uint64_t off = kVmTables + static_cast<uint64_t>(page) * 4096;
-        for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);   // VRAM keeps its contents over a warm reboot
+        rn_vram_zero_dwords(&gpu, off, 1024u);   // VRAM keeps its contents over a warm reboot
         return off;
     }
     return 0;
@@ -7300,16 +7445,30 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     uint64_t ptb = 0;
     bool ok = true;
     uint32_t done = 0;
-    for (; done < pages; done++) {
+    uint64_t ptes[64];
+    while (done < pages) {
         const uint64_t vp = vaPage + done;
-        if (done == 0 || (vp & 0x1ff) == 0) { if (!vmPtb(vmid, vp, true, &ptb)) { ok = false; break; } }
-        rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(boPage + done) * 4096) : ncData ? rn_system_pte_nc(bus[boPage + done]) : rn_system_pte(bus[boPage + done]));
+        const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
+        if (done == 0 || idx == 0) { if (!vmPtb(vmid, vp, true, &ptb)) { ok = false; break; } }
+        uint32_t run = 512u - idx;
+        if (run > pages - done) run = pages - done;
+        if (run > 64u) run = 64u;
+        for (uint32_t j = 0; j < run; j++) {
+            const uint32_t bp = boPage + done + j;
+            ptes[j] = vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(bp) * 4096) : ncData ? rn_system_pte_nc(bus[bp]) : rn_system_pte(bus[bp]);
+        }
+        rn_vram_wr_ptes(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, ptes, run);
+        done += run;
     }
     if (!ok) {                                       // leave nothing half mapped
-        for (uint32_t p = 0; p < done; p++) {
+        uint32_t p = 0;
+        while (p < done) {
             const uint64_t vp = vaPage + p;
-            if (p == 0 || (vp & 0x1ff) == 0) { if (!vmPtb(vmid, vp, false, &ptb)) continue; }
-            rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), 0);
+            const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
+            uint32_t run = 512u - idx;
+            if (run > done - p) run = done - p;
+            if (vmPtb(vmid, vp, false, &ptb)) rn_vram_zero_dwords(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, run * 2u);
+            p += run;
         }
     }
     if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);         // an unbound space is flushed when a VMID is bound to it
@@ -7319,26 +7478,32 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
 void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
     RNLockGuard g(boLock);
     uint64_t ptb = 0;
-    bool have = false;
-    for (uint32_t p = 0; p < pages; p++) {
+    uint32_t p = 0;
+    while (p < pages) {
         const uint64_t vp = vaPage + p;
-        if (p == 0 || (vp & 0x1ff) == 0) have = vmPtb(vmid, vp, false, &ptb);
-        if (have) rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), 0);
+        const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
+        uint32_t run = 512u - idx;
+        if (run > pages - p) run = pages - p;
+        if (vmPtb(vmid, vp, false, &ptb)) rn_vram_zero_dwords(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, run * 2u);
+        p += run;
     }
     if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);
 }
 
 int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMemoryDescriptor *umd, bool privileged) {
-    RNLockGuard g(boLock);
-    int slot = -1;
-    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-    if (!gpuLive || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
+    if (size == 0 || size > kBoMaxBytes) return -1;
     size = (size + 4095u) & ~4095u;
     const uint32_t pages = size / 4096;
-    if (gart && gartNextPage + pages > 16384) return -1;
     const uint64_t limit = (!privileged && boBudget >= (1024ull << 20)) ? (boBudget - (512ull << 20)) : boBudget;
-    if (boBytes + size > limit) return -1;
+    // Fast pre-check under boLock before wiring pages, then wire/DMA-map outside boLock for non-GART BOs so
+    // WindowServer never blocks while another process wires a 24 MB 4K x420 IOSurface.
+    if (!gart) {
+        RNLockGuard g(boLock);
+        int slot = -1;
+        for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+        if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+        if (!gpuLive || !bos || slot < 0 || boBytes + size > limit) return -1;
+    }
     IOBufferMemoryDescriptor *md = nullptr;
     IOMemoryDescriptor *mdAny;                               // what the DMA command and the page list are made from
     if (umd) {                                               // a caller's memory: wired for as long as the buffer lives, pages are the caller's
@@ -7363,32 +7528,45 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMe
         if (umd) umd->complete(); else md->release();
         return -1;
     }
-    uint32_t page = gartNextPage, n = 0;
+    uint32_t n = 0;
     UInt64 off = 0;
     while (off < size) {
         IODMACommand::Segment64 segs[8] = {};
         UInt32 nseg = 8;
         if (dma->genIOVMSegments(&off, segs, &nseg) != kIOReturnSuccess || nseg == 0) break;
         for (UInt32 i = 0; i < nseg; i++)
-            for (uint64_t p = 0; p < segs[i].fLength / 4096 && n < pages; p++) {
+            for (uint64_t p = 0; p < segs[i].fLength / 4096 && n < pages; p++)
                 bus[n++] = segs[i].fIOVMAddr + p * 4096;
-                if (gart) rn_gart_map_page(&gpu, &gmcLive, page++, bus[n - 1]);
-            }
     }
-    if (n != pages) {                                        // a short mapping: give up on this buffer (the window pages it took stay unused)
-        if (gart) gartNextPage = page;
+    if (n != pages) {                                        // a short mapping: give up on this buffer
         IOFree(bus, sizeof(uint64_t) * pages);
         dma->complete(); dma->clearMemoryDescriptor(); dma->release();
         if (umd) umd->complete(); else md->release();
         return -1;
     }
-    if (gart) rn_gart_flush(&gpu);
-    const int idx = slot;
-    if (static_cast<uint32_t>(slot) == boCount) boCount++;
-    bos[idx] = {md, dma, gart ? 0x2000000000ull + static_cast<uint64_t>(gartNextPage) * 4096 : 0, size, bus, gart, nullptr, 0, 0, false, umd};
-    if (gart) gartNextPage += pages;
-    boBytes += size;
-    return idx;
+    {
+        RNLockGuard g(boLock);
+        int slot = -1;
+        for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+        if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+        if (gpuLive && bos && slot >= 0 && boBytes + size <= limit && (!gart || gartNextPage + pages <= 16384)) {
+            if (gart) {
+                uint32_t page = gartNextPage;
+                for (uint32_t p = 0; p < pages; p++) rn_gart_map_page(&gpu, &gmcLive, page++, bus[p]);
+                rn_gart_flush(&gpu);
+            }
+            const int idx = slot;
+            if (static_cast<uint32_t>(slot) == boCount) boCount++;
+            bos[idx] = {md, dma, gart ? 0x2000000000ull + static_cast<uint64_t>(gartNextPage) * 4096 : 0, size, bus, gart, nullptr, 0, 0, false, umd};
+            if (gart) gartNextPage += pages;
+            boBytes += size;
+            return idx;
+        }
+    }
+    IOFree(bus, sizeof(uint64_t) * pages);
+    dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+    if (umd) umd->complete(); else md->release();
+    return -1;
 }
 
 // A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture; a device-local
