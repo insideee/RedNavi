@@ -3785,15 +3785,35 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 // Not unbounded: the first try let WindowServer run ahead of the card until the animation played in slow motion (the display showed frames that were many frames old). Before each flush
 // the one from two flushes back has to be complete, so at most two are in flight (the one being drawn and the one being recorded).
 - (void)rn_asyncFlush {
-    static NSLock *lk; static __strong RedNaviMTLCommandBuffer *ring[4]; static unsigned n; static dispatch_once_t once;
+    // Pace scanout CBs independently per display head (2 deep per head) so Pipe 0 (144 Hz) never waits on Pipe 1 (60 Hz),
+    // and use a 16-slot safety ring for non-scanout intermediate CBs (e.g. macOS 26 Liquid Glass variable-blur mips) so a
+    // 5-9 CB CGXUpdateDisplay frame never wraps and stalls mid-frame behind its own blur passes.
+    static NSLock *lk;
+    static __strong RedNaviMTLCommandBuffer *scanRing[2][2];
+    static unsigned scanN[2];
+    static __strong RedNaviMTLCommandBuffer *cbRing[16];
+    static unsigned cbN;
+    static dispatch_once_t once;
     dispatch_once(&once, ^{ lk = [NSLock new]; });
     // A buffer that draws into an IOSurface another process reads (the capture of a window for the Dock's minimized preview, a Mission Control thumbnail) must have run when the call returns:
     // WindowServer answers the client right after the flush. Only the display's own surfaces may be left to run behind the caller.
     __block BOOL foreign = NO;
-    [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) { if (written && t && t->surf && !t->displayScan) foreign = YES; }];
+    __block RedNaviMTLTexture *scanTex = nil;
+    [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) {
+        if (!written || !t) return;
+        RedNaviMTLTexture *rt = t->parent ? t->parent : t;
+        if (rt->surf && !rt->displayScan) foreign = YES;
+        else if (rt->displayScan && rt->surf) scanTex = rt;
+    }];
     if (foreign) { [self commitAsync:YES]; return; }
-    RedNaviMTLCommandBuffer *old;
-    [lk lock]; old = ring[n & 3]; ring[n & 3] = self; n++; [lk unlock];
+    RedNaviMTLCommandBuffer *old = nil;
+    if (scanTex) {
+        RNScanSet *set = rn_scan_set(rn_vk_shared(), (uint32_t)IOSurfaceGetID(scanTex->surf), scanTex->w, scanTex->h);
+        const unsigned h = (set && set->head < 2u) ? set->head : 0u;
+        [lk lock]; old = scanRing[h][scanN[h] & 1u]; scanRing[h][scanN[h] & 1u] = self; scanN[h]++; [lk unlock];
+    } else {
+        [lk lock]; old = cbRing[cbN & 15u]; cbRing[cbN & 15u] = self; cbN++; [lk unlock];
+    }
     [self commitAsync:NO];
     if (old && old != self) [old waitUntilCompleted];
 }
