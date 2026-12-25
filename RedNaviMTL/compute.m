@@ -3304,13 +3304,46 @@ static void rn_defer_wait(dispatch_queue_t q, unsigned idx, uint64_t gen, uint64
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitMs * NSEC_PER_MSEC), q, ^{
         os_unfair_lock_lock(&g_defer_lock);
         RNDeferSlot *s = &g_defer[idx];
-        const BOOL current = s->gen == gen && s->src;
+        BOOL current = s->gen == gen && s->src;
         if (current && rn_air_translations_running() > 0) { os_unfair_lock_unlock(&g_defer_lock); rn_defer_wait(q, idx, gen, waitMs); return; }
+        os_unfair_lock_unlock(&g_defer_lock);
+        if (!current) return;
+        rn_vk *vk = rn_vk_shared();
+        if (!vk) return;
+        // Take the batch lock before popping s->src so this timer can never copy a VRAM surface after a concurrent clear/ColorFill pass overwrites it.
+        rn_vk_batch_begin(vk);
+        os_unfair_lock_lock(&g_defer_lock);
+        current = s->gen == gen && s->src;
+        if (current && rn_air_translations_running() > 0) { os_unfair_lock_unlock(&g_defer_lock); rn_vk_batch_end(vk); rn_defer_wait(q, idx, gen, waitMs); return; }
         rn_vk_image *mine = current ? s->src : NULL; const uint32_t msid = s->surfId; const size_t mw = s->w, mh = s->h;
         if (mine) s->src = NULL;
         os_unfair_lock_unlock(&g_defer_lock);
-        if (mine) rn_defer_copy(mine, msid, mw, mh);
+        BOOL copied = NO;
+        if (mine) {
+            rn_vk_image *scan = rn_scanout_image(vk, msid, mw, mh);
+            if (scan && rn_vk_batch_copy(vk, mine, scan) == 0) copied = YES;
+        }
+        rn_vk_batch_end(vk);
+        if (copied) { rn_frame_note(mine); rn_scan_dump(mine, mw, mh); }
     });
+}
+// Flush and cancel a deferred scanout copy before a new frame clears or overwrites the same offscreen VRAM surface (called inside an open batch).
+static void rn_defer_before_overwrite(rn_vk *vk, rn_vk_image *vr) {
+    if (!vk || !vr || !rn_defer_on()) return;
+    rn_vk_image *mine = NULL; uint32_t msid = 0; size_t mw = 0, mh = 0;
+    os_unfair_lock_lock(&g_defer_lock);
+    for (unsigned i = 0; i < 2; i++) {
+        if (g_defer[i].src == vr) {
+            mine = g_defer[i].src; msid = g_defer[i].surfId; mw = g_defer[i].w; mh = g_defer[i].h;
+            g_defer[i].src = NULL; ++g_defer[i].gen;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_defer_lock);
+    if (mine) {
+        rn_vk_image *scan = rn_scanout_image(vk, msid, mw, mh);
+        if (scan && rn_vk_batch_copy(vk, mine, scan) == 0) rn_frame_note(mine);
+    }
 }
 static void rn_defer_frame(rn_vk_image *src, uint32_t surfId, size_t w, size_t h) {
     static dispatch_queue_t q; static dispatch_once_t once;
@@ -3622,14 +3655,16 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     if (rn_diag && getenv("RN_MAX_DRAWS") && nd > (NSUInteger)atoi(getenv("RN_MAX_DRAWS"))) nd = (NSUInteger)atoi(getenv("RN_MAX_DRAWS"));   // debugging: only the first n draws of every pass
     rn_vk_target tg[8];
     BOOL direct = NO;
+    rn_vk_image *directRoot = NULL;
     for (unsigned i = 0; i < rp->nt; i++) { tg[i] = (rn_vk_target){rp->tex[i]->img, rp->clear[i], {rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]}, !rp->store[i]}; tg[i].area_w = rp->areaW; tg[i].area_h = rp->areaH;
         if (rp->resolve[i] && rp->resolve[i]->img && rp->tex[i]->img && rn_vk_image_samples(rp->tex[i]->img) > 1) tg[i].resolve = rp->resolve[i]->img;   // resolved on the card after the pass
         RedNaviMTLTexture *rt = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
         const uint32_t rtid = rt->surf ? (uint32_t)IOSurfaceGetID(rt->surf) : 0u;
         if (rt->displayScan && rp->tex[i]->texel == rt->texel && rn_scanout_image(vk, rtid, rt->w, rt->h)) {
-            rn_vk_image *vr = rn_display_vram(vk, rt);
+            rn_vk_image *rootVr = rn_display_vram(vk, rt);
+            rn_vk_image *vr = rootVr;
             if (vr && rp->tex[i]->pf != rt->pf) { @synchronized ([RedNaviMTLTexture class]) { vr = rn_vram_as(vk, vr, rp->tex[i]->pf); } }
-            if (vr) { tg[i].image = vr; direct = YES; }
+            if (vr) { tg[i].image = vr; direct = YES; if (i == 0) directRoot = rootVr; }
         } }
     {   // /Users/Shared/rednavi-probe-pass: every 50th pass into a surface of 1 M pixels or more (at most 80 lines): what the target is, to see where a frame goes that does not reach the scanout
         static unsigned seen, said; static int on = -1;
@@ -3747,6 +3782,15 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     const uint64_t phv = mach_absolute_time();
     rn_vk_snap_small = g_pd_dir[0] && nd < 16 && tg[0].image && rp->tex[0] && rp->tex[0]->w == rp->tex[0]->h && (rp->tex[0]->w == 93 || rp->tex[0]->w == 137 || rp->tex[0]->w == 161 || rp->tex[0]->w == 174 || rp->tex[0]->w == 249 || rp->tex[0]->w == 256);
     rn_vk_snap_on = (g_pd_left > 0 && nd >= 16) || rn_vk_snap_small; rn_vk_snap_seq = g_pd_seq;   // pass capture running: snapshots of the target after some draws (rn_snap_write)
+    BOOL onlyFills = NO;
+    if (direct) {
+        static int noskip = -1;      // experiment switch /Users/Shared/rednavi-noframeskip: every pass into a scanout surface is a frame
+        if (noskip < 0) noskip = access("/Users/Shared/rednavi-noframeskip", F_OK) == 0;
+        onlyFills = !noskip && (nd > 0 ? YES : (rp->nt > 0 && rp->clear[0]));     // every draw is looked at; a 0-draw clear pass is also not a finished frame
+        for (NSUInteger k = 0; k < nd && onlyFills; k++) { RNDraw *dk = rp->draws[k]; onlyFills = dk->pso && dk->pso->names[1] && [dk->pso->names[1] hasPrefix:@"ColorFill"]; }
+        if (!bad && directRoot && (onlyFills || (rp->nt > 0 && rp->clear[0])))
+            rn_defer_before_overwrite(vk, directRoot);
+    }
     rn_vk_depth_target dtv = {0};
     if (rp->depthTex) dtv = (rn_vk_depth_target){rp->depthTex->dep, rp->clearDepth, rp->depthValue, rp->clearStencil, rp->stencilValue};
     int rc = bad ? -1 : rn_vk_render_pass_ds(vk, tg, rp->nt, rp->depthTex ? &dtv : NULL, dr, (unsigned)nd);
@@ -3768,11 +3812,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (!dump && g_pd_dir[0] && shadowLeft > 0 && rp->tex[0] && rp->tex[0]->w == rp->tex[0]->h && (rp->tex[0]->w == 93 || rp->tex[0]->w == 137 || rp->tex[0]->w == 161 || rp->tex[0]->w == 174 || rp->tex[0]->w == 249 || rp->tex[0]->w == 256)) { dump = YES; shadowLeft--; }
         if (dump) { if (rp->nt > 1) rn_passdump_t1(rp, tg[1].image); rn_passdump(rp, tg[0].image, nd); if (smallPass) g_pd_left++; }      // a small pass is not counted against the main budget
     }
-    if (direct && !rc) {         // a pass that only fills the surface with a colour (CoreDisplay clears a surface before it draws into it) is not a finished frame; any other is, and goes to the scanout
-        static int noskip = -1;      // experiment switch /Users/Shared/rednavi-noframeskip: every pass into a scanout surface is a frame
-        if (noskip < 0) noskip = access("/Users/Shared/rednavi-noframeskip", F_OK) == 0;
-        BOOL onlyFills = nd > 0 && !noskip;     // every draw is looked at: a pass that starts with a fill and then draws content is a frame, and one left out stays off the screen until the next change
-        for (NSUInteger k = 0; k < nd && onlyFills; k++) { RNDraw *dk = rp->draws[k]; onlyFills = dk->pso && dk->pso->names[1] && [dk->pso->names[1] hasPrefix:@"ColorFill"]; }
+    if (direct && !rc) {         // a pass that only fills or clears the surface (CoreDisplay clears a surface before it draws into it) is not a finished frame; any other is, and goes to the scanout
         if (onlyFills) atomic_fetch_add(&g_pfill, 1);
         if (!onlyFills) {
             RedNaviMTLTexture *rt = rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0];
