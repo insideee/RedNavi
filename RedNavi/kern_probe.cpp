@@ -374,6 +374,7 @@ class RedNaviProbe : public IOService {
     uint32_t surfHeadNext {0};
     void recordSurfHead(uint32_t id, uint32_t head);
     bool lookupSurfHead(uint32_t id, uint32_t *headOut);
+    bool isKnownSurfHead(uint32_t id, uint32_t head) const;
     bool inheritGopPipe();
     void dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2);
     bool dcn321I2cReadBlock(uint32_t b2, uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
@@ -5918,7 +5919,12 @@ IOReturn RedNaviProbe::leaseStaged(uint32_t id, uint32_t *surface) {
     for (uint32_t i = 0; i < n; i++) {
         if (i == frontSurface || static_cast<int>(i) == scanned || (scanned < 0 && i == prevFront)) continue;
         if (staged[i].id == id) { best = static_cast<int>(i); break; }
-        if (best < 0 || (staged[i].id == 0 && staged[best].id != 0) || (staged[i].id != 0 && staged[best].id != 0 && staged[i].stamp < staged[best].stamp)) best = static_cast<int>(i);
+        if (best < 0) { best = static_cast<int>(i); continue; }
+        if (staged[i].id == 0 && staged[best].id != 0) { best = static_cast<int>(i); continue; }
+        if (staged[i].id != 0 && staged[best].id != 0) {
+            const bool ki = isKnownSurfHead(staged[i].id, 0u), kb = isKnownSurfHead(staged[best].id, 0u);
+            if ((!ki && kb) || (ki == kb && staged[i].stamp < staged[best].stamp)) best = static_cast<int>(i);
+        }
     }
     if (best < 0) return kIOReturnNoResources;
     for (uint32_t i = 0; i < n; i++) if (i != static_cast<uint32_t>(best) && staged[i].id == id) staged[i] = {};
@@ -6005,6 +6011,16 @@ bool RedNaviProbe::lookupSurfHead(uint32_t id, uint32_t *headOut) {
     }
     IOLockUnlock(modeLock);
     return found;
+}
+
+bool RedNaviProbe::isKnownSurfHead(uint32_t id, uint32_t head) const {
+    if (!id || head >= 4u) return false;
+    for (uint32_t i = 0; i < kSurfHeadCap; i++) {
+        if (__atomic_load_n(&surfHeadIds[i], __ATOMIC_ACQUIRE) == id &&
+            __atomic_load_n(&surfHeadVals[i], __ATOMIC_RELAXED) == static_cast<uint8_t>(head))
+            return true;
+    }
+    return false;
 }
 
 IOReturn RedNaviProbe::presentStaged(uint32_t id) {
@@ -6138,7 +6154,12 @@ IOReturn RedNaviProbe::leaseStagedPipe1(uint32_t id, uint32_t *slotOut) {
     for (uint32_t i = 0; i < 3u; i++) {
         if (i == p1FrontSurface || static_cast<int>(i) == scanned || (scanned < 0 && i == p1PrevFront)) continue;
         if (p1Staged[i].id == id) { best = static_cast<int>(i); break; }
-        if (best < 0 || (p1Staged[i].id == 0 && p1Staged[best].id != 0) || (p1Staged[i].id != 0 && p1Staged[best].id != 0 && p1Staged[i].stamp < p1Staged[best].stamp)) best = static_cast<int>(i);
+        if (best < 0) { best = static_cast<int>(i); continue; }
+        if (p1Staged[i].id == 0 && p1Staged[best].id != 0) { best = static_cast<int>(i); continue; }
+        if (p1Staged[i].id != 0 && p1Staged[best].id != 0) {
+            const bool ki = isKnownSurfHead(p1Staged[i].id, 1u), kb = isKnownSurfHead(p1Staged[best].id, 1u);
+            if ((!ki && kb) || (ki == kb && p1Staged[i].stamp < p1Staged[best].stamp)) best = static_cast<int>(i);
+        }
     }
     if (best < 0) return kIOReturnNoResources;
     for (uint32_t i = 0; i < 3u; i++) if (i != static_cast<uint32_t>(best) && p1Staged[i].id == id) p1Staged[i] = {};
@@ -8737,6 +8758,9 @@ void RedNaviProbe::powerStop() {
             auto send = [this](uint32_t msg, uint32_t arg, uint32_t *out) {
                 return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
             };
+            fanCtrl.restoreOdAuto([this](const rn_smu13_0_7_od_table *in) {
+                return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, in);
+            });
             fanCtrl.restoreAuto(&gpu, send);
             if (thermalGov.appliedMhz) {
                 (void)send(PPSMC_MSG_SetSoftMaxByFreq, 0xFFFFu, nullptr);
@@ -8770,6 +8794,9 @@ void RedNaviProbe::powerStepManaged() {
         jobLoad = {};
         if (result != SampleResult::Stale) {
             IOLockLock(smuLock);
+            fanCtrl.restoreOdAuto([this](const rn_smu13_0_7_od_table *in) {
+                return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, in);
+            });
             fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
                 return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
             });
@@ -8817,12 +8844,56 @@ void RedNaviProbe::powerStepManaged() {
                 thermalGov.mode = ControlMode::Off;
             }
         }
+        auto readOdFn = [this](rn_smu13_0_7_od_table *outOd) {
+            return rn_smu13_read_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, outOd);
+        };
+        auto writeOdFn = [this](const rn_smu13_0_7_od_table *inOd) {
+            return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, inOd);
+        };
+        const bool isSmu1307 = asic && asic->mp1.major == 13 && asic->mp1.minor == 0 && asic->mp1.rev == 7;
+        bool fanOk = true;
+        bool publishOd = false;
         IOLockLock(smuLock);
-        const bool fanOk = fanCtrl.apply(&gpu, smuRunningLow, m.temperature[1], false, sendFn);
+        if (fanCtrl.odActive) {
+            fanOk = fanCtrl.applyOdCurve(smuRunningLow, false, readOdFn, writeOdFn);
+        } else {
+            fanOk = fanCtrl.apply(&gpu, smuRunningLow, m.temperature[1], false, sendFn);
+            if (!fanOk && fanCtrl.error == -ERANGE && isSmu1307) {
+                fanCtrl.failed = false;
+                fanCtrl.error = 0;
+                fanOk = fanCtrl.applyOdCurve(smuRunningLow, false, readOdFn, writeOdFn);
+                publishOd = true;
+            }
+        }
         IOLockUnlock(smuLock);
+        if (publishOd && fanCtrl.odReadOk) {
+            auto pubOd = [this](const char *prop, const rn_smu13_0_7_od_table &od) {
+                if (OSDictionary *d = OSDictionary::withCapacity(20)) {
+                    rnPublishOne(d, "feature_mask", od.featureCtrlMask);
+                    rnPublishOne(d, "fan_mode", od.fanMode);
+                    rnPublishOne(d, "zero_rpm", od.fanZeroRpmEnable);
+                    rnPublishOne(d, "zero_rpm_stop_c", od.fanZeroRpmStopTemp);
+                    rnPublishOne(d, "min_pwm", od.fanMinimumPwm);
+                    rnPublishOne(d, "target_temp_c", od.fanTargetTemperature);
+                    static const char *const tk[6] = {"t0","t1","t2","t3","t4","t5"};
+                    static const char *const pk[6] = {"p0","p1","p2","p3","p4","p5"};
+                    for (unsigned i = 0; i < 6; i++) {
+                        rnPublishOne(d, tk[i], od.fanLinearTempPoints[i]);
+                        rnPublishOne(d, pk[i], od.fanLinearPwmPoints[i]);
+                    }
+                    setProperty(prop, d);
+                    d->release();
+                }
+            };
+            pubOd("smu-od-boot", fanCtrl.bootOd);
+            if (fanCtrl.odActive) pubOd("smu-od-active", fanCtrl.activeOd);
+        }
         if (!fanOk) {
-            setProperty("smu-fan-status", "fallback: pmfw-auto (thm fan control rejected)");
+            setProperty("smu-fan-status", isSmu1307 ? "fallback: pmfw-auto (od fan curve rejected)" : "fallback: pmfw-auto (thm fan control rejected)");
             setProperty("smu-fan-errno", static_cast<uint64_t>(-fanCtrl.error), 32);
+        } else if (fanCtrl.odActive) {
+            setProperty("smu-fan-status", "active: od-fan-curve");
+            removeProperty("smu-fan-errno");
         } else if (fanCtrl.manualActive) {
             setProperty("smu-fan-status", "active: thm-manual-curve");
         }

@@ -389,10 +389,22 @@ inline uint8_t computeFanTargetPwm(u32 hotspotC, uint8_t previousPwm,
     return target;
 }
 
-enum class FanMode : u32 { PmfwAuto = 0, ThmManualCurve = 1 };
+enum class FanMode : u32 { PmfwAuto = 0, ThmManualCurve = 1, OdFanCurve = 2 };
 
 inline const char *fanModeName(FanMode mode) {
-    return mode == FanMode::ThmManualCurve ? "thm-manual-curve" : "pmfw-auto";
+    switch (mode) {
+    case FanMode::ThmManualCurve: return "thm-manual-curve";
+    case FanMode::OdFanCurve: return "od-fan-curve";
+    default: return "pmfw-auto";
+    }
+}
+
+inline bool validateOdFanTable(const rn_smu13_0_7_od_table &t) {
+    if (t.fanMode > SMU13_FAN_MODE_MANUAL_LINEAR || t.fanZeroRpmEnable > 1u) return false;
+    for (unsigned i = 0; i < SMU13_OD_FAN_POINTS; i++) {
+        if (t.fanLinearTempPoints[i] > 115u || t.fanLinearPwmPoints[i] > 100u) return false;
+    }
+    return true;
 }
 
 // THM 13.0.x static-PWM fan curve controller (matches Linux smu_v13_0_set_fan_speed_pwm):
@@ -401,6 +413,9 @@ inline const char *fanModeName(FanMode mode) {
 struct FanController {
     bool enabled = false;
     bool manualActive = false;
+    bool odActive = false;
+    bool odSaved = false;
+    bool odReadOk = false;
     bool failed = false;
     bool savedRegs = false;
     u32 duty100 = 0;
@@ -409,6 +424,8 @@ struct FanController {
     uint8_t appliedPwm = kFanAuto;
     uint8_t lastTargetPwm = kFanAuto;
     int error = 0;
+    rn_smu13_0_7_od_table bootOd {};
+    rn_smu13_0_7_od_table activeOd {};
 
     void configure(u32 fanModeArg) {
         *this = {};
@@ -416,7 +433,78 @@ struct FanController {
     }
 
     FanMode mode() const {
+        if (odActive) return FanMode::OdFanCurve;
         return manualActive ? FanMode::ThmManualCurve : FanMode::PmfwAuto;
+    }
+
+    template <class WriteOd>
+    void restoreOdAuto(WriteOd writeOd) {
+        if (!odActive) return;
+        if (odSaved) (void)writeOd(&bootOd);
+        odActive = false;
+    }
+
+    // SMU 13.0.7 (RX 7600 / Navi 33) hardware 6-point linear fan curve via PMFW OverDriveTable_t.
+    // Reads live boot table, validates layout sanity, modifies only fan curve & zero-RPM fields,
+    // uploads via TransferTableDram2Smu(TABLE_OVERDRIVE), and verifies PMFW readback.
+    template <class ReadOd, class WriteOd>
+    bool applyOdCurve(u32 runningLow, bool staleOrInvalid, ReadOd readOd, WriteOd writeOd) {
+        if (!enabled || failed) return true;
+        if (staleOrInvalid) {
+            restoreOdAuto(writeOd);
+            return true;
+        }
+        if (odActive) return true;
+        if (runningLow == ~0u || (runningLow & kDpmFeatureFanControlBit) == 0) {
+            error = -EOPNOTSUPP;
+            failed = true;
+            return false;
+        }
+        rn_smu13_0_7_od_table boot {};
+        error = readOd(&boot);
+        if (error) {
+            failed = true;
+            return false;
+        }
+        bootOd = boot;
+        odReadOk = true;
+        if (!validateOdFanTable(boot)) {
+            error = -EPROTO;
+            failed = true;
+            return false;
+        }
+        rn_smu13_0_7_od_table next = boot;
+        static constexpr u8 kTemp[5] = {35u, 50u, 62u, 72u, 82u};
+        static constexpr u8 kPwm[5]  = {30u, 45u, 62u, 78u, 95u};
+        for (unsigned i = 0; i < 5u; i++) {
+            next.fanLinearTempPoints[i] = kTemp[i];
+            next.fanLinearPwmPoints[i] = kPwm[i];
+        }
+        if (boot.fanLinearTempPoints[5] < 85u || boot.fanLinearTempPoints[5] > 105u ||
+            boot.fanLinearPwmPoints[5] < 95u || boot.fanLinearPwmPoints[5] > 100u) {
+            next.fanLinearTempPoints[5] = 92u;
+            next.fanLinearPwmPoints[5] = 100u;
+        }
+        next.fanMode = SMU13_FAN_MODE_MANUAL_LINEAR;
+        next.fanZeroRpmEnable = 0u;
+        next.featureCtrlMask |= (1u << SMU13_OD_FEATURE_FAN_CURVE_BIT) | (1u << SMU13_OD_FEATURE_ZERO_FAN_BIT);
+        error = writeOd(&next);
+        if (error) {
+            failed = true;
+            return false;
+        }
+        rn_smu13_0_7_od_table verify {};
+        error = readOd(&verify);
+        if (error || verify.fanMode != SMU13_FAN_MODE_MANUAL_LINEAR) {
+            (void)writeOd(&boot);
+            error = error ? error : -EIO;
+            failed = true;
+            return false;
+        }
+        activeOd = verify;
+        odSaved = true;
+        odActive = true;
+        return true;
     }
 
     template <class Send>

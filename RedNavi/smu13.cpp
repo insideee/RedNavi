@@ -60,3 +60,25 @@ extern "C" int rn_smu13_read_metrics(struct rn_device *adev, u64 tableVramOff, s
     }
     return 0;
 }
+
+extern "C" int rn_smu13_read_od_table(struct rn_device *adev, u64 tableVramOff, struct rn_smu13_0_7_od_table *out) {
+    if (!adev || !out) return -EINVAL;
+    const int rc = rn_smu13_send(adev, PPSMC_MSG_TransferTableSmu2Dram, SMU13_TABLE_OVERDRIVE, nullptr, nullptr, 100000);
+    if (rc) return rc;
+    for (u32 off = 0; off < sizeof(*out); off += 4) {
+        const u32 word = rn_vram_rd32(adev, tableVramOff + off);
+        __builtin_memcpy(reinterpret_cast<u8 *>(out) + off, &word, sizeof(word));
+    }
+    return 0;
+}
+
+extern "C" int rn_smu13_write_od_table(struct rn_device *adev, u64 tableVramOff, const struct rn_smu13_0_7_od_table *in) {
+    if (!adev || !in) return -EINVAL;
+    for (u32 off = 0; off < sizeof(*in); off += 4) {
+        u32 word = 0;
+        __builtin_memcpy(&word, reinterpret_cast<const u8 *>(in) + off, sizeof(word));
+        rn_vram_wr32(adev, tableVramOff + off, word);
+    }
+    (void)rn_vram_rd32(adev, tableVramOff);  // flush posted VRAM writes before SMU DMA read
+    return rn_smu13_send(adev, PPSMC_MSG_TransferTableDram2Smu, SMU13_TABLE_OVERDRIVE, nullptr, nullptr, 100000);
+}

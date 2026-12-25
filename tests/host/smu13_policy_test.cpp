@@ -230,6 +230,46 @@ int main() {
     assert(gov2.tick(busy, 80, true, fakeSend));
     assert(gov2.band == ThermalBand::Normal && lastFreq == 0xFFFFu && gov2.appliedMhz == 0);
 
+    // 8. SMU 13.0.7 OverDriveTable_t hardware fan curve: validates readback, uploads, verifies, restores boot table.
+    {
+        rn_smu13_0_7_od_table hwOd {};
+        hwOd.fanMode = SMU13_FAN_MODE_AUTO;
+        hwOd.fanZeroRpmEnable = 1;
+        hwOd.fanZeroRpmStopTemp = 50;
+        const u8 bt[6] = {30, 50, 65, 78, 88, 95};
+        const u8 bp[6] = {25, 35, 50, 65, 80, 100};
+        for (int i = 0; i < 6; i++) { hwOd.fanLinearTempPoints[i] = bt[i]; hwOd.fanLinearPwmPoints[i] = bp[i]; }
+        hwOd.gfxclkFmax = 2900;
+        int odWrites = 0;
+        auto rdOd = [&](rn_smu13_0_7_od_table *o) { *o = hwOd; return 0; };
+        auto wrOd = [&](const rn_smu13_0_7_od_table *in) { hwOd = *in; ++odWrites; return 0; };
+
+        FanController odc;
+        odc.configure(1);
+        assert(odc.applyOdCurve(running, false, rdOd, wrOd));
+        assert(odc.odActive && odc.mode() == FanMode::OdFanCurve && odWrites == 1);
+        assert(hwOd.fanMode == SMU13_FAN_MODE_MANUAL_LINEAR && hwOd.fanZeroRpmEnable == 0);
+        assert(hwOd.gfxclkFmax == 2900);  // clocks untouched
+        assert(hwOd.fanLinearTempPoints[0] == 35 && hwOd.fanLinearPwmPoints[0] == 30);
+        assert(hwOd.fanLinearTempPoints[5] == 95 && hwOd.fanLinearPwmPoints[5] == 100);  // point 5 preserved
+        assert((hwOd.featureCtrlMask & ((1u << SMU13_OD_FEATURE_FAN_CURVE_BIT) | (1u << SMU13_OD_FEATURE_ZERO_FAN_BIT))) != 0);
+        // Second tick is a no-op while PMFW runs the curve
+        assert(odc.applyOdCurve(running, false, rdOd, wrOd) && odWrites == 1);
+        // Stale restores boot table
+        assert(odc.applyOdCurve(running, true, rdOd, wrOd));
+        assert(!odc.odActive && odWrites == 2 && hwOd.fanMode == SMU13_FAN_MODE_AUTO && hwOd.fanZeroRpmEnable == 1);
+
+        // Corrupt boot table is rejected with -EPROTO before any write
+        rn_smu13_0_7_od_table badOd {};
+        badOd.fanMode = 99;
+        int badWrites = 0;
+        FanController badc;
+        badc.configure(1);
+        assert(!badc.applyOdCurve(running, false, [&](rn_smu13_0_7_od_table *o) { *o = badOd; return 0; },
+                                  [&](const rn_smu13_0_7_od_table *) { ++badWrites; return 0; }));
+        assert(badc.failed && badc.error == -EPROTO && badWrites == 0);
+    }
+
     puts("smu13_policy_test: ok");
     return 0;
 }

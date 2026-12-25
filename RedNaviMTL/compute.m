@@ -3162,6 +3162,34 @@ static int rn_query_surf_head(rn_vk *vk, uint32_t surfId) {
     return hd;
 }
 
+// Distinguish true CoreDisplay scanout ring surfaces (presented by RedNaviAccel2::performTransaction) from intermediate
+// WindowServer compositor surfaces that also carry IOSurfaceName="CoreDisplay Scanout". Allow the first 2 frames of any
+// new surface through so brand-new scanout rings display immediately and record their head; if performTransaction still
+// has never presented scanId on head after 2 frames, skip scanout lease/blit to halve blit bandwidth and prevent evicting
+// committed real frames from the 3-slot scanout ring.
+static BOOL rn_surf_should_present(rn_vk *vk, uint32_t scanId, unsigned head) {
+    if (!scanId || head >= 2u) return YES;
+    const int kh = rn_query_surf_head(vk, scanId);
+    typedef struct { uint32_t id; uint8_t head; uint8_t misses; } RNUnpres;
+    static RNUnpres tab[32]; static unsigned nextSlot; static os_unfair_lock mu = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&mu);
+    int found = -1;
+    for (int i = 0; i < 32; i++) if (tab[i].id == scanId && tab[i].head == head) { found = i; break; }
+    if (kh == (int)head) {
+        if (found >= 0) tab[found].id = 0;
+        os_unfair_lock_unlock(&mu);
+        return YES;
+    }
+    if (found < 0) {
+        found = (int)(nextSlot++ & 31u);
+        tab[found] = (RNUnpres){scanId, (uint8_t)head, 0};
+    }
+    if (tab[found].misses < 8) tab[found].misses++;
+    const BOOL allow = tab[found].misses <= 2;
+    os_unfair_lock_unlock(&mu);
+    return allow;
+}
+
 typedef struct { size_t w, h; unsigned n, head; rn_vk_image *img[3]; } RNScanSet;
 static RNScanSet *rn_scan_set(rn_vk *vk, uint32_t surfId, size_t w, size_t h) {
     static RNScanSet sets[32]; static unsigned count; static RNScanSet *cur0, *cur1; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static dispatch_once_t once;
@@ -4426,6 +4454,10 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         }
         else if (rc == 6) [self fail:@"a resource of the pipeline is missing or cannot be used as bound (a texture whose format cannot be a storage image?)"];
         else if (rc) [self fail:[NSString stringWithFormat:@"dispatch failed (%d)", rc]];
+    }
+    if (vk && scanSrc && st != MTLCommandBufferStatusError && scanId) {       // skip scanout lease/copy for compositor intermediate surfaces never presented by performTransaction
+        RNScanSet *preSet = rn_scan_set(vk, scanId, scanW, scanH);
+        if (preSet && !rn_surf_should_present(vk, scanId, preSet->head)) scanSrc = NULL;
     }
     if (vk && scanSrc && st != MTLCommandBufferStatusError && scanId) {       // staged frame: the copy into a leased display surface rides in the same submit
         uint32_t sl = 0, hd = 0; rn_vk_image *stage = rn_stage_lease(vk, scanId, scanW, scanH, &sl, &hd);

@@ -23,6 +23,7 @@
 #define PPSMC_MSG_SetToolsDramAddrLow 0x11
 #define PPSMC_MSG_RunDcBtc 0x36
 #define PPSMC_MSG_TransferTableSmu2Dram 0x12
+#define PPSMC_MSG_TransferTableDram2Smu 0x13
 #define PPSMC_MSG_GetMinDpmFreq 0x1D          // smu_v13_0_7_ppsmc.h
 #define PPSMC_MSG_GetMaxDpmFreq 0x1E
 #define PPSMC_MSG_GetDpmFreqByIndex 0x1F
@@ -66,6 +67,13 @@
 #define RN_FDO_PWM_MODE_STATIC 1u
 
 #define SMU13_TABLE_SMU_METRICS 5           // smu13_driver_if_v13_0_0.h and v13_0_7.h
+#define SMU13_TABLE_OVERDRIVE 8             // smu13_driver_if_v13_0_7.h TABLE_OVERDRIVE
+#define SMU13_OD_VF_POINTS 6                // PP_NUM_RTAVFS_PWL_ZONES (5) + 1
+#define SMU13_OD_FAN_POINTS 6               // NUM_OD_FAN_MAX_POINTS
+#define SMU13_OD_FEATURE_FAN_CURVE_BIT 3u   // PP_OD_FEATURE_FAN_CURVE_BIT
+#define SMU13_OD_FEATURE_ZERO_FAN_BIT 9u    // PP_OD_FEATURE_ZERO_FAN_BIT
+#define SMU13_FAN_MODE_AUTO 0u
+#define SMU13_FAN_MODE_MANUAL_LINEAR 1u
 #define RN_SMU_DRIVER_TABLE_OFF 0x0C300000ull  // VRAM reserved between GART and MES
 
 // The head of SmuMetrics_t (smu13_driver_if_v13_0_0.h, SMU 13.0.0 and 13.0.10), up to the fan speed. Clocks in MHz, power in W, temperatures in C, activity in percent.
@@ -86,6 +94,33 @@ struct rn_smu13_metrics {
 };
 static_assert(sizeof(struct rn_smu13_metrics) == 156, "layout of SmuMetrics_t");
 
+// OverDriveTable_t / OverDriveTableExternal_t from Linux smu13_driver_if_v13_0_7.h (SMU 13.0.7 / Navi 33).
+struct rn_smu13_0_7_od_table {
+    u32 featureCtrlMask;
+    s16 voltageOffsetPerZoneBoundary[SMU13_OD_VF_POINTS];
+    u32 reserved;
+    s16 gfxclkFmin;
+    s16 gfxclkFmax;
+    u16 uclkFmin;
+    u16 uclkFmax;
+    s16 ppt;
+    s16 tdc;
+    u8 fanLinearPwmPoints[SMU13_OD_FAN_POINTS];
+    u8 fanLinearTempPoints[SMU13_OD_FAN_POINTS];
+    u16 fanMinimumPwm;
+    u16 acousticTargetRpmThreshold;
+    u16 acousticLimitRpmThreshold;
+    u16 fanTargetTemperature;
+    u8 fanZeroRpmEnable;
+    u8 fanZeroRpmStopTemp;
+    u8 fanMode;
+    u8 maxOpTemp;
+    u8 padding[4];
+    u32 spare[12];
+    u32 mmHubPadding[8];
+};
+static_assert(sizeof(struct rn_smu13_0_7_od_table) == 140, "layout of OverDriveTable_t (SMU 13.0.7)");
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -99,6 +134,8 @@ int rn_smu13_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out, u32 *resp,
 // Asks the SMU for its metrics table and reads it from the driver table address (table_vram_offset in VRAM, the one given with SetDriverDramAddr). Not safe against another
 // sender of messages at the same time.
 int rn_smu13_read_metrics(struct rn_device *adev, u64 table_vram_offset, struct rn_smu13_metrics *out);
+int rn_smu13_read_od_table(struct rn_device *adev, u64 table_vram_offset, struct rn_smu13_0_7_od_table *out);
+int rn_smu13_write_od_table(struct rn_device *adev, u64 table_vram_offset, const struct rn_smu13_0_7_od_table *in);
 
 #ifdef __cplusplus
 }
