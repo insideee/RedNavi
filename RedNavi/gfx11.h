@@ -96,6 +96,12 @@ extern "C" {
 void rn_gfxhub_enable(struct rn_device *adev, const struct rn_gmc *gmc);
 void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc);   // mmhub_v3_0_gart_enable: the same GART window and page table on the second memory hub (Linux does both)
 void rn_mmhub_state(struct rn_device *adev, u32 out[8]);
+void rn_mmhub_fault(struct rn_device *adev, u32 out[3]);
+void rn_mmhub_prepare_invalidation(struct rn_device *adev);   // engine 17 address range, once after rn_mmhub_enable
+int rn_mmhub_flush(struct rn_device *adev, u32 vmid);         // MMHUB TLB flush of one VMID (0 = GART); rn_gart_flush covers only the GC hub
+void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid);
+void rn_vm_mirror_mmhub(struct rn_device *adev);              // from now on the user VM contexts are kept on the MMHUB too (the VCN reads through it)
+void rn_mmhub_set_vm_base(struct rn_device *adev, u32 vmid, u64 pt_base);
 
 // The VMID 0 page table (VRAM, at gmc.pt_vram_offset) maps the GART window gmc.gart_start..gart_end in 4 KB pages. rn_gfxhub_enable
 // zeroes it; rn_gart_map_page then makes page `page` of the window point at a system memory page (bus address as the IOMMU or the

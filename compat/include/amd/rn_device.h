@@ -45,6 +45,7 @@ struct rn_device {
     volatile u8 *rmmio;             // mapped register BAR
     size_t rmmio_size;
     u32 reg_offset[RN_HWIP_MAX][RN_MAX_INST][RN_MAX_SEG];   // dword base of each IP segment (IP discovery)
+    s32 mmhub_reg_delta;                                    // MMHUB 3.0.2 (Navi 33) registers sit 0x80 dwords below MMHUB 3.0.0
     spinlock_t mmio_idx_lock;
 };
 

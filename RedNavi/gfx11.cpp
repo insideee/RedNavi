@@ -131,7 +131,29 @@ void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page
 
 // The user VMIDs (1 and up, the ones the MES does not own): a page table each in VRAM. Linux's setup_vmid_config (gmc_v11_0: amdgpu_vm_adjust_size(256 TB, 9, 3, 48))
 // gives them PAGE_TABLE_DEPTH 3 and PAGE_TABLE_BLOCK_SIZE 0 over the 48-bit space: three directory levels of 512 entries (PDB2, PDB1, PDB0) above 512-entry page tables.
+// The VCN reaches memory through the MMHUB, which has a context of its own for every VMID: once the VCN runs, the user contexts and
+// their page tables are mirrored there, so that an IB of a process VMID translates the same on both hubs (Darren's RX 7600 driver does
+// the same). Without the VCN nothing on the MMHUB changes.
+static bool gMmhubMirror, gGcContexts;
+static u64 gCtxStart, gCtxEnd;
+static u32 gCtxDepth, gCtxFirst, gCtxLast;
+
+void rn_vm_mirror_mmhub(struct rn_device *adev) {
+    if (gMmhubMirror) return;
+    gMmhubMirror = true;
+    if (!gGcContexts) return;
+    rn_mmhub_enable_user_contexts(adev, gCtxStart, gCtxEnd, gCtxDepth, gCtxFirst, gCtxLast);
+    for (u32 vmid = gCtxFirst; vmid <= gCtxLast; vmid++) {                   // the spaces bound before the VCN came up
+        const u32 a = 2 * (vmid - 1);
+        const u64 base = rn_rreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a)) | ((u64)rn_rreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a)) << 32);
+        rn_mmhub_set_vm_base(adev, vmid, base);
+        rn_mmhub_flush(adev, vmid);
+    }
+}
+
 void rn_vm_enable_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid) {
+    gGcContexts = true; gCtxStart = startVa; gCtxEnd = endVa; gCtxDepth = depth; gCtxFirst = firstVmid; gCtxLast = lastVmid;
+    if (gMmhubMirror) rn_mmhub_enable_user_contexts(adev, startVa, endVa, depth, firstVmid, lastVmid);
     u32 tmp = RREG32_SOC15(RN_GC, 0, regCP_DEBUG);                           // gfxhub_v3_0_set_fault_enable_default(true): the CP keeps going after a fault, faults go to the default page
     tmp = REG_SET_FIELD(tmp, CP_DEBUG, CPG_UTCL1_ERROR_HALT_DISABLE, 1);
     WREG32_SOC15(RN_GC, 0, regCP_DEBUG, tmp);
@@ -182,6 +204,7 @@ int rn_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset) {
     const u64 base = tableVramOffset ? (tableVramOffset | 1ull) : 0;
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
+    if (gMmhubMirror) { rn_mmhub_set_vm_base(adev, vmid, base); rn_mmhub_flush(adev, vmid); }
     return flushVmids(adev, 1u << vmid);
 }
 
@@ -190,7 +213,10 @@ void rn_vm_write_pte(struct rn_device *adev, u64 tableVramOffset, u32 index, u64
     rn_vram_wr32(adev, tableVramOffset + (u64)index * 8 + 4, upper_32_bits(pte));
 }
 
-int rn_vm_flush(struct rn_device *adev, u32 vmid) { return flushVmids(adev, 1u << vmid); }
+int rn_vm_flush(struct rn_device *adev, u32 vmid) {
+    if (gMmhubMirror) rn_mmhub_flush(adev, vmid);
+    return flushVmids(adev, 1u << vmid);
+}
 
 void rn_vm_flush_stats(u32 out[2]) { out[0] = gFlushFailures; out[1] = gFlushLastAck; }
 
@@ -304,41 +330,47 @@ void rn_gfxhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
 // GART range; the MES, the SDMA and the multimedia engines reach memory through it. Until now only the gfxhub knew about the GART window, so an access to host memory from a
 // client of the mmhub had no translation. The registers that Linux fills from compile-time defaults (L2_CNTL3/4/5) are read-modify-written from their reset value here,
 // since the default header is not in the sources used; the fields set are the same ones.
+// MMHUB 3.0.2 (Navi 33) shifts all MMVM/MMMC register offsets down by 0x80 dwords vs MMHUB 3.0.0 (Navi 32)
+// while keeping identical bitfields and IP discovery base[0] = 0x1a000 (which MES SET_HW_RESOURCES expects unmodified).
+#define MMR(reg, off) ((u32)((s32)(adev->reg_offset[RN_MMHUB_HWIP][0][reg##_BASE_IDX] + (reg) + (off)) + adev->mmhub_reg_delta))
+#define MM_R(reg) rn_rreg32(adev, (u32)((s32)(adev->reg_offset[RN_MMHUB_HWIP][0][reg##_BASE_IDX] + (reg)) + adev->mmhub_reg_delta))
+#define MM_W(reg, v) rn_wreg32(adev, (u32)((s32)(adev->reg_offset[RN_MMHUB_HWIP][0][reg##_BASE_IDX] + (reg)) + adev->mmhub_reg_delta), (v))
+
 void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
     u32 tmp;
     // init_gart_aperture_regs
     const u64 pt_base = gmc->pt_vram_offset | 1ull;
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, lower_32_bits(pt_base));
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32, upper_32_bits(pt_base));
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, (u32)(gmc->gart_start >> 12));
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32, (u32)(gmc->gart_start >> 44));
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, (u32)(gmc->gart_end >> 12));
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, (u32)(gmc->gart_end >> 44));
+    MM_W(regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, lower_32_bits(pt_base));
+    MM_W(regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32, upper_32_bits(pt_base));
+    MM_W(regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, (u32)(gmc->gart_start >> 12));
+    MM_W(regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32, (u32)(gmc->gart_start >> 44));
+    MM_W(regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, (u32)(gmc->gart_end >> 12));
+    MM_W(regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, (u32)(gmc->gart_end >> 44));
     // init_system_aperture_regs (the same values as the gfxhub's)
     const u64 agp_start = 0xFFFFFFFFFFFFull, agp_end = 0;
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_AGP_BASE, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_AGP_BOT, (u32)(agp_start >> 24));
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_AGP_TOP, (u32)(agp_end >> 24));
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_SYSTEM_APERTURE_LOW_ADDR, (u32)(min(gmc->fb_start, agp_start) >> 18));
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_SYSTEM_APERTURE_HIGH_ADDR, (u32)(max(gmc->fb_end, agp_end) >> 18));
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB, (u32)(gmc->scratch_vram_offset >> 12));
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB, (u32)(gmc->scratch_vram_offset >> 44));
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32, (u32)(gmc->dummy_vram_offset >> 12));
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32, (u32)(gmc->dummy_vram_offset >> 44));
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_CNTL2);
+    MM_W(regMMMC_VM_AGP_BASE, 0);
+    MM_W(regMMMC_VM_AGP_BOT, (u32)(agp_start >> 24));
+    MM_W(regMMMC_VM_AGP_TOP, (u32)(agp_end >> 24));
+    MM_W(regMMMC_VM_SYSTEM_APERTURE_LOW_ADDR, (u32)(min(gmc->fb_start, agp_start) >> 18));
+    MM_W(regMMMC_VM_SYSTEM_APERTURE_HIGH_ADDR, (u32)(max(gmc->fb_end, agp_end) >> 18));
+    MM_W(regMMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB, (u32)(gmc->scratch_vram_offset >> 12));
+    MM_W(regMMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB, (u32)(gmc->scratch_vram_offset >> 44));
+    MM_W(regMMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32, (u32)(gmc->dummy_vram_offset >> 12));
+    MM_W(regMMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32, (u32)(gmc->dummy_vram_offset >> 44));
+    tmp = MM_R(regMMVM_L2_PROTECTION_FAULT_CNTL2);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_PROTECTION_FAULT_CNTL2, ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY, 1);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_CNTL2, tmp);
+    MM_W(regMMVM_L2_PROTECTION_FAULT_CNTL2, tmp);
     // init_tlb_regs
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_MX_L1_TLB_CNTL);
+    tmp = MM_R(regMMMC_VM_MX_L1_TLB_CNTL);
     tmp = REG_SET_FIELD(tmp, MMMC_VM_MX_L1_TLB_CNTL, ENABLE_L1_TLB, 1);
     tmp = REG_SET_FIELD(tmp, MMMC_VM_MX_L1_TLB_CNTL, SYSTEM_ACCESS_MODE, 3);
     tmp = REG_SET_FIELD(tmp, MMMC_VM_MX_L1_TLB_CNTL, ENABLE_ADVANCED_DRIVER_MODEL, 1);
     tmp = REG_SET_FIELD(tmp, MMMC_VM_MX_L1_TLB_CNTL, SYSTEM_APERTURE_UNMAPPED_ACCESS, 0);
     tmp = REG_SET_FIELD(tmp, MMMC_VM_MX_L1_TLB_CNTL, ECO_BITS, 0);
     tmp = REG_SET_FIELD(tmp, MMMC_VM_MX_L1_TLB_CNTL, MTYPE, 3);              // MTYPE_UC
-    WREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_MX_L1_TLB_CNTL, tmp);
+    MM_W(regMMMC_VM_MX_L1_TLB_CNTL, tmp);
     // init_cache_regs (no translate_further: bank select 9, big-K fragment 6)
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL);
+    tmp = MM_R(regMMVM_L2_CNTL);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL, ENABLE_L2_CACHE, 1);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL, ENABLE_L2_FRAGMENT_PROCESSING, 0);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL, ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY, 1);
@@ -346,47 +378,127 @@ void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL, PDE_FAULT_CLASSIFICATION, 0);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL, CONTEXT1_IDENTITY_ACCESS_MODE, 1);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL, IDENTITY_MODE_FRAGMENT_SIZE, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL, tmp);
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL2);
+    MM_W(regMMVM_L2_CNTL, tmp);
+    tmp = MM_R(regMMVM_L2_CNTL2);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL2, INVALIDATE_ALL_L1_TLBS, 1);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL2, INVALIDATE_L2_CACHE, 1);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL2, tmp);
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL3);
+    MM_W(regMMVM_L2_CNTL2, tmp);
+    tmp = MM_R(regMMVM_L2_CNTL3);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL3, BANK_SELECT, 9);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL3, L2_CACHE_BIGK_FRAGMENT_SIZE, 6);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL3, tmp);
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL4);
+    MM_W(regMMVM_L2_CNTL3, tmp);
+    tmp = MM_R(regMMVM_L2_CNTL4);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL4, VMC_TAP_PDE_REQUEST_PHYSICAL, 0);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL4, VMC_TAP_PTE_REQUEST_PHYSICAL, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL4, tmp);
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL5);
+    MM_W(regMMVM_L2_CNTL4, tmp);
+    tmp = MM_R(regMMVM_L2_CNTL5);
     tmp = REG_SET_FIELD(tmp, MMVM_L2_CNTL5, L2_CACHE_SMALLK_FRAGMENT_SIZE, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL5, tmp);
+    MM_W(regMMVM_L2_CNTL5, tmp);
     // enable_system_domain (VMID 0, single level)
-    tmp = RREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_CNTL);
+    tmp = MM_R(regMMVM_CONTEXT0_CNTL);
     tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT0_CNTL, ENABLE_CONTEXT, 1);
     tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT0_CNTL, PAGE_TABLE_DEPTH, 0);
     tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT0_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_CNTL, tmp);
+    MM_W(regMMVM_CONTEXT0_CNTL, tmp);
     // disable_identity_aperture
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32, 0xFFFFFFFF);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32, 0x0000000F);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32, 0);
-    WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32, 0);
+    MM_W(regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32, 0xFFFFFFFF);
+    MM_W(regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32, 0x0000000F);
+    MM_W(regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32, 0);
+    MM_W(regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32, 0);
+    MM_W(regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32, 0);
+    MM_W(regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32, 0);
+}
+
+// The TLB flush of the second memory hub and its user VM contexts. Ported from Darren's driver for the RX 7600
+// (darrenintr/RedNavi_navi33, RedNavi/gfx11.cpp, BSD-3-Clause), which follows Linux gmc_v11_0_flush_gpu_tlb and
+// mmhub_v3_0_setup_vm_pt_regs. rn_gart_flush flushes only the GC hub; the VCN reaches memory through the MMHUB,
+// so a page mapped into the GART after rn_mmhub_enable is not seen there until this runs.
+static int mmhubFlushVmid(struct rn_device *adev, u32 vmid) {
+    if (!adev || vmid > 15u) return -EINVAL;
+    if (gFlushLock) IOLockLock(gFlushLock);
+    int rc = -ETIMEDOUT;
+    bool sem = false;
+    for (int i = 0; i < 10000 && !sem; ++i) {
+        sem = MM_R(regMMVM_INVALIDATE_ENG17_SEM) & 1u;
+        if (!sem) udelay(1);
+    }
+    if (sem) {
+        u32 req = 0;
+        req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ, PER_VMID_INVALIDATE_REQ, 1u << vmid);
+        req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ, FLUSH_TYPE, 0u);
+        req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ, INVALIDATE_L2_PTES, 1u);
+        req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ, INVALIDATE_L2_PDE0, 1u);
+        req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ, INVALIDATE_L2_PDE1, 1u);
+        req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ, INVALIDATE_L2_PDE2, 1u);
+        req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG17_REQ, INVALIDATE_L1_PTES, 1u);
+        MM_W(regMMVM_INVALIDATE_ENG17_REQ, req);
+        for (int i = 0; i < 10000; ++i) {
+            if (MM_R(regMMVM_INVALIDATE_ENG17_ACK) & (1u << vmid)) { rc = 0; break; }
+            udelay(1);
+        }
+        MM_W(regMMVM_INVALIDATE_ENG17_SEM, 0u);
+        u32 priv = MM_R(regMMVM_L2_BANK_SELECT_RESERVED_CID2) | (1u << 25);
+        MM_W(regMMVM_L2_BANK_SELECT_RESERVED_CID2, priv);
+        (void)MM_R(regMMVM_L2_BANK_SELECT_RESERVED_CID2);
+    }
+    if (gFlushLock) IOLockUnlock(gFlushLock);
+    return rc;
+}
+
+void rn_mmhub_prepare_invalidation(struct rn_device *adev) {
+    MM_W(regMMVM_INVALIDATE_ENG17_ADDR_RANGE_LO32, 0xffffffffu);
+    MM_W(regMMVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, 0x1fu);
+}
+
+int rn_mmhub_flush(struct rn_device *adev, u32 vmid) { return mmhubFlushVmid(adev, vmid); }
+
+void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid) {
+    for (u32 vmid = firstVmid; vmid <= lastVmid; vmid++) {
+        const u32 c = vmid - 1, a = 2 * (vmid - 1);
+        u32 tmp = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_CNTL, c));
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, ENABLE_CONTEXT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_DEPTH, depth);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RANGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PDE0_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, VALID_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, READ_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_BLOCK_SIZE, 0);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_CNTL, c), tmp);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32, a), (u32)(startVa >> 12));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32, a), (u32)(startVa >> 44));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, a), (u32)(endVa >> 12));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32, a), (u32)(endVa >> 44));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), 0);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), 0);
+    }
+}
+
+void rn_mmhub_set_vm_base(struct rn_device *adev, u32 vmid, u64 pt_base) {
+    const u32 a = 2 * (vmid - 1);
+    rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(pt_base));
+    rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(pt_base));
+}
+
+void rn_mmhub_fault(struct rn_device *adev, u32 out[3]) {
+    out[0] = MM_R(regMMVM_L2_PROTECTION_FAULT_STATUS);
+    out[1] = MM_R(regMMVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    out[2] = MM_R(regMMVM_L2_PROTECTION_FAULT_ADDR_HI32);
 }
 
 // The registers rn_mmhub_enable changes, for a before/after look: context 0 control, TLB control, L2 control, page table base, start and end.
 void rn_mmhub_state(struct rn_device *adev, u32 out[8]) {
-    out[0] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_CNTL);
-    out[1] = RREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_MX_L1_TLB_CNTL);
-    out[2] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CNTL);
-    out[3] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32);
-    out[4] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32);
-    out[5] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32);
-    out[6] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_STATUS);
-    out[7] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    out[0] = MM_R(regMMVM_CONTEXT0_CNTL);
+    out[1] = MM_R(regMMMC_VM_MX_L1_TLB_CNTL);
+    out[2] = MM_R(regMMVM_L2_CNTL);
+    out[3] = MM_R(regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32);
+    out[4] = MM_R(regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32);
+    out[5] = MM_R(regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32);
+    out[6] = MM_R(regMMVM_L2_PROTECTION_FAULT_STATUS);
+    out[7] = MM_R(regMMVM_L2_PROTECTION_FAULT_ADDR_LO32);
 }
 
 void rn_sdma0_test(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 targetOff, struct rn_sdma_result *res) {

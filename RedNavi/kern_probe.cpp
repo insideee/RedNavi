@@ -8170,6 +8170,7 @@ void RedNaviProbe::sdmaTest() {
     ipBase(RN_HWID_THM, &gpu.reg_offset[RN_THM_HWIP][0][0]);
     for (uint32_t i = 0; i < 2; i++) ipBase(kRNHwIdOsssys, &gpu.reg_offset[RN_OSSSYS_HWIP][0][i], i);
     for (uint32_t i = 0; i < 5; i++) ipBase(kRNHwIdMmhub, &gpu.reg_offset[RN_MMHUB_HWIP][0][i], i);   // SET_HW_RESOURCES hands these to the MES
+    gpu.mmhub_reg_delta = (disc && rn_mmhub_is_302(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength())) ? -0x80 : 0;
     for (uint32_t i = 0; i < 6; i++) ipBase(kRNHwIdNbif, &gpu.reg_offset[RN_NBIO_HWIP][0][i], i);
     // After the features are enabled the SMU may be busy for a while with C2PMSG_90 at 0: wait for it (up to 10 s) and record how long.
     {
@@ -8257,21 +8258,18 @@ void RedNaviProbe::sdmaTest() {
     this->trace("sdma: gfxhub enable");
     rn_gfxhub_enable(&gpu, &gmc);
     this->trace("sdma: mmhub");
-    {   // Opt-in (rednavi_mmhub=1): mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does; before/after of its main registers go to "mmhub-gart".
-        uint32_t mm = 0;
-        if (PE_parse_boot_argn("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1) {
-            if (disc && rn_mmhub_is_302(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength())) {
-                IOLog("RedNavi: skipping rednavi_mmhub=1 on MMHUB 3.0.2 (mmhub_regs.h uses 3.0.0 offsets)\n");
-                setProperty("mmhub-skip", "MMHUB 3.0.2 offsets not wired");
-            } else {
-                uint32_t before[8], after[8], all[16];
-                rn_mmhub_state(&gpu, before);
-                rn_mmhub_enable(&gpu, &gmc);
-                rn_mmhub_state(&gpu, after);
-                for (int i = 0; i < 8; i++) { all[i] = before[i]; all[8 + i] = after[i]; }
-                static const char *mn[16] = {"b_ctx0", "b_tlb", "b_l2", "b_ptb", "b_start", "b_end", "b_fault", "b_faddr", "a_ctx0", "a_tlb", "a_l2", "a_ptb", "a_start", "a_end", "a_fault", "a_faddr"};
-                rnPublish(this, "mmhub-gart", mn, all, 16);
-            }
+    {   // mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does (opt-in via rednavi_mmhub=1, or automatically when rednavi_vcn > 0 since VCN reaches memory through MMHUB).
+        uint32_t mm = 0, vcnArg = 0;
+        const bool wantMm = (PE_parse_boot_argn("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1)
+                         || (PE_parse_boot_argn("rednavi_vcn", &vcnArg, sizeof(vcnArg)) && vcnArg > 0);
+        if (wantMm) {
+            uint32_t before[8], after[8], all[16];
+            rn_mmhub_state(&gpu, before);
+            rn_mmhub_enable(&gpu, &gmc);
+            rn_mmhub_state(&gpu, after);
+            for (int i = 0; i < 8; i++) { all[i] = before[i]; all[8 + i] = after[i]; }
+            static const char *mn[16] = {"b_ctx0", "b_tlb", "b_l2", "b_ptb", "b_start", "b_end", "b_fault", "b_faddr", "a_ctx0", "a_tlb", "a_l2", "a_ptb", "a_start", "a_end", "a_fault", "a_faddr"};
+            rnPublish(this, "mmhub-gart", mn, all, 16);
         }
     }
     gmcLive = gmc;
