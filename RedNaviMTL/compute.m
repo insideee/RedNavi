@@ -2235,24 +2235,20 @@ static NSString *rn_run_blit(RNBlit *b) {
         }
         if (b->so.z || b->dorg.z || b->sz.depth > 1 || b->so.x + b->sz.width > s2->w || b->so.y + b->sz.height > rn_tex_rows(s2) || b->dorg.x + b->sz.width > d2->w || b->dorg.y + b->sz.height > rn_tex_rows(d2))
             return @"blit: the region is outside a texture";
-        {   // A CoreDisplay scanout surface lives on the card (direct scanout renders into its VRAM copy): a copy into it, or out of it into a surface the CPU reads, is done there. A memmove on the
-            // host copy would leave the picture the card draws on unchanged, and the pixels the blit meant to carry over stay as they were.
+        {   // Keep all 2D texture-to-texture blits (plain, cardcopy, zeroCopy IOSurface, displayScan, client-storage srcRaw/srcBuf, and views) on the GPU inside the open batch.
             RedNaviMTLTexture *sr = s2->parent ? s2->parent : s2, *dr = d2->parent ? d2->parent : d2;
-            if ((dr->displayScan || sr->displayScan) && s2->pf == d2->pf) {
-                rn_vk *vk = rn_vk_shared();
-                const BOOL sDirect = sr->displayScan && sr->surf && rn_scanout_image(vk, (uint32_t)IOSurfaceGetID(sr->surf), sr->w, sr->h) != NULL;
-                const BOOL dDirect = dr->displayScan && dr->surf && rn_scanout_image(vk, (uint32_t)IOSurfaceGetID(dr->surf), dr->w, dr->h) != NULL;
-                rn_vk_image *si = sDirect ? rn_display_vram_get(vk, sr, YES) : sr->img;
-                rn_vk_image *di = dDirect ? rn_display_vram_get(vk, dr, YES) : (dr->zeroCopy ? dr->img : NULL);
-                if (si && di && (dDirect || dr->zeroCopy)) {
-                    const int rc = rn_vk_image_copy_region(vk, si, di, (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->sz.width, (uint32_t)b->sz.height);
-                    static unsigned said; if (said++ < 12) rn_log("blit between display surfaces on the card: %lux%lu from (%lu,%lu) to (%lu,%lu), result %d", (unsigned long)b->sz.width, (unsigned long)b->sz.height, (unsigned long)b->so.x, (unsigned long)b->so.y, (unsigned long)b->dorg.x, (unsigned long)b->dorg.y, rc);
-                    if (rc == 0) return nil;
+            if (bvk && !sr->dep && !dr->dep && !dr->srcBuf && !dr->srcRaw) {
+                const BOOL sDirect = sr->displayScan && sr->surf && rn_scanout_image(bvk, (uint32_t)IOSurfaceGetID(sr->surf), sr->w, sr->h) != NULL;
+                const BOOL dDirect = dr->displayScan && dr->surf && rn_scanout_image(bvk, (uint32_t)IOSurfaceGetID(dr->surf), dr->w, dr->h) != NULL;
+                rn_vk_image *spv = rn_display_vram_peek((__bridge void *)s2);
+                rn_vk_image *si = sDirect ? rn_display_vram_get(bvk, sr, YES) : (spv ? spv : s2->img);
+                rn_vk_image *di = dDirect ? rn_display_vram_get(bvk, dr, YES) : d2->img;
+                if (si && di) {
+                    if (!rn_vk_batch_image_region(bvk, si, di, (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->sz.width, (uint32_t)b->sz.height)) return nil;
+                    if ((sDirect || dDirect) && !rn_vk_image_copy_region(bvk, si, di, (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->sz.width, (uint32_t)b->sz.height)) return nil;
                 }
             }
         }
-        if (s2->pf == d2->pf && (rn_plain_image(s2) || rn_card_surface_image(s2)) && (rn_plain_image(d2) || rn_card_surface_image(d2)) && !rn_display_vram_peek((__bridge void *)s2) &&
-            !rn_vk_batch_image_region(bvk, s2->img, d2->img, (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->sz.width, (uint32_t)b->sz.height)) return nil;
         rn_vk_image *scard = rn_display_vram_peek((__bridge void *)s2);
         const uint8_t *sp = rn_vk_image_staging(scard ? scard : s2->img);
         uint8_t *dp = rn_vk_image_staging(d2->img);

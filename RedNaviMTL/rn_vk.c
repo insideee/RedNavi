@@ -2175,15 +2175,19 @@ static int image_buffer_fits(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint
     if (!cbatch_on()) return 0;
     return image_buffer_fits_any(vk, im, buf, off, bpr, x, y, w, h);
 }
+static int image_buffer_fits_level0(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!vk || !im || !buf) return 0;
+    if (im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || !im->texel) return 0;
+    return w && h && x + w <= im->w && y + h <= im->h && !(off % 4) && !(off % im->texel) && !(bpr % im->texel) && bpr >= (size_t)w * im->texel && off + bpr * (h - 1) + (size_t)w * im->texel <= buf->size;
+}
 static int image_buffer_fits_any(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (!vk || !im || !buf) return 0;
     {   // RN_IBF_LOG: why a texture over a buffer takes the host path
         static int lg = -1; static int said; if (lg < 0) lg = getenv("RN_IBF_LOG") != NULL;
-        const int ok = !(im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || im->levels > 1 || !im->texel) && w && h && x + w <= im->w && y + h <= im->h && !(off % 4) && !(off % im->texel) && !(bpr % im->texel) && bpr >= (size_t)w * im->texel && off + bpr * (h - 1) + (size_t)w * im->texel <= buf->size;
+        const int ok = im->levels <= 1 && image_buffer_fits_level0(vk, im, buf, off, bpr, x, y, w, h);
         if (lg && !ok && said++ < 200) fprintf(stderr, "rnibf %ux%u texel %u base %d hostmem %d ms %d array %d d %u levels %u stage %d off %llu bpr %zu bufsize %zu rect %u,%u %ux%u\n", im->w, im->h, im->texel, im->base != NULL, im->hostmem, RN_IMG_MS(im) ? 1 : 0, im->array, im->d, im->levels, im->stage != NULL, (unsigned long long)off, bpr, buf->size, x, y, w, h);
     }
-    if (im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || im->levels > 1 || !im->texel) return 0;
-    return w && h && x + w <= im->w && y + h <= im->h && !(off % 4) && !(off % im->texel) && !(bpr % im->texel) && bpr >= (size_t)w * im->texel && off + bpr * (h - 1) + (size_t)w * im->texel <= buf->size;
+    return im->levels <= 1 && image_buffer_fits_level0(vk, im, buf, off, bpr, x, y, w, h);
 }
 // A new image that will be filled from a buffer by the card before every use: its zeroed host copy need not be uploaded. Returns 0 when the card path will take the whole image,
 // else nonzero and the caller fills the host copy as before. The image must not be known to any other thread yet.
@@ -2224,7 +2228,7 @@ static rn_vk_buffer *bounce_for(rn_vk *vk, const rn_vk_image *im, size_t bpr, ui
     if (offOut) *offOut = 0;
     if (reusedOut) *reusedOut = 0;
     // Allow video row padding (e.g. 4K 10-bit x420 has row=7680, bpr=8000 -> bpr-row=320) up to 4096 bytes.
-    if (x || bpr < row || bpr - row >= 4096 || bytes < (256u << 10) || bytes > (64u << 20) || rn_switch(&g_sw_nobounce, "/Users/Shared/rednavi-nobounce")) return NULL;
+    if (bpr < row || bpr - row >= 4096 || bytes < (256u << 10) || bytes > (64u << 20) || rn_switch(&g_sw_nobounce, "/Users/Shared/rednavi-nobounce")) return NULL;
     const size_t aligned = (vk->bounceOff + 255u) & ~(size_t)255u;
     const size_t need = aligned + bytes;
     if (need <= (64u << 20) && need > vk->bounceWant) vk->bounceWant = need;   // grow up to 64 MB so multi-plane frames (Y+UV = 26 MB) get disjoint offsets on the next batch
@@ -2244,7 +2248,7 @@ static rn_vk_buffer *bounce_for(rn_vk *vk, const rn_vk_image *im, size_t bpr, ui
     return vk->bounce;
 }
 int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image) {
-    if (!image_buffer_fits_any(vk, im, buf, off, bpr, x, y, w, h)) return 1;
+    if (!image_buffer_fits_level0(vk, im, buf, off, bpr, x, y, w, h)) return 1;
     batch_lock();
     size_t viaOff = 0; int viaReused = 0;
     rn_vk_buffer *via = bounce_for(vk, im, bpr, x, w, h, &viaOff, &viaReused);
@@ -2340,9 +2344,41 @@ int rn_vk_batch_buffer_fill(rn_vk *vk, rn_vk_buffer *dst, uint64_t off, uint64_t
     const buf_op op = {.fill = 1, .dst = dst, .doff = off, .size = size, .value = value};
     return batch_buf_op(vk, &op);
 }
+static rn_vk_buffer *host_image_buffer(rn_vk *vk, rn_vk_image *im);
+static int copy_region_compat(const rn_vk_image *src, const rn_vk_image *dst) {
+    if (src->fmt == dst->fmt) return 1;
+    if (src->texel != dst->texel || !src->texel) return 0;
+    const VkFormat a = src->fmt, b = dst->fmt;
+    if ((a == VK_FORMAT_B8G8R8A8_UNORM && b == VK_FORMAT_B8G8R8A8_SRGB) || (a == VK_FORMAT_B8G8R8A8_SRGB && b == VK_FORMAT_B8G8R8A8_UNORM)) return 1;
+    if ((a == VK_FORMAT_R8G8B8A8_UNORM && b == VK_FORMAT_R8G8B8A8_SRGB) || (a == VK_FORMAT_R8G8B8A8_SRGB && b == VK_FORMAT_R8G8B8A8_UNORM)) return 1;
+    if ((a == VK_FORMAT_R8_UNORM && b == VK_FORMAT_R8_SRGB) || (a == VK_FORMAT_R8_SRGB && b == VK_FORMAT_R8_UNORM)) return 1;
+    if ((a == VK_FORMAT_R8G8_UNORM && b == VK_FORMAT_R8G8_SRGB) || (a == VK_FORMAT_R8G8_SRGB && b == VK_FORMAT_R8G8_UNORM)) return 1;
+    return src->color && dst->color;
+}
 // A rectangle between two images inside the open batch; nonzero: no open batch (the caller takes the host path).
 int rn_vk_batch_image_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
-    if (!vk || !src || !dst || src == dst || src->base || dst->base || src->hostmem || dst->hostmem || src->array || dst->array || src->d > 1 || dst->d > 1) return 1;
+    if (!vk || !src || !dst || src->array || dst->array || src->d > 1 || dst->d > 1) return 1;
+    rn_vk_image *sroot = src->base ? src->base : src, *droot = dst->base ? dst->base : dst;
+    if ((sroot == droot && src->blevel == dst->blevel && src->bslice == dst->bslice) || RN_IMG_MS(sroot) || RN_IMG_MS(droot) || !copy_region_compat(src, dst)) return 1;
+    if (sx + w > src->w || sy + h > src->h || dx + w > dst->w || dy + h > dst->h) return 1;
+    if (sroot->hostmem != droot->hostmem) {
+        if (src->blevel || dst->blevel || src->bslice || dst->bslice) return 1;
+        rn_vk_image *host = sroot->hostmem ? sroot : droot, *card = sroot->hostmem ? droot : sroot;
+        const uint32_t hx = sroot->hostmem ? sx : dx, hy = sroot->hostmem ? sy : dy;
+        const uint32_t cx = sroot->hostmem ? dx : sx, cy = sroot->hostmem ? dy : sy;
+        const uint64_t off = (uint64_t)hy * host->hostpitch + (uint64_t)hx * host->texel;
+        batch_lock();
+        if (vk->bopen <= 0) { batch_unlock(); return 1; }
+        rn_vk_buffer *hb = host_image_buffer(vk, host);
+        if (!hb || !image_buffer_fits_level0(vk, card, hb, off, host->hostpitch, cx, cy, w, h)) { batch_unlock(); return 1; }
+        if (sroot->hostmem && cx == 0 && cy == 0 && w == card->w && h == card->h && card->d <= 1 && !card->array && (card->levels <= 1 || (!card->initialized && card->unzeroed))) {
+            card->dirty = 0; __atomic_store_n(&card->unzeroed, 0, __ATOMIC_RELEASE);
+        }
+        batch_hold(vk, host);
+        batch_unlock();
+        return rn_vk_batch_host_copy(vk, card, hb, off, host->hostpitch, cx, cy, w, h, sroot->hostmem);
+    }
+    if (sroot->hostmem && droot->hostmem) return 1;
     batch_lock();
     int rc = 1;
     if (vk->bopen > 0 && batch_cb(vk)) { g_readback_vk = vk; rc = rn_vk_image_copy_region(vk, src, dst, sx, sy, dx, dy, w, h); }
@@ -3776,26 +3812,34 @@ int rn_vk_batch_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
 }
 
 static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
-    rn_vk_image *both[2] = {src, dst};
+    rn_vk_image *sroot = src->base ? src->base : src, *droot = dst->base ? dst->base : dst;
+    if (dx == 0 && dy == 0 && w == droot->w && h == droot->h && droot->d <= 1 && !droot->array && !droot->hostmem && (droot->levels <= 1 || (!droot->initialized && droot->unzeroed))) {
+        droot->dirty = 0; __atomic_store_n(&droot->unzeroed, 0, __ATOMIC_RELEASE);
+    }
+    rn_vk_image *both[2] = {sroot, droot};
     images_in(vk, cb, both, 2);
     VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
                               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
-    VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, src->blevel, 0, 1}, .srcOffset = {(int32_t)sx, (int32_t)sy, 0}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dst->blevel, 0, 1}, .dstOffset = {(int32_t)dx, (int32_t)dy, 0}, .extent = {w, h, 1}};
-    vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-    images_mark_gpu(&dst, 1);
-    VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
+    VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, src->blevel, src->bslice, 1}, .srcOffset = {(int32_t)sx, (int32_t)sy, 0}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dst->blevel, dst->bslice, 1}, .dstOffset = {(int32_t)dx, (int32_t)dy, 0}, .extent = {w, h, 1}};
+    vk->CmdCopyImage(cb, sroot->img, VK_IMAGE_LAYOUT_GENERAL, droot->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+    images_mark_gpu(&droot, 1);
+    const VkAccessFlags dstAcc = droot->hostmem ? (VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    const VkPipelineStageFlags dstStage = droot->hostmem ? (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT) : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = dstAcc};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, 0, 1, &done_, 0, NULL, 0, NULL);
 }
-// A rectangle of one image into another of the same format on the card (a blit between surfaces): both stay in GENERAL layout. Inside an open batch it is recorded there; otherwise it is submitted and waited for. 0 on success.
+// A rectangle of one image into another of a size-compatible format on the card (a blit between surfaces): both stay in GENERAL layout. Inside an open batch it is recorded there; otherwise it is submitted and waited for. 0 on success.
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
-    if (!src || !dst || src->fmt != dst->fmt || RN_IMG_MS(src) || RN_IMG_MS(dst) || sx + w > src->w || sy + h > src->h || dx + w > dst->w || dy + h > dst->h) return 6;
+    if (!src || !dst) return 6;
+    rn_vk_image *sroot = src->base ? src->base : src, *droot = dst->base ? dst->base : dst;
+    if ((sroot == droot && src->blevel == dst->blevel && src->bslice == dst->bslice) || !copy_region_compat(src, dst) || RN_IMG_MS(sroot) || RN_IMG_MS(droot) || sx + w > src->w || sy + h > src->h || dx + w > dst->w || dy + h > dst->h) return 6;
     batch_lock();
     if (vk->bopen > 0) {                         // a batch is open: the copy is recorded after its passes and runs in the same submit, in order
         VkCommandBuffer bcb = batch_cb(vk);
         if (bcb) {
             record_copy_region(vk, bcb, src, dst, sx, sy, dx, dy, w, h);
-            batch_hold(vk, src); batch_hold(vk, dst);
+            batch_hold(vk, sroot); batch_hold(vk, droot);
             batch_unlock();
             return 0;
         }
