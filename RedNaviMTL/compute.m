@@ -3785,7 +3785,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 // Not unbounded: the first try let WindowServer run ahead of the card until the animation played in slow motion (the display showed frames that were many frames old). Before each flush
 // the one from two flushes back has to be complete, so at most two are in flight (the one being drawn and the one being recorded).
 - (void)rn_asyncFlush {
-    static NSLock *lk; static __strong RedNaviMTLCommandBuffer *ring[2]; static unsigned n; static dispatch_once_t once;
+    static NSLock *lk; static __strong RedNaviMTLCommandBuffer *ring[4]; static unsigned n; static dispatch_once_t once;
     dispatch_once(&once, ^{ lk = [NSLock new]; });
     // A buffer that draws into an IOSurface another process reads (the capture of a window for the Dock's minimized preview, a Mission Control thumbnail) must have run when the call returns:
     // WindowServer answers the client right after the flush. Only the display's own surfaces may be left to run behind the caller.
@@ -3793,7 +3793,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) { if (written && t && t->surf && !t->displayScan) foreign = YES; }];
     if (foreign) { [self commitAsync:YES]; return; }
     RedNaviMTLCommandBuffer *old;
-    [lk lock]; old = ring[n & 1]; ring[n & 1] = self; n++; [lk unlock];
+    [lk lock]; old = ring[n & 3]; ring[n & 3] = self; n++; [lk unlock];
     [self commitAsync:NO];
     if (old && old != self) [old waitUntilCompleted];
 }
@@ -4108,7 +4108,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 // A buffer that waits for an event runs on the caller's thread after the queue is drained: the signal may come from a buffer committed later by another thread, and the queue must not block on it.
 - (void)commitAsync:(BOOL)wait {
     static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.commit", getenv("RN_COMMIT_QOS") ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0) : DISPATCH_QUEUE_SERIAL); dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL); });
+    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.commit", getenv("RN_NO_COMMIT_QOS") ? DISPATCH_QUEUE_SERIAL : dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL); });
     if (st >= MTLCommandBufferStatusCommitted) return;
     commitT = rn_media_time();      // RN_SPAN_EACH: how long the body waited on the queue
     const BOOL onQueue = dispatch_get_specific(g_commit_key) == g_commit_key;
