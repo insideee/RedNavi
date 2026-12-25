@@ -933,7 +933,9 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     uint32_t preCardSeed = 0; BOOL preCardValid = NO, preZeroCopy = NO;
     static int noZeroCopy = -1;
     if (noZeroCopy < 0) noZeroCopy = (getenv("RN_METAL_NO_ZEROCOPY") != NULL || access("/Users/Shared/rednavi-nozerocopy", F_OK) == 0) ? 1 : 0;
-    if (!noZeroCopy && desc.textureType == MTLTextureType2D && desc.mipmapLevelCount <= 1 && desc.width == sw && desc.height == sh && ztexel == sb && zvk && zf) {
+    const MTLTextureSwizzleChannels dsSwz = desc.swizzle;
+    const BOOL idSwz = (dsSwz.red == MTLTextureSwizzleRed && dsSwz.green == MTLTextureSwizzleGreen && dsSwz.blue == MTLTextureSwizzleBlue && dsSwz.alpha == MTLTextureSwizzleAlpha);
+    if (!noZeroCopy && idSwz && desc.textureType == MTLTextureType2D && desc.mipmapLevelCount <= 1 && desc.width == sw && desc.height == sh && ztexel == sb && zvk && zf) {
         uint8_t *sbase = IOSurfaceGetBaseAddress(io), *zbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, plane) : sbase;
         const size_t zpitch = planes ? IOSurfaceGetBytesPerRowOfPlane(io, plane) : IOSurfaceGetBytesPerRow(io);
         const size_t zbytes = zbase && sbase && zbase >= sbase ? IOSurfaceGetAllocSize(io) - (size_t)(zbase - sbase) : 0;
@@ -2101,6 +2103,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 @implementation RNBlit
 @end
 
+static rn_vk_image *rn_scanout_image(rn_vk *vk, uint32_t surfId, size_t w, size_t h);
 static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL create);
 // A texture whose pixels are only its own image (and the host copy of it): not over a buffer or caller memory, not a view, not a surface or a depth texture.
 // A surface texture whose pixels live in its image on the card and are copied to and from the surface around the command buffer (rn_shadow_load, rn_shadow_store): the card can copy between
@@ -2186,11 +2189,11 @@ static NSString *rn_run_blit(RNBlit *b) {
             RedNaviMTLTexture *sr = s2->parent ? s2->parent : s2, *dr = d2->parent ? d2->parent : d2;
             if ((dr->displayScan || sr->displayScan) && s2->pf == d2->pf) {
                 rn_vk *vk = rn_vk_shared();
-                rn_vk_image *si = sr->displayScan ? rn_display_vram_get(vk, sr, NO) : NULL, *di = dr->displayScan ? rn_display_vram_get(vk, dr, YES) : NULL;
-                if (!si && sr->displayScan) si = rn_display_vram_get(vk, sr, YES);
-                if (!si) si = sr->img;
-                if (!di && (dr->zeroCopy)) di = dr->img;
-                if (si && di && (dr->displayScan || dr->zeroCopy)) {
+                const BOOL sDirect = sr->displayScan && sr->surf && rn_scanout_image(vk, (uint32_t)IOSurfaceGetID(sr->surf), sr->w, sr->h) != NULL;
+                const BOOL dDirect = dr->displayScan && dr->surf && rn_scanout_image(vk, (uint32_t)IOSurfaceGetID(dr->surf), dr->w, dr->h) != NULL;
+                rn_vk_image *si = sDirect ? rn_display_vram_get(vk, sr, YES) : sr->img;
+                rn_vk_image *di = dDirect ? rn_display_vram_get(vk, dr, YES) : (dr->zeroCopy ? dr->img : NULL);
+                if (si && di && (dDirect || dr->zeroCopy)) {
                     const int rc = rn_vk_image_copy_region(vk, si, di, (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->sz.width, (uint32_t)b->sz.height);
                     static unsigned said; if (said++ < 12) rn_log("blit between display surfaces on the card: %lux%lu from (%lu,%lu) to (%lu,%lu), result %d", (unsigned long)b->sz.width, (unsigned long)b->sz.height, (unsigned long)b->so.x, (unsigned long)b->so.y, (unsigned long)b->dorg.x, (unsigned long)b->dorg.y, rc);
                     if (rc == 0) return nil;
@@ -3119,23 +3122,36 @@ static RNScanSet *rn_scan_set(rn_vk *vk, uint32_t surfId, size_t w, size_t h) {
         if (!scan || !info) rn_log("direct scanout: rn_bridge_scanout not found in the Vulkan driver");
     });
     if (!scan || !info || !fmt) return NULL;
-    const int knownHead = surfId ? rn_query_surf_head(vk, surfId) : -1;
+    static bool p1Have; static uint32_t p1W, p1H; static uint64_t p1NegTs; static mach_timebase_info_data_t p1Tb;
     pthread_mutex_lock(&mu);
     RNScanSet *r = NULL;
     uint32_t bw0 = 0, bh0 = 0, bp0 = 0, n0 = 0;
     const bool have0 = (info(&bw0, &bh0, &bp0, &n0) == 0 && bp0 >= bw0 * 4 && bw0 && bh0);
     const bool match0 = have0 && bw0 == w && bh0 == h;
     uint32_t bw1 = 0, bh1 = 0, bp1 = 0; void *cpu1 = NULL; size_t len1 = 0;
-    bool match1 = (cur1 && cur1->w == w && cur1->h == h);
-    if (!match1 && (knownHead == 1 || knownHead < 0)) {
-        if (scan(3, &bw1, &bh1, &bp1, &cpu1, &len1) == 0 && cpu1 && bw1 == w && bh1 == h && bp1 >= bw1 * 4)
-            match1 = true;
+    bool match1 = (cur1 && cur1->w == w && cur1->h == h) || (p1Have && p1W == w && p1H == h);
+    if (!cur1 && !p1Have) {
+        if (!p1Tb.denom) mach_timebase_info(&p1Tb);
+        const uint64_t now = mach_absolute_time();
+        if (!p1NegTs || (now - p1NegTs) * p1Tb.numer / p1Tb.denom >= 500000000ull) {
+            if (scan(3, &bw1, &bh1, &bp1, &cpu1, &len1) == 0 && cpu1 && bw1 && bh1 && bp1 >= bw1 * 4) {
+                p1Have = true; p1W = bw1; p1H = bh1;
+                if (bw1 == w && bh1 == h) match1 = true;
+            } else {
+                p1NegTs = now;
+            }
+        }
     }
     int targetHead = -1;
-    if (knownHead == 0) targetHead = match0 ? 0 : -1;
-    else if (knownHead == 1) targetHead = match1 ? 1 : -1;
-    else if (match0 && !match1) targetHead = 0;
+    if (match0 && !match1) targetHead = 0;
     else if (match1 && !match0) targetHead = 1;
+    else if (match0 && match1) {
+        // Both heads share identical (w, h): disambiguate via kernel surfHead table without holding mu across g_stage_mu.
+        pthread_mutex_unlock(&mu);
+        const int knownHead = surfId ? rn_query_surf_head(vk, surfId) : -1;
+        pthread_mutex_lock(&mu);
+        targetHead = (knownHead == 0 || knownHead == 1) ? knownHead : -1;
+    }
     // If both heads share identical (w, h) and this IOSurfaceID has not yet been presented by RedNaviAccel2,
     // skip direct scanout for this single first frame so performTransaction records surfId -> head; frame 2+ hits knownHead.
 
@@ -3281,24 +3297,38 @@ static void rn_last_shown_set(unsigned head, rn_vk_image *img, size_t w, size_t 
 static void rn_last_shown_drop(rn_vk_image *img) {
     for (int i = 0; i < 2; i++) if (g_last_shown[i] == img) { g_last_shown[i] = NULL; g_last_w[i] = 0; g_last_h[i] = 0; }
 }
+static void rn_defer_drop(rn_vk_image *img);
+static int rn_vram_fmt_family(int f) {
+    if (f == RN_VK_BGRA8_SRGB) return RN_VK_BGRA8;
+    if (f == RN_VK_RGBA8_SRGB) return RN_VK_RGBA8;
+    return f;
+}
 static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL create) {
     static NSMutableDictionary<NSNumber *, NSValue *> *cache; static NSMutableArray<NSNumber *> *order;
     if (!rt->surf) return NULL;
     const uint32_t sid = (uint32_t)IOSurfaceGetID(rt->surf);
     RNScanSet *ss = rn_scan_set(vk, sid, rt->w, rt->h);
-    const unsigned head = (ss && ss->head < 2) ? ss->head : 0;
+    if (!ss) return NULL;
+    const unsigned head = ss->head < 2 ? ss->head : 0;
+    const int wantFmt = rn_vk_format_of(rt->pf);
+    if (!wantFmt) return NULL;
     @synchronized ([RedNaviMTLTexture class]) {
         if (!cache) { cache = [NSMutableDictionary new]; order = [NSMutableArray new]; }
         NSNumber *key = @(((unsigned long long)sid << 32) | ((unsigned long long)(head & 3u) << 30) | ((rt->w & 0x7FFF) << 15) | (rt->h & 0x7FFF));
         NSValue *v = cache[key];
         if (v) {        // least recently used goes first: the ring surfaces in use stay at the end, and the copy dropped for a new surface is one nothing has touched for longest
-            if (order.lastObject != key && ![order.lastObject isEqual:key]) { [order removeObject:key]; [order addObject:key]; }
-            return (rn_vk_image *)v.pointerValue;
+            rn_vk_image *old = (rn_vk_image *)v.pointerValue;
+            if (rn_vram_fmt_family(rn_vk_image_rnfmt(old)) == rn_vram_fmt_family(wantFmt)) {
+                if (order.lastObject != key && ![order.lastObject isEqual:key]) { [order removeObject:key]; [order addObject:key]; }
+                return old;
+            }
+            rn_defer_drop(old); rn_last_shown_drop(old); rn_vram_views_drop(vk, old); rn_vk_image_destroy(vk, old);
+            [cache removeObjectForKey:key]; [order removeObject:key];
         }
         if (!create) return NULL;
-        rn_vk_image *img = rn_vk_image_create(vk, rn_vk_format_of(rt->pf), (uint32_t)rt->w, (uint32_t)rt->h);
+        rn_vk_image *img = rn_vk_image_create(vk, wantFmt, (uint32_t)rt->w, (uint32_t)rt->h);
         if (!img) return NULL;
-        if (order.count >= 16) { rn_last_shown_drop((rn_vk_image *)cache[order[0]].pointerValue); rn_vram_views_drop(vk, (rn_vk_image *)cache[order[0]].pointerValue); rn_vk_image_destroy(vk, (rn_vk_image *)cache[order[0]].pointerValue); [cache removeObjectForKey:order[0]]; [order removeObjectAtIndex:0]; }
+        if (order.count >= 16) { rn_vk_image *ev = (rn_vk_image *)cache[order[0]].pointerValue; rn_defer_drop(ev); rn_last_shown_drop(ev); rn_vram_views_drop(vk, ev); rn_vk_image_destroy(vk, ev); [cache removeObjectForKey:order[0]]; [order removeObjectAtIndex:0]; }
         cache[key] = [NSValue valueWithPointer:img]; [order addObject:key];
         // A new ring surface starts with whatever the card's memory held, and CoreDisplay draws only what changed into it: the picture on the screen is its best starting point.
         rn_vk_image *last = rn_last_shown_get(head, rt->w, rt->h);
@@ -3324,8 +3354,11 @@ static rn_vk_image *rn_display_vram_peek(void *tp) {
     // With direct scanout a scanout surface's pixels are only ever on the card: its own image is never drawn into. A surface whose copy is not there (never drawn yet, or dropped
     // from the cache) is given one, filled from the picture on the screen; the texture's own image would be read as old pixels in exactly the rectangles a frame carries over.
     const uint32_t sid = rt->surf ? (uint32_t)IOSurfaceGetID(rt->surf) : 0u;
-    rn_vk_image *vr = rn_display_vram_get(vk, rt, rn_scanout_image(vk, sid, rt->w, rt->h) != NULL);
-    if (!vr || t->pf == rt->pf) return vr;
+    if (!rn_scanout_image(vk, sid, rt->w, rt->h)) return NULL;
+    rn_vk_image *vr = rn_display_vram_get(vk, rt, YES);
+    if (!vr) return NULL;
+    const int tf = rn_vk_format_of(t->pf);
+    if (!tf || rn_vk_image_rnfmt(vr) == tf) return vr;
     if (t->texel != rt->texel || t->swz.red != MTLTextureSwizzleRed || t->swz.green != MTLTextureSwizzleGreen || t->swz.blue != MTLTextureSwizzleBlue || t->swz.alpha != MTLTextureSwizzleAlpha) return NULL;
     @synchronized ([RedNaviMTLTexture class]) { return rn_vram_as(vk, vr, t->pf); }
 }
@@ -3375,6 +3408,12 @@ static int rn_defer_on(void) { static int v = -1; if (v < 0) v = access("/Users/
 static os_unfair_lock g_defer_lock = OS_UNFAIR_LOCK_INIT;
 typedef struct { rn_vk_image *src; uint32_t surfId; size_t w, h; uint64_t gen, lastSwitch; } RNDeferSlot;
 static RNDeferSlot g_defer[2];
+static void rn_defer_drop(rn_vk_image *img) {
+    if (!img) return;
+    os_unfair_lock_lock(&g_defer_lock);
+    for (unsigned i = 0; i < 2; i++) if (g_defer[i].src == img) { g_defer[i].src = NULL; ++g_defer[i].gen; }
+    os_unfair_lock_unlock(&g_defer_lock);
+}
 static void rn_defer_copy(rn_vk_image *src, uint32_t surfId, size_t w, size_t h) {
     rn_vk *vk = rn_vk_shared();
     rn_vk_image *scan = rn_scanout_image(vk, surfId, w, h);
@@ -3780,7 +3819,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (rt->displayScan && rp->tex[i]->texel == rt->texel && rn_scanout_image(vk, rtid, rt->w, rt->h)) {
             rn_vk_image *rootVr = rn_display_vram(vk, rt);
             rn_vk_image *vr = rootVr;
-            if (vr && rp->tex[i]->pf != rt->pf) { @synchronized ([RedNaviMTLTexture class]) { vr = rn_vram_as(vk, vr, rp->tex[i]->pf); } }
+            if (vr && rn_vk_image_rnfmt(vr) != rn_vk_format_of(rp->tex[i]->pf)) { @synchronized ([RedNaviMTLTexture class]) { vr = rn_vram_as(vk, vr, rp->tex[i]->pf); } }
             if (vr) { tg[i].image = vr; direct = YES; if (i == 0) directRoot = rootVr; }
         } }
     {   // /Users/Shared/rednavi-probe-pass: every 50th pass into a surface of 1 M pixels or more (at most 80 lines): what the target is, to see where a frame goes that does not reach the scanout
