@@ -2839,7 +2839,7 @@ bool RedNaviProbe::inheritGopPipe() {
     gopFbWidth = s.viewportWidth;
     gopFbHeight = s.viewportHeight;
     {
-        uint32_t flipArg = 0u;
+        uint32_t flipArg = 1u;
         PE_parse_boot_argn("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
         const uint64_t flipStride = (bytes + 0xFFFFFull) & ~0xFFFFFull;
         dcn321FlipEnabled = (flipArg != 0u && rn_dcn_is_321(asic) && !scaled && s.pitchPixels == s.hActive &&
@@ -5924,14 +5924,22 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id) {
         if (stagedQuarantine) return kIOReturnSuccess;
     }
     const uint32_t hz = selMode.refresh_hz ? selMode.refresh_hz : 60;
-    const uint32_t budgetMs = (1250 + hz - 1) / hz;     // 1.25 refresh periods, rounded up (21 ms at 60 Hz)
+    const uint64_t budgetNs = (1250000000ull + hz - 1) / hz;   // 1.25 refresh periods (~8.68 ms at 144 Hz, ~20.8 ms at 60 Hz)
+    const uint64_t startNs = rn_now_ns();
+    const uint64_t deadline = startNs + budgetNs;
     bool timedOut = true;
-    for (uint32_t ms = 0; ms < budgetMs; ms++) {        // the previous flip (frontSurface is the last surface flipped to); sleeps, does not spin
+    for (;;) {
         IOLockLock(modeLock);
         const uint32_t prev = frontSurface;
         IOLockUnlock(modeLock);
         if (flipLatched(prev)) { timedOut = false; break; }
-        IOSleep(1);
+        const uint64_t now = rn_now_ns();
+        if (now >= deadline) break;
+        const uint64_t rem = deadline - now;
+        // Two-stage wait: fine 150 us polls for the first 1.5 ms and final 2 ms so XNU IOSleep(1) timer
+        // jitter (~1-2.5 ms) never overshoots a 6.94 ms 144 Hz VBlank; yield with IOSleep(1) in between.
+        if (now - startNs >= 1500000ull && rem > 2000000ull) IOSleep(1);
+        else IODelay(rem > 150000ull ? 150u : static_cast<uint32_t>(rem / 1000u + 1u));
     }
     // Stall detection (suggested by the author of a Navi 33 driver, who uses it): an expiry now and then is harmless, the next flip supersedes the pending one. Eight in a row
     // mean the display may not be taking flips at all, while every transaction reports success: one long wait, and if the flip still has not latched, staged frames are turned
