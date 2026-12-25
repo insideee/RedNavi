@@ -2190,7 +2190,7 @@ int rn_vk_image_skip_upload(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint6
     return 0;
 }
 int rn_vk_batch_image_buffer(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image) {
-    if (!image_buffer_fits(vk, im, buf, off, bpr, x, y, w, h)) return 1;
+    if ((!cbatch_on() && (!vk || !vk->bopen)) || !image_buffer_fits_any(vk, im, buf, off, bpr, x, y, w, h)) return 1;
     batch_lock();
     VkCommandBuffer cb = batch_cb(vk);
     if (!cb) { batch_unlock(); return 1; }
