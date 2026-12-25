@@ -708,7 +708,7 @@ static void rn_vc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     pthread_mutex_lock(&g_vcp_mu);
     int slot = -1;
     for (int i = 0; i < 64; i++) if (!g_vcp[i].img) { slot = i; break; }
-    while ((slot < 0 || g_vcp_bytes + bytes > ((size_t)256 << 20)) && nout < 64) {
+    while ((slot < 0 || g_vcp_bytes + bytes > ((size_t)512 << 20)) && nout < 64) {
         int old = -1; for (int i = 0; i < 64; i++) if (g_vcp[i].img && (old < 0 || g_vcp[i].used < g_vcp[old].used)) old = i;
         if (old < 0) break;
         out[nout++] = g_vcp[old]; g_vcp_bytes -= g_vcp[old].bytes; memset(&g_vcp[old], 0, sizeof g_vcp[old]); if (slot < 0) slot = old;
@@ -738,7 +738,7 @@ static void rn_hb_park(IOSurfaceRef io, size_t plane, void *base, size_t bytes, 
     pthread_mutex_lock(&g_hbp_mu);
     int slot = -1;
     for (int i = 0; i < 128; i++) if (!g_hbp[i].buf) { slot = i; break; }
-    while ((slot < 0 || g_hbp_bytes + bytes > ((size_t)256 << 20)) && nout < 128) {
+    while ((slot < 0 || g_hbp_bytes + bytes > ((size_t)512 << 20)) && nout < 128) {
         int old = -1; for (int i = 0; i < 128; i++) if (g_hbp[i].buf && (old < 0 || g_hbp[i].used < g_hbp[old].used)) old = i;
         if (old < 0) break;
         out[nout++] = g_hbp[old]; g_hbp_bytes -= g_hbp[old].bytes; memset(&g_hbp[old], 0, sizeof g_hbp[old]); if (slot < 0) slot = old;
@@ -996,7 +996,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             uint32_t vs = 0; rn_vk_image *vi = rn_vc_take(io, pl, sw, sh, zf, desc.usage, &vs);
             if (vi) { preImg = vi; preCardSeed = vs; preCardValid = YES; }
             if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)sw, (unsigned long)sh);
-        } else if (!z && !isDispScan && (rn_zc_gpucopy_for(sw, sh) || planes) && zbase && zbytes && !(zpitch % ztexel)) {
+        } else if (!z && !isDispScan && (rn_zc_gpucopy_for(sw, sh) || planes || (rn_is_ws() && sw * sh >= 16384)) && zbase && zbytes && !(zpitch % ztexel)) {
             void *hbBase = (void *)((uintptr_t)zbase & ~(uintptr_t)4095);
             const size_t planeSpan = (planes && zpitch * sh > 0 && zpitch * sh <= zbytes) ? (zpitch * sh) : zbytes;
             const size_t hbBytes = planeSpan + ((uintptr_t)zbase & 4095);
@@ -1027,7 +1027,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         if (preHbuf) { hbuf = preHbuf; hbase_ = preHbase; hbytes_ = preHbytes; zfmt_ = zf; hpitch = preHpitch; hoff = preHoff; }
         if (preZeroCopy) { zeroCopy = YES; zfmt_ = zf; zbase_ = preZbase; zbytes_ = preZbytes; }
         if (preCardValid) { cardSeed = preCardSeed; cardValid = YES; }
-        if (!hbuf) [self syncFromSurface];
+        if (!zeroCopy && !shadow && !hbuf && !displayScan) [self syncFromSurface];
     } else {
         if (preImg) rn_vk_image_destroy(zvk, preImg);
         if (preShadow) rn_vk_image_destroy(zvk, preShadow);
@@ -1038,13 +1038,13 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
 // The host copy is written under the batch lock, like replaceRegion and syncFromBuffer: a batch that records the upload of this image on another thread must not read the rows half written (torn
 // rows) or clear the dirty flag after the new rows are in but before the flag is set (a lost update that leaves the old picture). The lock comes before the IOSurface lock, as everywhere.
 - (void)syncFromSurface {
-    if (!surf || zeroCopy) return;
+    if (!surf || zeroCopy || shadow || hbuf || displayScan) return;
     rn_vk_host_lock();
     [self syncFromSurfaceLocked];
     rn_vk_host_unlock();
 }
 - (void)syncFromSurfaceLocked {
-    if (!surf || zeroCopy) return;
+    if (!surf || zeroCopy || shadow || hbuf || displayScan) return;
     // The seed only changes for writes made under IOSurfaceLock; surfaces are also written by other means (WindowServer's own compositor, the GPU of other processes), so every use copies
     // the surface again. A seed shortcut for small surfaces left stale titlebars and small rectangles in the picture.
     { const IOReturn lr = IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
