@@ -1738,6 +1738,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     BOOL scanCopied;                            // the scanout copy was recorded in the batch
     BOOL handlersRun;                           // the completed handlers have been called
     BOOL useCounted;                            // rednavi-usecount: the surfaces of queuedTex had their use count raised at the commit
+    BOOL asyncIntermediate_;                    // WindowServer intermediate render-only CB: skip QuartzCore's 128-pass finish() waitUntilCompleted
     NSArray *queuedTex;                       // the textures counted as in use from the commit until the body has run (rn_tex_wait_idle)
     NSError *err;
     NSString *label_;
@@ -3252,10 +3253,24 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     __block BOOL foreign = NO;
     [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) { if (written && t && t->surf && !t->displayScan) foreign = YES; }];
     if (foreign) { [self commitAsync:YES]; return; }
+    static int syncFin = -1; static unsigned finN;
+    if ((finN++ & 63u) == 0 || syncFin < 0) syncFin = access("/Users/Shared/rednavi-syncfinish", F_OK) == 0;
+    if (!syncFin && !presents.count && records.count > 0) {
+        BOOL gpuOnly = YES;
+        for (id rec in records) {
+            if ([rec isKindOfClass:[RNRenderPass class]]) continue;
+            if ([rec isKindOfClass:[RNBlit class]]) {
+                const int bk = ((RNBlit *)rec)->kind;
+                if (bk != 1 && bk != 6) continue;
+            }
+            gpuOnly = NO; break;
+        }
+        if (gpuOnly) self->asyncIntermediate_ = YES;
+    }
     RedNaviMTLCommandBuffer *old;
     [lk lock]; old = ring[n & 1]; ring[n & 1] = self; n++; [lk unlock];
     [self commitAsync:NO];
-    if (old && old != self) [old waitUntilCompleted];
+    if (old && old != self) [old rn_waitCompleted];
 }
 - (void)commitAndWaitUntilSubmitted { if (rn_async_flush()) [self rn_asyncFlush]; else [self commitAsync:YES]; }
 - (void)commitAndWaitUntilScheduled { if (rn_async_flush()) [self rn_asyncFlush]; else [self commitAsync:YES]; }
@@ -3615,7 +3630,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (sync < 0) sync = access("/Users/Shared/rednavi-synccommit", F_OK) == 0;
         if (sync) wait = YES;
     }
-    if (wait) [self waitUntilCompleted];
+    if (wait) [self rn_waitCompleted];
 }
 // Every texture the records use (nil entries included), with whether the record writes it.
 - (void)eachTexture:(void (^)(RedNaviMTLTexture *, BOOL))note {
@@ -3881,6 +3896,10 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     dispatch_semaphore_signal(done);
 }
 - (void)waitUntilCompleted {
+    if (asyncIntermediate_) return;
+    [self rn_waitCompleted];
+}
+- (void)rn_waitCompleted {
     if (st < MTLCommandBufferStatusCommitted) return;
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     dispatch_semaphore_signal(done);
