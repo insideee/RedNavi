@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -199,12 +200,19 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
                      g_rt_api.abi_version(), RN_M2V_RT_ABI_VERSION);
             g_rt_state = -1;
         } else {
+            static char uid_cache[256];
             const char *cache_dir = getenv("RN_M2V_RT_CACHE");
             if (!cache_dir || !cache_dir[0]) {
+                const char *base = NULL;
                 if (access("/Users/Shared/rednavi-m2v-cache", W_OK | X_OK) == 0)
-                    cache_dir = "/Users/Shared/rednavi-m2v-cache";
+                    base = "/Users/Shared/rednavi-m2v-cache";
                 else if (access("/tmp/rednavi-m2v-cache", W_OK | X_OK) == 0)
-                    cache_dir = "/tmp/rednavi-m2v-cache";
+                    base = "/tmp/rednavi-m2v-cache";
+                if (base) {
+                    snprintf(uid_cache, sizeof(uid_cache), "%s/u%d", base, (int)getuid());
+                    (void)mkdir(uid_cache, 0755);
+                    if (access(uid_cache, W_OK | X_OK) == 0) cache_dir = uid_cache;
+                }
             }
             g_rt_dev = g_rt_api.device_open(cache_dir, g_rt_err, sizeof(g_rt_err));
             if (!g_rt_dev) {

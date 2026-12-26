@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 3u
+#define RN_M2V_RT_ABI_VERSION 4u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
 typedef struct rn_m2v_rt_heap         rn_m2v_rt_heap;
@@ -96,6 +96,10 @@ typedef struct {
     struct { uint32_t index, format, offset, buffer_index; } vattrs[32];
     uint32_t                  nvlayout;
     struct { uint32_t buffer_index, stride, step_function, step_rate; } vlayouts[32];
+    const rn_m2v_rt_linked_fn *vs_linked;
+    uint32_t                  vs_nlinked;
+    const rn_m2v_rt_linked_fn *fs_linked;
+    uint32_t                  fs_nlinked;
 } rn_m2v_rt_render_desc;
 
 typedef struct {
