@@ -191,6 +191,15 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 | `rednavi_accel2_stampslot` | Value for the first word of every stamp slot. |
 | `rednavi_accel2_stampreport` | Stamp size told to the family. |
 
+## SMU 13.0.7 thermal and fan control
+
+| Boot-arg | What it does |
+|---|---|
+| `rednavi_smu_monitor` | Enable managed SMU 13.0.7 telemetry monitor (`2`: force managed metrics polling on any board). |
+| `rednavi_thermal_mode` | SMU 13.0.7 thermal governor mode (`0`: off, `1`: conservative, `2`: active thermal throttling/boost control). |
+| `rednavi_thermal_allow_unverified` | Allow SMU thermal governor writes when `driver_if_version` is provisional (`1`: enable). |
+| `rednavi_fan_mode` | SMU 13.0.7 fan control mode (`0`: VBIOS auto, `1`: cooler active OD fan curve with automatic restore on unload/error). |
+
 ## No longer used
 
 - `rednavi_keep_boot_fb`: no kext reads it. Remove it.
