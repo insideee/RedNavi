@@ -62,12 +62,14 @@ static int load_all_syms(void *h) {
     LOAD_SYM(device_name, "rn_m2v_rt_device_name");
 
     LOAD_SYM(buffer_create, "rn_m2v_rt_buffer_create");
+    LOAD_SYM(buffer_import_host, "rn_m2v_rt_buffer_import_host");
     LOAD_SYM(buffer_destroy, "rn_m2v_rt_buffer_destroy");
     LOAD_SYM(buffer_contents, "rn_m2v_rt_buffer_contents");
     LOAD_SYM(buffer_gpu_address, "rn_m2v_rt_buffer_gpu_address");
     LOAD_SYM(buffer_did_modify_range, "rn_m2v_rt_buffer_did_modify_range");
 
     LOAD_SYM(texture_create, "rn_m2v_rt_texture_create");
+    LOAD_SYM(texture_import_host, "rn_m2v_rt_texture_import_host");
     LOAD_SYM(texture_create_over_buffer, "rn_m2v_rt_texture_create_over_buffer");
     LOAD_SYM(texture_create_view, "rn_m2v_rt_texture_create_view");
     LOAD_SYM(texture_destroy, "rn_m2v_rt_texture_destroy");

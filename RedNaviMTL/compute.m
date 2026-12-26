@@ -224,6 +224,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
 @public
     rn_vk_buffer *b;
     rn_m2v_rt_buffer *rtBuf;
+    BOOL rtZeroCopy;
     RNBacking *backing;                              // a heap's buffer: the heap's memory, which b is a range of
     id heap_;                                        // the RedNaviMTLHeap it was made from
     BOOL aliasable_;
@@ -1042,14 +1043,29 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         td.height = (uint32_t)MAX((size_t)1, sh);
         if (!td.usage) td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
         char err[256] = "";
-        rtTex = api->texture_create(rtdev, &td, err, sizeof(err));
-        if (!rtTex) { rn_log("m2v-rt iosurface texture_create failed: %s", err); return nil; }
+        if (!getenv("RN_M2V_NO_ZC") && IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+            void *base = IOSurfaceGetBaseAddress(io);
+            void *pbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, pl) : base;
+            const size_t allocSz = IOSurfaceGetAllocSize(io);
+            const size_t pbpr = planes ? IOSurfaceGetBytesPerRowOfPlane(io, pl) : IOSurfaceGetBytesPerRow(io);
+            IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
+            if (base && pbase && allocSz && pbpr && (uintptr_t)pbase >= (uintptr_t)base) {
+                const uint64_t poff = (uint64_t)((uintptr_t)pbase - (uintptr_t)base);
+                rtTex = api->texture_import_host(rtdev, base, (uint64_t)allocSz, poff, (uint64_t)pbpr, &td, err, sizeof(err));
+                if (rtTex) zeroCopy = YES;
+                else if (getenv("RN_LOG_V2")) rn_log("m2v-rt iosurface zero-copy import fallback: %s", err);
+            }
+        }
+        if (!rtTex) {
+            rtTex = api->texture_create(rtdev, &td, err, sizeof(err));
+            if (!rtTex) { rn_log("m2v-rt iosurface texture_create failed: %s", err); return nil; }
+        }
         dev = d; pf = desc.pixelFormat; ttype = desc.textureType;
         w = td.width; h = td.height; self->d = 1; alen = 1; levels_ = td.mipmap_levels; samples_ = td.sample_count; usage_ = desc.usage;
         const int vf = rn_vk_format_of(desc.pixelFormat);
         texel = vf ? rn_vk_format_texel_bytes(vf) : 4;
         surf = (IOSurfaceRef)CFRetain(io); surfPlane = pl;
-        rn_rt_sync_iosurface_in(self);
+        if (!zeroCopy) rn_rt_sync_iosurface_in(self);
         return self;
     }
     const size_t planes = IOSurfaceGetPlaneCount(io);
@@ -5971,7 +5987,7 @@ static NSData *rn_air_bitcode(id f) {
 static RedNaviMTLFunction *rn_source_function(id f, id<MTLDevice> dev) {
     static int on = -1;
     if (on < 0) on = getenv("RN_METAL_SRCLIB") || (!rn_is_ws() && !getenv("RN_METAL_NOSRCLIB") && access("/Users/Shared/rednavi-nosrclib", F_OK) != 0);
-    if (!on) return nil;
+    if (!on && !rn_m2v_rt_enabled()) return nil;
     NSData *bc = rn_air_bitcode(f);
     if (!bc) return nil;
     RedNaviMTLFunction *w = [RedNaviMTLFunction new];
@@ -6607,6 +6623,21 @@ void rn_compute_install(Class k, Class sup) {
     rn_imp_nocopy o2b = m2b ? (rn_imp_nocopy)method_getImplementation(m2b) : NULL;
     class_addMethod(k, s2b, imp_implementationWithBlock(^uintptr_t(id self, void *bytes, NSUInteger length, NSUInteger options, void (^dealloc)(void *, NSUInteger)) {
         if (!rn_gate()) return o2b ? o2b(self, s2b, bytes, length, options, dealloc) : 0;
+        if (rn_m2v_rt_enabled() && bytes && length && !getenv("RN_M2V_NO_ZC")) {
+            const rn_m2v_rt_api *api = NULL; rn_m2v_rt_device *rtdev = NULL;
+            if (rn_rt_ensure(&api, &rtdev, NULL)) {
+                char err[256] = "";
+                rn_m2v_rt_buffer *rb = api->buffer_import_host(rtdev, bytes, (uint64_t)length, err, sizeof(err));
+                if (rb) {
+                    RedNaviMTLBuffer *b = [RedNaviMTLBuffer new];
+                    b->rtBuf = rb; b->rtZeroCopy = YES; b->dev = (id<MTLDevice>)self;
+                    b->len = length; b->options = options;
+                    b->userPtr = bytes; b->userDealloc = [dealloc copy];
+                    @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] addObject:b]; }
+                    return (uintptr_t)CFBridgingRetain(b);
+                }
+            }
+        }
         rn_force_host_ = YES;
         RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length options:options];
         rn_force_host_ = NO;
@@ -6782,7 +6813,7 @@ void rn_compute_install(Class k, Class sup) {
     Method m3 = class_getInstanceMethod(sup, s3);
     imp_data_err o3 = m3 ? (imp_data_err)method_getImplementation(m3) : NULL;
     class_addMethod(k, s3, imp_implementationWithBlock(^uintptr_t(id self, id data, NSError **error) {
-        if (!rn_gate()) return o3 ? o3(self, s3, data, error) : 0;
+        if (!rn_gate() || rn_m2v_rt_enabled()) return o3 ? o3(self, s3, data, error) : 0;
         const void *buf = NULL;
         size_t size = 0;
         dispatch_data_t map = dispatch_data_create_map((dispatch_data_t)data, &buf, &size);
@@ -6854,11 +6885,11 @@ void rn_compute_install(Class k, Class sup) {
         imp_stitch os = ms ? (imp_stitch)method_getImplementation(ms) : NULL;
         imp_stitch_async oa = ma ? (imp_stitch_async)method_getImplementation(ma) : NULL;
         class_addMethod(k, ss, imp_implementationWithBlock(^uintptr_t(id self, id desc, NSError **error) {
-            if (!rn_gate()) return os ? os(self, ss, desc, error) : 0;
+            if (!rn_gate() || rn_m2v_rt_enabled()) return os ? os(self, ss, desc, error) : 0;
             return (uintptr_t)CFBridgingRetain(rn_stitched_library(self, desc, error));
         }), ms ? method_getTypeEncoding(ms) : "@32@0:8@16^@24");
         class_addMethod(k, sa, imp_implementationWithBlock(^(id self, id desc, id handler) {
-            if (!rn_gate()) { if (oa) oa(self, sa, desc, handler); return; }
+            if (!rn_gate() || rn_m2v_rt_enabled()) { if (oa) oa(self, sa, desc, handler); return; }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 NSError *e = nil;
                 id lib = rn_stitched_library(self, desc, &e);
@@ -6875,7 +6906,7 @@ void rn_compute_install(Class k, Class sup) {
         typedef uintptr_t (*imp_dag)(id, SEL, id, id, NSError **);
         imp_dag od = md ? (imp_dag)method_getImplementation(md) : NULL;
         if (md) class_addMethod(k, sd, imp_implementationWithBlock(^uintptr_t(id self, NSString *dag, NSArray *fns, NSError **error) {
-            if (!rn_gate()) return od ? od(self, sd, dag, fns, error) : 0;
+            if (!rn_gate() || rn_m2v_rt_enabled()) return od ? od(self, sd, dag, fns, error) : 0;
             static atomic_int seen;
             const int n = atomic_fetch_add(&seen, 1);
             if (n < 20 && getenv("RN_METAL_DAG_DUMP")) {
@@ -7130,19 +7161,19 @@ void rn_compute_install(Class k, Class sup) {
         imp_url_err ou = mu ? (imp_url_err)method_getImplementation(mu) : NULL, of = mf ? (imp_url_err)method_getImplementation(mf) : NULL, ob = mb ? (imp_url_err)method_getImplementation(mb) : NULL;
         imp_noerr od = md ? (imp_noerr)method_getImplementation(md) : NULL;
         class_addMethod(k, su, imp_implementationWithBlock(^uintptr_t(id self, NSURL *url, NSError **error) {
-            if (!rn_gate()) return ou ? ou(self, su, url, error) : 0;
+            if (!rn_gate() || rn_m2v_rt_enabled()) return ou ? ou(self, su, url, error) : 0;
             return load_file(self, url.path, error);
         }), mu ? method_getTypeEncoding(mu) : "@32@0:8@16^@24");
         class_addMethod(k, sf, imp_implementationWithBlock(^uintptr_t(id self, NSString *path, NSError **error) {
-            if (!rn_gate()) return of ? of(self, sf, path, error) : 0;
+            if (!rn_gate() || rn_m2v_rt_enabled()) return of ? of(self, sf, path, error) : 0;
             return load_file(self, path, error);
         }), mf ? method_getTypeEncoding(mf) : "@32@0:8@16^@24");
         class_addMethod(k, sb, imp_implementationWithBlock(^uintptr_t(id self, NSBundle *bundle, NSError **error) {
-            if (!rn_gate()) return ob ? ob(self, sb, bundle, error) : 0;
+            if (!rn_gate() || rn_m2v_rt_enabled()) return ob ? ob(self, sb, bundle, error) : 0;
             return load_file(self, [bundle pathForResource:@"default" ofType:@"metallib"], error);
         }), mb ? method_getTypeEncoding(mb) : "@32@0:8@16^@24");
         class_addMethod(k, sd, imp_implementationWithBlock(^uintptr_t(id self) {
-            if (!rn_gate()) return od ? od(self, sd) : 0;
+            if (!rn_gate() || rn_m2v_rt_enabled()) return od ? od(self, sd) : 0;
             NSError *e = nil;
             return load_file(self, [[NSBundle mainBundle] pathForResource:@"default" ofType:@"metallib"], &e);
         }), md ? method_getTypeEncoding(md) : "@16@0:8");

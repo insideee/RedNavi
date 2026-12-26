@@ -71,7 +71,7 @@ static uint64_t rn_rt_region_byte_span(MTLRegion r, NSUInteger bpr, NSUInteger b
 }
 
 static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t) {
-    if (!t || !t->surf || !t->rtTex) return;
+    if (!t || !t->surf || !t->rtTex || t->zeroCopy) return;
     const uint32_t seed = IOSurfaceGetSeed(t->surf);
     if (t->cardValid && t->surfSeed == seed) return;
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
@@ -92,7 +92,7 @@ static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t) {
 }
 
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t) {
-    if (!t || !t->surf || !t->rtTex) return;
+    if (!t || !t->surf || !t->rtTex || t->zeroCopy) return;
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
     if (IOSurfaceLock(t->surf, 0, NULL) != kIOReturnSuccess) return;
@@ -358,14 +358,14 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = [NSMutableOrderedSet orderedSet];
 
     void (^noteBuf)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) {
-        if (bf && bf->userPtr && bf->rtBuf) [noCopyUsed addObject:bf];
+        if (bf && bf->userPtr && bf->rtBuf && !bf->rtZeroCopy) [noCopyUsed addObject:bf];
     };
     void (^noteTex)(RedNaviMTLTexture *, BOOL) = ^(RedNaviMTLTexture *t, BOOL written) {
         if (!t) return;
         RedNaviMTLTexture *root = t->parent ? t->parent : t;
-        if (root->surf || root->srcRaw) {
+        if ((root->surf && !root->zeroCopy) || root->srcRaw) {
             [surfUsed addObject:root];
-            if (written && root->surf) [surfWritten addObject:root];
+            if (written && root->surf && !root->zeroCopy) [surfWritten addObject:root];
         }
     };
 

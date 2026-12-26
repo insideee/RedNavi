@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 1u
+#define RN_M2V_RT_ABI_VERSION 2u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
 typedef struct rn_m2v_rt_buffer       rn_m2v_rt_buffer;
@@ -148,12 +148,14 @@ typedef struct {
     const char *(*device_name)(const rn_m2v_rt_device *dev);
 
     rn_m2v_rt_buffer *(*buffer_create)(rn_m2v_rt_device *dev, uint64_t len, uint32_t storage_mode, const void *init_bytes, uint64_t init_len, char *err, size_t errlen);
+    rn_m2v_rt_buffer *(*buffer_import_host)(rn_m2v_rt_device *dev, void *ptr, uint64_t len, char *err, size_t errlen);
     void (*buffer_destroy)(rn_m2v_rt_buffer *buf);
     void *(*buffer_contents)(const rn_m2v_rt_buffer *buf);
     uint64_t (*buffer_gpu_address)(const rn_m2v_rt_buffer *buf);
     int (*buffer_did_modify_range)(rn_m2v_rt_buffer *buf, uint64_t start, uint64_t len, char *err, size_t errlen);
 
     rn_m2v_rt_texture *(*texture_create)(rn_m2v_rt_device *dev, const rn_m2v_rt_tex_desc *desc, char *err, size_t errlen);
+    rn_m2v_rt_texture *(*texture_import_host)(rn_m2v_rt_device *dev, void *base_ptr, uint64_t alloc_len, uint64_t plane_offset, uint64_t plane_bpr, const rn_m2v_rt_tex_desc *desc, char *err, size_t errlen);
     rn_m2v_rt_texture *(*texture_create_over_buffer)(rn_m2v_rt_device *dev, rn_m2v_rt_buffer *buf, const rn_m2v_rt_tex_desc *desc, uint64_t offset, uint64_t bpr, char *err, size_t errlen);
     rn_m2v_rt_texture *(*texture_create_view)(rn_m2v_rt_device *dev, rn_m2v_rt_texture *base, uint32_t pixel_format, uint32_t texture_type, uint32_t first_level, uint32_t level_count, uint32_t first_slice, uint32_t slice_count, const uint8_t swizzle[4], char *err, size_t errlen);
     void (*texture_destroy)(rn_m2v_rt_texture *tex);
