@@ -11,7 +11,8 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 6u
+#define RN_M2V_RT_ABI_VERSION 8u
+#define RN_M2V_OVER_HOST_IN_PLACE 1u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
 typedef struct rn_m2v_rt_heap         rn_m2v_rt_heap;
@@ -145,6 +146,17 @@ typedef struct {
     uint32_t             render_target_height;
 } rn_m2v_rt_pass_desc;
 
+typedef void (*rn_m2v_rt_done_fn)(void *ctx, int status, const char *msg);
+
+typedef struct rn_m2v_rt_metrics {
+    uint64_t tiled_fills;
+    uint64_t tiled_fill_bytes;
+    uint64_t bytes_copied;
+    uint64_t submissions;
+    uint64_t over_copies;
+    uint64_t reserved[3];
+} rn_m2v_rt_metrics;
+
 // Function table loaded via dlsym from librn_m2v_runtime.dylib
 typedef struct {
     uint32_t (*abi_version)(void);
@@ -239,6 +251,14 @@ typedef struct {
     int (*blit_sync_buf)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_buffer *buf, char *err, size_t errlen);
     int (*blit_sync_tex)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_texture *tex, char *err, size_t errlen);
     void (*blit_end)(rn_m2v_rt_blit_enc *enc);
+
+    // ABI v7 additions
+    int (*cb_commit_async)(rn_m2v_rt_cb *cb, rn_m2v_rt_done_fn done, void *ctx, char *err, size_t errlen);
+    int (*metrics)(rn_m2v_rt_device *dev, rn_m2v_rt_metrics *out);
+
+    // ABI v8 additions
+    rn_m2v_rt_texture *(*texture_create_over_buffer_ex)(rn_m2v_rt_device *dev, rn_m2v_rt_buffer *buf, const rn_m2v_rt_tex_desc *desc, uint64_t offset, uint64_t bpr, uint32_t flags, char *err, size_t errlen);
+    int (*texture_in_place)(const rn_m2v_rt_texture *tex);
 } rn_m2v_rt_api;
 
 #ifdef __cplusplus

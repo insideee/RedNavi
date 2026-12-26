@@ -39,6 +39,8 @@
 @class RedNaviMTLCommandBuffer;
 @class RedNaviMTLTexture;
 @class RedNaviMTLDepthStencilState;
+@class RNRTBufBox;
+static void rn_rt_note_local_write(id bufOwner);
 static inline BOOL rn_rt_ensure(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev, NSString **why);
 static inline uint32_t rn_rt_storage_mode_from_opts(MTLResourceOptions o);
 static inline void rn_rt_tex_desc_from_mtl(MTLTextureDescriptor *desc, rn_m2v_rt_tex_desc *out, BOOL forceShared);
@@ -47,8 +49,10 @@ static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t);
 static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot, __strong id *outOwner, __strong id *outRootOwner);
-static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz, uint64_t poff, uint64_t pbpr, const rn_m2v_rt_tex_desc *td, rn_m2v_rt_texture **outTex, __strong id *outTexOwner, __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled, uint32_t *outSeed, char *err, size_t errlen);
-static uint64_t rn_rt_scan_gen_bump(uint32_t sid);
+static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz, uint64_t poff, uint64_t pbpr, uint32_t rawDescUsage, BOOL isDispScan, const rn_m2v_rt_tex_desc *td, rn_m2v_rt_texture **outTex, __strong id *outTexOwner, __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled, uint32_t *outSeed, char *err, size_t errlen);
+static uint64_t rn_rt_scan_gen_bump(unsigned head, uint32_t sid);
+static uint32_t rn_rt_presenting_scan_sid(RedNaviMTLCommandBuffer *cb, size_t *outW, size_t *outH);
+static void rn_rt_metrics_report(void);
 static unsigned rn_rt_scan_head_for(uint32_t surfId, size_t w, size_t h, BOOL *outShouldPresent);
 static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error);
 static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, NSError **error);
@@ -870,6 +874,11 @@ static void rn_park_touch(void) {
     BOOL rtTexBorrowed;                                      // YES when rtTex is owned by an RNRTTexBox cache
     BOOL rtSeedTiled;                                        // YES when rtTex is a seed-gated Form::Tiled IOSurface texture
     BOOL rtFallbackBufCopy;                                  // YES when texture_create_over_buffer fell back to a copy texture
+    uint64_t rtPoff, rtPbpr;                                 // IOSurface plane offset and row pitch for demotion
+    uint32_t rtGen, rtGenSeen;                               // bumped on demotion so child views rebuild
+    MTLTextureType rtViewType;
+    NSRange rtViewLevels, rtViewSlices;
+    BOOL rtHasSwz;
     id<MTLDevice> dev;
     MTLPixelFormat pf;
     NSUInteger w, h, d;                              // d: depth of a 3D texture, else 1
@@ -1083,7 +1092,10 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
             if (base && pbase && allocSz && pbpr && (uintptr_t)pbase >= (uintptr_t)base) {
                 const uint64_t poff = (uint64_t)((uintptr_t)pbase - (uintptr_t)base);
-                if (rn_rt_iosurf_acquire_tex(api, rtdev, io, pl, base, allocSz, poff, (uint64_t)pbpr, &td,
+                rtPoff = poff;
+                rtPbpr = (uint64_t)pbpr;
+                if (rn_rt_iosurf_acquire_tex(api, rtdev, io, pl, base, allocSz, poff, (uint64_t)pbpr,
+                                             (uint32_t)desc.usage, isDispScan, &td,
                                              &rtTex, &rtTexOwner, &rtBufOwner, &rtTexBorrowed, &rtSeedTiled, &surfSeed, err, sizeof(err))) {
                     zeroCopy = YES;
                 }
@@ -1433,6 +1445,11 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         t->zeroCopy = t->parent->zeroCopy;
         t->rtScanRoot = t->parent->rtScanRoot;
         t->rtScanRootOwner = t->parent->rtScanRootOwner;
+        t->rtGenSeen = t->parent->rtGen;
+        t->rtViewType = type;
+        t->rtViewLevels = lv;
+        t->rtViewSlices = sl;
+        t->rtHasSwz = (sw != NULL);
         t->surf = t->parent->surf ? (IOSurfaceRef)CFRetain(t->parent->surf) : NULL;
         t->swz = sw ? *sw : (MTLTextureSwizzleChannels){MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
         return t;
@@ -1529,7 +1546,12 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
             rn_log("m2v-rt replaceRegion failed: %s", err);
         }
         RedNaviMTLTexture *root = parent ? parent : self;
-        if (root->surf) rn_rt_sync_iosurface_out(root);
+        if (root->surf && root->zeroCopy) {
+            if (IOSurfaceLock(root->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(root->surf, 0, NULL);
+            if (root->rtBufOwner) rn_rt_note_local_write(root->rtBufOwner);
+        } else if (root->surf) {
+            rn_rt_sync_iosurface_out(root);
+        }
         return;
     }
     if (!img) {   // a depth or stencil texture (rn_vk_depth: no host copy; ANGLE fills WebGL's depth buffer this way) or one with no image: nothing to write into
@@ -2034,6 +2056,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     __unsafe_unretained NSData *bytesAt[2][RN_MTL_SLOTS];
     __unsafe_unretained RedNaviMTLTexture *texs[2][RN_MTL_SLOTS];
     __unsafe_unretained RedNaviMTLSamplerState *samps[2][RN_MTL_SLOTS];
+    uint32_t bufMask[2], texMask[2], sampMask[2];
     BOOL hasViewport, hasScissor, hasBlendColor;
     float blendColor[4];
     double viewport[6];
@@ -2261,8 +2284,10 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     BOOL handlersRun;                           // the completed handlers have been called
     BOOL useCounted;                            // rednavi-usecount: the surfaces of queuedTex had their use count raised at the commit
     BOOL asyncIntermediate_;                    // WindowServer intermediate render-only CB: skip QuartzCore's 128-pass finish() waitUntilCompleted
-    uint64_t rtScanGen;                         // per-scanId generation at rn_asyncFlush for split-frame coalescing
+    uint64_t rtScanGen;                         // per-(head, scanId) generation at commitAsync for split-frame coalescing
     uint32_t rtScanGenId;
+    uint32_t rtScanGenHead;
+    BOOL rtAsync;                               // YES when rn_rt_async_tail owns records cleanup
     NSArray *queuedTex;                       // the textures counted as in use from the commit until the body has run (rn_tex_wait_idle)
     NSError *err;
     NSString *label_;
@@ -2746,12 +2771,19 @@ static NSString *rn_run_blit(RNBlit *b) {
     if (pso->discard) return;
     RNDraw *d = [RNDraw new];
     d->pso = pso;
-    for (int s = 0; s < 2; s++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
-        d->offs[s][i] = offs[s][i];
-        __unsafe_unretained RedNaviMTLBuffer *b = bufs[s][i]; if (b) d->bufs[s][i] = (__bridge RedNaviMTLBuffer *)CFRetain((__bridge CFTypeRef)b);
-        __unsafe_unretained NSData *y = bytesAt[s][i]; if (y) d->bytesAt[s][i] = (__bridge NSData *)CFRetain((__bridge CFTypeRef)y);
-        __unsafe_unretained RedNaviMTLTexture *t = texs[s][i]; if (t) d->texs[s][i] = (__bridge RedNaviMTLTexture *)CFRetain((__bridge CFTypeRef)t);
-        __unsafe_unretained RedNaviMTLSamplerState *m = samps[s][i]; if (m) d->samps[s][i] = (__bridge RedNaviMTLSamplerState *)CFRetain((__bridge CFTypeRef)m);
+    for (int s = 0; s < 2; s++) {
+        uint32_t bm = 0, tm = 0, sm = 0;
+        for (int i = 0; i < RN_MTL_SLOTS; i++) {
+            const uint32_t bit = 1u << i;
+            d->offs[s][i] = offs[s][i];
+            __unsafe_unretained RedNaviMTLBuffer *b = bufs[s][i]; if (b) { d->bufs[s][i] = (__bridge RedNaviMTLBuffer *)CFRetain((__bridge CFTypeRef)b); bm |= bit; }
+            __unsafe_unretained NSData *y = bytesAt[s][i]; if (y) { d->bytesAt[s][i] = (__bridge NSData *)CFRetain((__bridge CFTypeRef)y); bm |= bit; }
+            __unsafe_unretained RedNaviMTLTexture *t = texs[s][i]; if (t) { d->texs[s][i] = (__bridge RedNaviMTLTexture *)CFRetain((__bridge CFTypeRef)t); tm |= bit; }
+            __unsafe_unretained RedNaviMTLSamplerState *m = samps[s][i]; if (m) { d->samps[s][i] = (__bridge RedNaviMTLSamplerState *)CFRetain((__bridge CFTypeRef)m); if (i < 16) sm |= bit; }
+        }
+        d->bufMask[s] = bm;
+        d->texMask[s] = tm;
+        d->sampMask[s] = sm;
     }
     d->hasViewport = hasViewport; memcpy(d->viewport, viewport, sizeof(viewport));
     d->hasScissor = hasScissor; memcpy(d->scissor, scissor, sizeof(scissor));
@@ -2895,6 +2927,7 @@ static void rn_commit_stats(uint64_t ticks) {
         rn_log("heaps: %ld with memory alive (%ld MB), buffers %ld MB in all; in 5 s %ld buffers placed, %ld made aliasable, %ld that did not fit", (long)g_hb_live, (long)g_hb_bytes >> 20,
                (long)g_proc_buf_bytes >> 20, (long)atomic_exchange(&g_hb_new, 0), (long)atomic_exchange(&g_hb_alias, 0), (long)atomic_exchange(&g_hb_reuse, 0));
         rn_log("commit: %llu command buffers in 5 s, %.2f ms each on average, %.2f ms at worst; textures alive %ld (%lu MB), made so far %ld", count, (double)sum * tb.numer / tb.denom / 1e6 / count, (double)worst * tb.numer / tb.denom / 1e6, (long)g_tex_live, (unsigned long)g_tex_bytes >> 20, (long)g_tex_made);
+        if (rn_m2v_rt_enabled()) rn_rt_metrics_report();
         sum = worst = count = 0; since = now;
         rn_sites_report();
     }
@@ -4075,6 +4108,48 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
                 const int bk = ((RNBlit *)rec)->kind;
                 if (bk != 1 && bk != 6) continue;
             }
+            if ([rec isKindOfClass:[RNDispatch class]]) {
+                RNDispatch *dp = (RNDispatch *)rec;
+                BOOL privOnly = YES;
+                char bmodes[128] = "";
+                int bmLen = 0;
+                for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+                    if (dp->vfts[i]) { privOnly = NO; }
+                    if (dp->bufs[i]) {
+                        const NSUInteger sm = dp->bufs[i]->options & MTLResourceStorageModeMask;
+                        if (bmLen < 100) bmLen += snprintf(bmodes + bmLen, sizeof(bmodes) - (size_t)bmLen, "%s0x%lx", bmLen ? "," : "", (unsigned long)sm);
+                        if (sm != MTLResourceStorageModePrivate || dp->bufs[i]->userPtr) privOnly = NO;
+                    }
+                    if (dp->texs[i]) {
+                        RedNaviMTLTexture *rt = dp->texs[i]->parent ? dp->texs[i]->parent : dp->texs[i];
+                        if (rt->surf || rt->srcRaw || rt->srcBuf || rt->displayScan) privOnly = NO;
+                    }
+                }
+                if (rn_is_ws() && dp->pso && dp->pso->fname) {
+                    static os_unfair_lock dlk = OS_UNFAIR_LOCK_INIT;
+                    static char seen[16][64];
+                    static unsigned seenN;
+                    const char *kn = dp->pso->fname.UTF8String;
+                    BOOL isNew = NO;
+                    os_unfair_lock_lock(&dlk);
+                    BOOL found = NO;
+                    for (unsigned si = 0; si < seenN; si++) {
+                        if (strncmp(seen[si], kn, 63) == 0) { found = YES; break; }
+                    }
+                    if (!found && seenN < 16) {
+                        snprintf(seen[seenN++], 64, "%s", kn);
+                        isNew = YES;
+                    }
+                    os_unfair_lock_unlock(&dlk);
+                    if (isNew) {
+                        NSUInteger chN = 0;
+                        @synchronized (completed) { chN = completed.count; }
+                        rn_log("m2v-rt ws-dispatch: %s privOnly=%d ch=%lu bufModes=[%s]",
+                               kn, (int)privOnly, (unsigned long)chN, bmodes[0] ? bmodes : "-");
+                    }
+                }
+                if (privOnly) continue;
+            }
             gpuOnly = NO; break;
         }
         if (gpuOnly) self->asyncIntermediate_ = YES;
@@ -4092,7 +4167,6 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         shouldPres = (!set || rn_surf_should_present(fvk, fsid, h));
     }
     if (scanTex && shouldPres) {
-        if (rn_m2v_rt_enabled() && fsid) { self->rtScanGenId = fsid; self->rtScanGen = rn_rt_scan_gen_bump(fsid); }
         [lk lock]; old = scanRing[h][scanN[h] & 1u]; scanRing[h][scanN[h] & 1u] = self; scanN[h]++; [lk unlock];
     } else {
         [lk lock]; old = cbRing[cbN & 15u]; cbRing[cbN & 15u] = self; cbN++; [lk unlock];
@@ -4471,12 +4545,41 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             // Nothing reads the records after the body. Switch /Users/Shared/rednavi-syncfree frees them here as before.
             static int inl = -1; static dispatch_queue_t fq; static dispatch_once_t fo;
             dispatch_once(&fo, ^{ inl = access("/Users/Shared/rednavi-syncfree", F_OK) == 0; fq = dispatch_queue_create("rednavi.recfree", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
-            if (!inl && records.count) { NSMutableArray *dead = records; records = [NSMutableArray new]; dispatch_async(fq, ^{ [dead removeAllObjects]; }); }
+            if (!inl && records.count && !self->rtAsync) { NSMutableArray *dead = records; records = [NSMutableArray new]; dispatch_async(fq, ^{ [dead removeAllObjects]; }); }
         }
         rn_commit_stats(mach_absolute_time() - t0);
     };
-    if (onQueue) { run(); return; }
-    if (waits) { dispatch_sync(q, ^{}); run(); return; }
+    static os_unfair_lock g_rt_submit_mu = OS_UNFAIR_LOCK_INIT;
+    uint32_t rtPresSid = 0;
+    unsigned rtPresHead = 0;
+    if (rn_m2v_rt_enabled()) {
+        size_t psw = 0, psh = 0;
+        rtPresSid = rn_rt_presenting_scan_sid(self, &psw, &psh);
+        if (rtPresSid) rtPresHead = rn_rt_scan_head_for(rtPresSid, psw, psh, NULL);
+    }
+    if (onQueue) {
+        if (rtPresSid) {
+            os_unfair_lock_lock(&g_rt_submit_mu);
+            self->rtScanGenId = rtPresSid;
+            self->rtScanGenHead = rtPresHead;
+            self->rtScanGen = rn_rt_scan_gen_bump(rtPresHead, rtPresSid);
+            os_unfair_lock_unlock(&g_rt_submit_mu);
+        }
+        run();
+        return;
+    }
+    if (waits) {
+        dispatch_sync(q, ^{});
+        if (rtPresSid) {
+            os_unfair_lock_lock(&g_rt_submit_mu);
+            self->rtScanGenId = rtPresSid;
+            self->rtScanGenHead = rtPresHead;
+            self->rtScanGen = rn_rt_scan_gen_bump(rtPresHead, rtPresSid);
+            os_unfair_lock_unlock(&g_rt_submit_mu);
+        }
+        run();
+        return;
+    }
     // RN_INLINE_COMMIT: with nothing queued, the body runs on the committing thread (the hop to the queue's thread cost about 0.15 ms per command buffer, more than the card's work in
     // Geekbench's image workloads). Not in WindowServer. The commit then returns when the card is done.
     static _Atomic int pending; static int inl = -1, linger = -1; if (inl < 0) inl = getenv("RN_INLINE_COMMIT") != NULL && !rn_is_ws();
@@ -4510,7 +4613,16 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         }
     }
     st = MTLCommandBufferStatusCommitted;       // visible at once; the body sets the final state
-    dispatch_async(q, run);
+    if (rtPresSid) {
+        os_unfair_lock_lock(&g_rt_submit_mu);
+        self->rtScanGenId = rtPresSid;
+        self->rtScanGenHead = rtPresHead;
+        self->rtScanGen = rn_rt_scan_gen_bump(rtPresHead, rtPresSid);
+        dispatch_async(q, run);
+        os_unfair_lock_unlock(&g_rt_submit_mu);
+    } else {
+        dispatch_async(q, run);
+    }
     {   // Experiment switch /Users/Shared/rednavi-synccommit: every commit returns only when its body has run, so that nothing the client does after the commit (reusing a buffer, drawing into a surface)
         // can happen before the card has read what the commit referenced.
         static int sync = -1;

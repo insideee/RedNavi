@@ -62,7 +62,13 @@ static void find_vk_dir(char *out, size_t outlen) {
     memcpy(&g_rt_api.field, &_p, sizeof(_p)); \
 } while (0)
 
-static int load_all_syms(void *h) {
+#define LOAD_OPT_SYM(field, sym) do { \
+    void *_p = dlsym(h, sym); \
+    if (_p) memcpy(&g_rt_api.field, &_p, sizeof(_p)); \
+    else g_rt_api.field = NULL; \
+} while (0)
+
+static int load_all_syms(void *h, uint32_t abi) {
     LOAD_SYM(abi_version, "rn_m2v_rt_abi_version");
     LOAD_SYM(device_open, "rn_m2v_rt_device_open");
     LOAD_SYM(device_destroy, "rn_m2v_rt_device_destroy");
@@ -155,6 +161,21 @@ static int load_all_syms(void *h) {
     LOAD_SYM(blit_sync_buf, "rn_m2v_rt_blit_sync_buf");
     LOAD_SYM(blit_sync_tex, "rn_m2v_rt_blit_sync_tex");
     LOAD_SYM(blit_end, "rn_m2v_rt_blit_end");
+
+    if (abi >= 7u) {
+        LOAD_SYM(cb_commit_async, "rn_m2v_rt_cb_commit_async");
+        LOAD_SYM(metrics, "rn_m2v_rt_metrics");
+    } else {
+        LOAD_OPT_SYM(cb_commit_async, "rn_m2v_rt_cb_commit_async");
+        LOAD_OPT_SYM(metrics, "rn_m2v_rt_metrics");
+    }
+    if (abi >= 8u) {
+        LOAD_SYM(texture_create_over_buffer_ex, "rn_m2v_rt_texture_create_over_buffer_ex");
+        LOAD_SYM(texture_in_place, "rn_m2v_rt_texture_in_place");
+    } else {
+        LOAD_OPT_SYM(texture_create_over_buffer_ex, "rn_m2v_rt_texture_create_over_buffer_ex");
+        LOAD_OPT_SYM(texture_in_place, "rn_m2v_rt_texture_in_place");
+    }
     return 0;
 }
 
@@ -200,13 +221,23 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
         if (!h) {
             snprintf(g_rt_err, sizeof(g_rt_err), "dlopen(%s): %s", rtlib, dlerror());
             g_rt_state = -1;
-        } else if (load_all_syms(h) != 0) {
-            g_rt_state = -1;
-        } else if (g_rt_api.abi_version() != RN_M2V_RT_ABI_VERSION) {
-            snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected %u",
-                     g_rt_api.abi_version(), RN_M2V_RT_ABI_VERSION);
-            g_rt_state = -1;
         } else {
+            uint32_t (*abi_fn)(void) = NULL;
+            void *_abi_p = dlsym(h, "rn_m2v_rt_abi_version");
+            if (_abi_p) memcpy(&abi_fn, &_abi_p, sizeof(_abi_p));
+            uint32_t abi = abi_fn ? abi_fn() : 0u;
+            if (!abi_fn) {
+                snprintf(g_rt_err, sizeof(g_rt_err), "missing symbol rn_m2v_rt_abi_version");
+                g_rt_state = -1;
+            } else if (abi < 6u || abi > RN_M2V_RT_ABI_VERSION) {
+                snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected 6..%u",
+                         abi, RN_M2V_RT_ABI_VERSION);
+                g_rt_state = -1;
+            } else if (load_all_syms(h, abi) != 0) {
+                g_rt_state = -1;
+            }
+        }
+        if (g_rt_state == 0) {
             static char uid_cache[256];
             const char *cache_dir = getenv("RN_M2V_RT_CACHE");
             if (!cache_dir || !cache_dir[0]) {

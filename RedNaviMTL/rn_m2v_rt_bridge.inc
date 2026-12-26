@@ -228,7 +228,8 @@ static int rn_rt_query_surf_head(uint32_t surfId) {
     for (unsigned i = 0; i < 64; i++) {
         if (cache[i].id == surfId) {
             found = (int)i;
-            if ((now - cache[i].ts) * tb.numer / tb.denom < 4000000ull) {
+            const uint64_t ttl = (cache[i].head == 0 || cache[i].head == 1) ? 250000000ull : 4000000ull;
+            if ((now - cache[i].ts) * tb.numer / tb.denom < ttl) {
                 int hd = cache[i].head;
                 pthread_mutex_unlock(&g_rt_stage_mu);
                 return hd;
@@ -242,7 +243,8 @@ static int rn_rt_query_surf_head(uint32_t surfId) {
         const unsigned slot = found >= 0 ? (unsigned)found : (nextSlot++ & 63u);
         cache[slot] = (RNRTSurfHead){surfId, (int8_t)hd, now};
     } else {
-        if (found >= 0) cache[found].id = 0;
+        const unsigned slot = found >= 0 ? (unsigned)found : (nextSlot++ & 63u);
+        cache[slot] = (RNRTSurfHead){surfId, -1, now};
         hd = -1;
     }
     pthread_mutex_unlock(&g_rt_stage_mu);
@@ -277,34 +279,87 @@ static BOOL rn_rt_surf_should_present(uint32_t scanId, unsigned head) {
 typedef struct {
     size_t w, h;
     unsigned n, head;
-    rn_m2v_rt_texture *tex[3];
+    rn_m2v_rt_buffer  *buf[3];
+    uint32_t           pitch[3];
+    rn_m2v_rt_texture *cvt;   // lazy Private BGRA8 w x h for BGR10A2 convert + seeding
+    int                front; // last slot flipped (-1 unknown), under g_rt_stage_mu
 } RNRTScanSet;
 
-static rn_m2v_rt_texture *rn_rt_import_scanout_slot(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
-                                                    uint32_t sw, uint32_t sh, uint32_t sp, void *cpu, size_t len) {
-    rn_m2v_rt_tex_desc td;
-    memset(&td, 0, sizeof(td));
-    td.texture_type = MTLTextureType2D;
-    td.pixel_format = MTLPixelFormatBGRA8Unorm;
-    td.width = sw;
-    td.height = sh;
-    td.depth = 1;
-    td.mipmap_levels = 1;
-    td.sample_count = 1;
-    td.array_length = 1;
-    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-    td.storage_mode = 0;
+static rn_m2v_rt_buffer *rn_rt_import_scanout_buf(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
+                                                  uint32_t sw, uint32_t sh, uint32_t sp, void *cpu, size_t len) {
+    if (!cpu || ((uintptr_t)cpu & 4095u) != 0 || sp < sw * 4u || (sp & 3u) != 0 || !sh) {
+        rn_log("m2v-rt direct scanout: invalid BAR slot (%ux%u pitch=%u cpu=%p len=%zu)", sw, sh, sp, cpu, len);
+        return NULL;
+    }
+    const uint64_t il = (uint64_t)len & ~4095ull;
+    const uint64_t need = (uint64_t)sp * (uint64_t)(sh - 1u) + (uint64_t)sw * 4ull;
+    if (il < need) {
+        rn_log("m2v-rt direct scanout: BAR slot too small (il=%llu < need=%llu)", (unsigned long long)il, (unsigned long long)need);
+        return NULL;
+    }
     char err[256] = "";
-    rn_m2v_rt_texture *t = api->texture_import_host(rtdev, cpu, (uint64_t)len, 0, (uint64_t)sp, &td, err, sizeof(err));
-    if (!t) rn_log("m2v-rt direct scanout: texture_import_host(%ux%u pitch=%u) failed: %s", sw, sh, sp, err);
-    return t;
+    rn_m2v_rt_buffer *b = api->buffer_import_host(rtdev, cpu, il, err, sizeof(err));
+    if (!b) rn_log("m2v-rt direct scanout: buffer_import_host(%ux%u pitch=%u len=%llu) failed: %s", sw, sh, sp, (unsigned long long)il, err);
+    return b;
+}
+
+static rn_m2v_rt_texture *rn_rt_scan_cvt(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, RNRTScanSet *ss) {
+    if (!api || !rtdev || !ss) return NULL;
+    if (ss->cvt) return ss->cvt;
+    pthread_mutex_lock(&g_rt_stage_mu);
+    if (!ss->cvt) {
+        rn_m2v_rt_tex_desc td;
+        memset(&td, 0, sizeof(td));
+        td.texture_type = MTLTextureType2D;
+        td.pixel_format = MTLPixelFormatBGRA8Unorm;
+        td.width = (uint32_t)ss->w;
+        td.height = (uint32_t)ss->h;
+        td.depth = 1;
+        td.mipmap_levels = 1;
+        td.sample_count = 1;
+        td.array_length = 1;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storage_mode = 2; // Private VRAM
+        char err[256] = "";
+        ss->cvt = api->texture_create(rtdev, &td, err, sizeof(err));
+        if (!ss->cvt) rn_log("m2v-rt direct scanout: cvt(%zux%zu) failed: %s", ss->w, ss->h, err);
+    }
+    rn_m2v_rt_texture *r = ss->cvt;
+    pthread_mutex_unlock(&g_rt_stage_mu);
+    return r;
+}
+
+static bool g_rt_info_valid;
+static uint32_t g_rt_info_w, g_rt_info_h, g_rt_info_p, g_rt_info_n;
+static uint64_t g_rt_info_ts;
+static mach_timebase_info_data_t g_rt_info_tb;
+static pthread_mutex_t g_rt_scan_set_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void rn_rt_scan_info_invalidate(void) {
+    pthread_mutex_lock(&g_rt_scan_set_mu);
+    g_rt_info_valid = false;
+    g_rt_info_ts = 0;
+    pthread_mutex_unlock(&g_rt_scan_set_mu);
+}
+
+static BOOL rn_rt_nostage(void) {
+    static int v = -1;
+    static unsigned n;
+    if (v < 0 || (n++ & 63u) == 0) v = (access("/Users/Shared/rednavi-nostage", F_OK) == 0) ? 1 : 0;
+    return v != 0;
+}
+
+static BOOL rn_rt_scanout_dryrun(void) {
+    static int v = -1;
+    if (v < 0) v = (getenv("RN_M2V_SCANOUT_DRYRUN") != NULL) ? 1 : 0;
+    return v != 0;
 }
 
 static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
     static RNRTScanSet sets[32];
     static unsigned count;
     static RNRTScanSet *cur0, *cur1;
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t *mu_p = &g_rt_scan_set_mu;
     static dispatch_once_t once;
     static rn_rt_scanout_fn scan;
     static rn_rt_scanout_info_fn info;
@@ -325,10 +380,24 @@ static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
     static uint32_t p1W, p1H;
     static uint64_t p1NegTs;
     static mach_timebase_info_data_t p1Tb;
-    pthread_mutex_lock(&mu);
+    pthread_mutex_lock(mu_p);
     RNRTScanSet *r = NULL;
-    uint32_t bw0 = 0, bh0 = 0, bp0 = 0, n0 = 0;
-    const bool have0 = (info(&bw0, &bh0, &bp0, &n0) == 0 && bp0 >= bw0 * 4 && bw0 && bh0);
+    if (!g_rt_info_tb.denom) mach_timebase_info(&g_rt_info_tb);
+    const uint64_t infoNow = mach_absolute_time();
+    if (!g_rt_info_valid || (infoNow - g_rt_info_ts) * g_rt_info_tb.numer / g_rt_info_tb.denom >= 100000000ull ||
+        (w && h && (g_rt_info_w != w || g_rt_info_h != h))) {
+        uint32_t tw = 0, th = 0, tp = 0, tn = 0;
+        if (info(&tw, &th, &tp, &tn) == 0 && tp >= tw * 4 && tw && th) {
+            g_rt_info_valid = true;
+            g_rt_info_w = tw; g_rt_info_h = th; g_rt_info_p = tp; g_rt_info_n = tn;
+            g_rt_info_ts = infoNow;
+        } else {
+            g_rt_info_valid = false;
+            g_rt_info_ts = infoNow;
+        }
+    }
+    uint32_t bw0 = g_rt_info_w, bh0 = g_rt_info_h, bp0 = g_rt_info_p, n0 = g_rt_info_n;
+    const bool have0 = g_rt_info_valid && bp0 >= bw0 * 4 && bw0 && bh0;
     const bool match0 = have0 && bw0 == w && bh0 == h;
     uint32_t bw1 = 0, bh1 = 0, bp1 = 0;
     void *cpu1 = NULL;
@@ -350,9 +419,9 @@ static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
     if (match0 && !match1) targetHead = 0;
     else if (match1 && !match0) targetHead = 1;
     else if (match0 && match1) {
-        pthread_mutex_unlock(&mu);
+        pthread_mutex_unlock(mu_p);
         const int knownHead = surfId ? rn_rt_query_surf_head(surfId) : -1;
-        pthread_mutex_lock(&mu);
+        pthread_mutex_lock(mu_p);
         targetHead = (knownHead == 0 || knownHead == 1) ? knownHead : -1;
     }
 
@@ -363,15 +432,17 @@ static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
             if (sets[i].head == 0 && sets[i].w == w && sets[i].h == h && sets[i].n == wantN) r = &sets[i];
         if (!r && count < 32) {
             r = &sets[count++];
-            r->w = w; r->h = h; r->head = 0; r->n = 0;
+            memset(r, 0, sizeof(*r));
+            r->w = w; r->h = h; r->head = 0; r->front = -1;
             for (unsigned i = 0; i < wantN; i++) {
                 uint32_t sw = 0, sh = 0, sp = 0; void *cpu = NULL; size_t len = 0;
                 if (scan(i, &sw, &sh, &sp, &cpu, &len) || !cpu || sw != w || sh != h) break;
-                rn_m2v_rt_texture *st = rn_rt_import_scanout_slot(api, rtdev, sw, sh, sp, cpu, len);
-                if (!st) break;
-                r->tex[r->n++] = st;
+                rn_m2v_rt_buffer *sb = rn_rt_import_scanout_buf(api, rtdev, sw, sh, sp, cpu, len);
+                if (!sb) break;
+                r->pitch[r->n] = sp;
+                r->buf[r->n++] = sb;
             }
-            if (r->n) rn_log("m2v-rt direct scanout: imported %u display surfaces of %zux%zu (pipe 0)", r->n, w, h);
+            if (r->n) rn_log("m2v-rt direct scanout: imported %u display buffer(s) of %zux%zu (pipe 0)", r->n, w, h);
         }
         if (r) cur0 = r;
     } else if (targetHead == 1) {
@@ -382,24 +453,27 @@ static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
             if (!cpu1) (void)scan(3, &bw1, &bh1, &bp1, &cpu1, &len1);
             if (cpu1 && bw1 == w && bh1 == h && bp1 >= bw1 * 4) {
                 r = &sets[count++];
-                r->w = w; r->h = h; r->head = 1; r->n = 0;
-                rn_m2v_rt_texture *st0 = rn_rt_import_scanout_slot(api, rtdev, bw1, bh1, bp1, cpu1, len1);
-                if (st0) {
-                    r->tex[r->n++] = st0;
+                memset(r, 0, sizeof(*r));
+                r->w = w; r->h = h; r->head = 1; r->front = -1;
+                rn_m2v_rt_buffer *sb0 = rn_rt_import_scanout_buf(api, rtdev, bw1, bh1, bp1, cpu1, len1);
+                if (sb0) {
+                    r->pitch[r->n] = bp1;
+                    r->buf[r->n++] = sb0;
                     for (unsigned i = 1; i < 3; i++) {
                         uint32_t sw = 0, sh = 0, sp = 0; void *cpu = NULL; size_t len = 0;
                         if (scan(3u + i, &sw, &sh, &sp, &cpu, &len) || !cpu || sw != w || sh != h) break;
-                        rn_m2v_rt_texture *st = rn_rt_import_scanout_slot(api, rtdev, sw, sh, sp, cpu, len);
-                        if (!st) break;
-                        r->tex[r->n++] = st;
+                        rn_m2v_rt_buffer *sb = rn_rt_import_scanout_buf(api, rtdev, sw, sh, sp, cpu, len);
+                        if (!sb) break;
+                        r->pitch[r->n] = sp;
+                        r->buf[r->n++] = sb;
                     }
-                    rn_log("m2v-rt direct scanout: imported %u display surface(s) of %zux%zu (pipe 1)", r->n, w, h);
+                    rn_log("m2v-rt direct scanout: imported %u display buffer(s) of %zux%zu (pipe 1)", r->n, w, h);
                 }
             }
         }
         if (r) cur1 = r;
     }
-    pthread_mutex_unlock(&mu);
+    pthread_mutex_unlock(mu_p);
     return (r && r->n) ? r : NULL;
 }
 
@@ -422,7 +496,8 @@ static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
 }
 @end
 
-#define RN_RT_TILED_SLOTS 6
+#define RN_RT_TILED_SLOTS 4
+#define RN_RT_PLAIN_SLOTS 4
 typedef struct {
     NSUInteger plane;
     uint32_t pf;
@@ -430,28 +505,52 @@ typedef struct {
     uint32_t swizzleKey;
     __strong RNRTTexBox *texBox;
     uint32_t lastSeed;
+    uint32_t lastGen;
 } RNRTTiledSlot;
+
+typedef struct {
+    NSUInteger plane;
+    uint32_t basePf;
+    uint32_t w, h;
+    uint64_t poff;
+    uint64_t pbpr;
+    __strong RNRTTexBox *texBox;
+} RNRTPlainSlot;
 
 @interface RNRTBufBox : NSObject {
 @public
     rn_m2v_rt_buffer *buf;
     IOSurfaceRef surf;
+    int8_t form; // 0=UNSET, 1=INPLACE, 2=COPIED
     BOOL localWrite;
+    _Atomic uint32_t localGen;
     unsigned tiledCount;
     RNRTTiledSlot tiled[RN_RT_TILED_SLOTS];
+    unsigned plainCount;
+    RNRTPlainSlot plain[RN_RT_PLAIN_SLOTS];
 }
 @end
 @implementation RNRTBufBox
 - (void)dealloc {
     for (unsigned i = 0; i < tiledCount; i++) tiled[i].texBox = nil;
     tiledCount = 0;
+    for (unsigned i = 0; i < plainCount; i++) plain[i].texBox = nil;
+    plainCount = 0;
     if (buf && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->buffer_destroy(buf);
     buf = NULL;
     if (surf) { CFRelease(surf); surf = NULL; }
 }
 @end
 
-#define RN_RT_IOSURF_BUF_CAP 256
+static void rn_rt_note_local_write(id bufOwner) {
+    if (!bufOwner) return;
+    RNRTBufBox *bx = (RNRTBufBox *)bufOwner;
+    atomic_fetch_add(&bx->localGen, 1u);
+    bx->localWrite = YES;
+}
+
+#define RN_RT_IOSURF_BUF_CAP 64
+#define RN_RT_IOSURF_BUDGET_BYTES (256ull << 20)
 typedef struct {
     uint32_t sid;
     void *base;
@@ -461,15 +560,122 @@ typedef struct {
 
 static RNRTIoSurfBufEntry g_rt_iobufs[RN_RT_IOSURF_BUF_CAP];
 static unsigned g_rt_iobuf_count;
+static size_t g_rt_iobuf_bytes;
+static unsigned g_rt_iobuf_acq_n;
 
-// Cache host-imported rt::Buffer per IOSurface so multiple MTLTexture wrappers share the
-// exact same BlockId in metal2vulkan-runtime's over.rs. For read-only IOSurfaces (!localWrite),
-// also cache a seed-gated Form::Tiled texture in optimal VRAM so unchanged frames cost 0 PCIe DMA.
+static void rn_rt_iobuf_remove_at_locked(unsigned i) {
+    if (i >= g_rt_iobuf_count) return;
+    const size_t sz = g_rt_iobufs[i].allocSz;
+    if (g_rt_iobuf_bytes >= sz) g_rt_iobuf_bytes -= sz;
+    else g_rt_iobuf_bytes = 0;
+    for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
+    g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
+    g_rt_iobufs[g_rt_iobuf_count - 1].allocSz = 0;
+    g_rt_iobufs[g_rt_iobuf_count - 1].sid = 0;
+    g_rt_iobufs[g_rt_iobuf_count - 1].base = NULL;
+    g_rt_iobuf_count--;
+}
+
+static void rn_rt_iobuf_sweep_locked(size_t reserveBytes, unsigned reserveSlots) {
+    for (unsigned i = 0; i < g_rt_iobuf_count; ) {
+        if (g_rt_iobufs[i].box &&
+            g_rt_iobufs[i].box->surf &&
+            CFGetRetainCount(g_rt_iobufs[i].box->surf) == 1 &&
+            CFGetRetainCount((__bridge CFTypeRef)g_rt_iobufs[i].box) == 1) {
+            rn_rt_iobuf_remove_at_locked(i);
+        } else {
+            i++;
+        }
+    }
+    while (g_rt_iobuf_count > 0 &&
+           (g_rt_iobuf_count + reserveSlots > RN_RT_IOSURF_BUF_CAP ||
+            g_rt_iobuf_bytes + reserveBytes > RN_RT_IOSURF_BUDGET_BYTES)) {
+        rn_rt_iobuf_remove_at_locked(0);
+    }
+}
+
+static BOOL rn_rt_tiled_pf_ok(uint32_t pf) {
+    switch (pf) {
+    case 10: case 20: case 30: case 60: case 70: case 71:
+    case 80: case 81: case 90: case 94: case 110: case 115:
+        return YES;
+    default:
+        return NO;
+    }
+}
+
+static BOOL rn_rt_no_tiled_io(void) {
+    static int v = -1;
+    static unsigned n;
+    if (v < 0 || (n++ & 63u) == 0) {
+        v = (getenv("RN_M2V_NO_TILED_IO") != NULL ||
+             access("/Users/Shared/rednavi-notiled", F_OK) == 0 ||
+             access("/Users/Shared/rednavi-notiledio", F_OK) == 0) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+static BOOL rn_rt_no_seed_skip(void) {
+    static int v = -1;
+    static unsigned n;
+    if (v < 0 || (n++ & 63u) == 0) {
+        v = (access("/Users/Shared/rednavi-noseedskip", F_OK) == 0) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+static BOOL rn_rt_no_host_linear(void) {
+    static int v = -1;
+    static unsigned n;
+    if (v < 0 || (n++ & 63u) == 0) {
+        v = (getenv("RN_M2V_NO_HOST_LINEAR") != NULL ||
+             access("/Users/Shared/rednavi-nohostlinear", F_OK) == 0) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+static inline uint32_t rn_rt_base_pf(uint32_t pf) {
+    if (pf == MTLPixelFormatBGRA8Unorm_sRGB) return (uint32_t)MTLPixelFormatBGRA8Unorm;
+    return pf;
+}
+
+static inline BOOL rn_rt_is_default_swz(const uint8_t sw[4]) {
+    const BOOL allZero = (sw[0] == 0 && sw[1] == 0 && sw[2] == 0 && sw[3] == 0);
+    const BOOL ident = (sw[0] == MTLTextureSwizzleRed && sw[1] == MTLTextureSwizzleGreen &&
+                        sw[2] == MTLTextureSwizzleBlue && sw[3] == MTLTextureSwizzleAlpha);
+    return allZero || ident;
+}
+
+static rn_m2v_rt_texture *rn_rt_make_over_buf_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
+                                                   RNRTBufBox *box, const rn_m2v_rt_tex_desc *td,
+                                                   uint64_t poff, uint64_t pbpr,
+                                                   char *err, size_t errlen) {
+    const BOOL noHostLin = rn_rt_no_host_linear();
+    const BOOL haveEx = (api->texture_create_over_buffer_ex != NULL && api->texture_in_place != NULL);
+    rn_m2v_rt_texture *rt = NULL;
+    if (box->form == 0 && !noHostLin && haveEx) {
+        rt = api->texture_create_over_buffer_ex(rtdev, box->buf, td, poff, pbpr, RN_M2V_OVER_HOST_IN_PLACE, err, errlen);
+        if (rt) box->form = api->texture_in_place(rt) ? 1 : 2;
+    } else if (box->form == 1 && haveEx) {
+        rt = api->texture_create_over_buffer_ex(rtdev, box->buf, td, poff, pbpr, RN_M2V_OVER_HOST_IN_PLACE, err, errlen);
+    } else {
+        rt = api->texture_create_over_buffer(rtdev, box->buf, td, poff, pbpr, err, errlen);
+        if (rt && box->form == 0) box->form = 2;
+    }
+    return rt;
+}
+
+// Cache host-imported rt::Buffer per IOSurface with a 64-entry / 256 MB budget cap.
+// Both tiled[] and plain[] store ONE root VkImage per (plane, basePf, w, h) with default swizzle
+// and PixelFormatView; sRGB or custom-swizzle callers receive a texture view over the shared root.
 static RNRTBufBox *rn_rt_iosurf_buf_locked(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
                                            IOSurfaceRef io, void *base, size_t allocSz,
                                            char *err, size_t errlen) {
     const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
     if (!sid) return nil;
+    if (((++g_rt_iobuf_acq_n) & 15u) == 0 || g_rt_iobuf_bytes > RN_RT_IOSURF_BUDGET_BYTES) {
+        rn_rt_iobuf_sweep_locked(0, 0);
+    }
     for (unsigned i = 0; i < g_rt_iobuf_count; i++) {
         if (g_rt_iobufs[i].sid == sid && g_rt_iobufs[i].base == base && g_rt_iobufs[i].allocSz == allocSz) {
             RNRTIoSurfBufEntry hit = g_rt_iobufs[i];
@@ -482,39 +688,38 @@ static RNRTBufBox *rn_rt_iosurf_buf_locked(const rn_m2v_rt_api *api, rn_m2v_rt_d
     }
     for (unsigned i = 0; i < g_rt_iobuf_count; ) {
         if (g_rt_iobufs[i].sid == sid || g_rt_iobufs[i].base == base) {
-            for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
-            g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
-            g_rt_iobuf_count--;
+            rn_rt_iobuf_remove_at_locked(i);
         } else {
             i++;
         }
+    }
+    if (g_rt_iobuf_count >= RN_RT_IOSURF_BUF_CAP ||
+        g_rt_iobuf_bytes + allocSz > RN_RT_IOSURF_BUDGET_BYTES) {
+        rn_rt_iobuf_sweep_locked(allocSz, 1);
     }
     rn_m2v_rt_buffer *rb = api->buffer_import_host(rtdev, base, (uint64_t)allocSz, err, errlen);
     if (!rb) return nil;
     RNRTBufBox *box = [RNRTBufBox new];
     box->buf = rb;
     box->surf = (IOSurfaceRef)CFRetain(io);
-    if (g_rt_iobuf_count >= RN_RT_IOSURF_BUF_CAP) {
-        for (unsigned j = 0; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
-        g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
-        g_rt_iobuf_count--;
-    }
     g_rt_iobufs[g_rt_iobuf_count++] = (RNRTIoSurfBufEntry){ sid, base, allocSz, box };
+    g_rt_iobuf_bytes += allocSz;
     return box;
 }
 
 static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
                                      IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz,
-                                     uint64_t poff, uint64_t pbpr, const rn_m2v_rt_tex_desc *td,
+                                     uint64_t poff, uint64_t pbpr, uint32_t rawDescUsage, BOOL isDispScan,
+                                     const rn_m2v_rt_tex_desc *td,
                                      rn_m2v_rt_texture **outTex, __strong id *outTexOwner,
                                      __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled,
                                      uint32_t *outSeed, char *err, size_t errlen) {
-    static int noTiledIo = -1;
-    if (noTiledIo < 0) noTiledIo = (getenv("RN_M2V_NO_TILED_IO") != NULL || access("/Users/Shared/rednavi-notiledio", F_OK) == 0) ? 1 : 0;
     if (!api || !rtdev || !io || !base || !allocSz || !td) return NO;
     const BOOL isWritable = (td->usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
-    const uint32_t swzKey = (uint32_t)td->swizzle[0] | ((uint32_t)td->swizzle[1] << 8) |
-                            ((uint32_t)td->swizzle[2] << 16) | ((uint32_t)td->swizzle[3] << 24);
+    const uint32_t basePf = rn_rt_base_pf(td->pixel_format);
+    const BOOL defSwz = rn_rt_is_default_swz(td->swizzle);
+    const BOOL needView = (td->pixel_format != basePf) || !defSwz;
+    const BOOL noTiled = rn_rt_no_tiled_io();
     @synchronized ([RNRTBufBox class]) {
         RNRTBufBox *box = rn_rt_iosurf_buf_locked(api, rtdev, io, base, allocSz, err, errlen);
         if (!box || !box->buf) return NO;
@@ -523,49 +728,115 @@ static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device 
             for (unsigned i = 0; i < box->tiledCount; i++) box->tiled[i].texBox = nil;
             box->tiledCount = 0;
         }
-        if (!noTiledIo && !isWritable && !box->localWrite &&
-            td->texture_type == MTLTextureType2D && td->mipmap_levels <= 1 && td->sample_count <= 1) {
-            const uint32_t curSeed = IOSurfaceGetSeed(io);
+        const BOOL allowTiled = rn_is_ws() && !noTiled && !isDispScan &&
+                                (rawDescUsage == MTLTextureUsageShaderRead) &&
+                                td->texture_type == MTLTextureType2D &&
+                                td->sample_count == 1 &&
+                                td->mipmap_levels == 1 &&
+                                rn_rt_tiled_pf_ok(basePf) &&
+                                !box->localWrite;
+        if (allowTiled) {
+            RNRTTiledSlot *foundSlot = NULL;
             for (unsigned i = 0; i < box->tiledCount; i++) {
                 RNRTTiledSlot *sl = &box->tiled[i];
-                if (sl->plane == plane && sl->pf == td->pixel_format &&
-                    sl->w == td->width && sl->h == td->height && sl->swizzleKey == swzKey && sl->texBox) {
-                    if (curSeed != sl->lastSeed) {
-                        char derr[128] = "";
-                        (void)api->texture_did_modify_data(sl->texBox->tex, derr, sizeof(derr));
-                        sl->lastSeed = curSeed;
+                if (sl->plane == plane && sl->pf == basePf &&
+                    sl->w == td->width && sl->h == td->height && sl->texBox) {
+                    foundSlot = sl;
+                    break;
+                }
+            }
+            if (!foundSlot) {
+                rn_m2v_rt_tex_desc rootTd = *td;
+                rootTd.pixel_format = basePf;
+                rootTd.usage |= MTLTextureUsagePixelFormatView;
+                memset(rootTd.swizzle, 0, sizeof(rootTd.swizzle));
+                rn_m2v_rt_texture *tt = api->texture_create_tiled_over_buffer(rtdev, box->buf, &rootTd, poff, pbpr, err, errlen);
+                if (tt) {
+                    RNRTTexBox *tb = [RNRTTexBox boxWithTexture:tt];
+                    const uint32_t seed0 = IOSurfaceGetSeed(io);
+                    const uint32_t gen0 = atomic_load(&box->localGen);
+                    if (box->tiledCount >= RN_RT_TILED_SLOTS) {
+                        for (unsigned j = 0; j + 1 < box->tiledCount; j++) box->tiled[j] = box->tiled[j + 1];
+                        box->tiled[box->tiledCount - 1].texBox = nil;
+                        box->tiledCount--;
                     }
-                    *outTex = sl->texBox->tex;
-                    if (outTexOwner) *outTexOwner = sl->texBox;
+                    box->tiled[box->tiledCount++] = (RNRTTiledSlot){ plane, basePf, td->width, td->height, 0u, tb, seed0, gen0 };
+                    foundSlot = &box->tiled[box->tiledCount - 1];
+                }
+            }
+            if (foundSlot && foundSlot->texBox) {
+                if (!needView) {
+                    *outTex = foundSlot->texBox->tex;
+                    if (outTexOwner) *outTexOwner = foundSlot->texBox;
                     if (outBufOwner) *outBufOwner = box;
                     if (outBorrowed) *outBorrowed = YES;
                     if (outSeedTiled) *outSeedTiled = YES;
-                    if (outSeed) *outSeed = curSeed;
+                    if (outSeed) *outSeed = foundSlot->lastSeed;
+                    return YES;
+                }
+                rn_m2v_rt_texture *vt = api->texture_create_view(
+                    rtdev, foundSlot->texBox->tex, td->pixel_format, td->texture_type,
+                    0, 1, 0, 1, defSwz ? NULL : td->swizzle, err, errlen);
+                if (vt) {
+                    *outTex = vt;
+                    if (outTexOwner) *outTexOwner = foundSlot->texBox; // retains tiled root for seed/demote
+                    if (outBufOwner) *outBufOwner = box;
+                    if (outBorrowed) *outBorrowed = NO;
+                    if (outSeedTiled) *outSeedTiled = YES;
+                    if (outSeed) *outSeed = foundSlot->lastSeed;
                     return YES;
                 }
             }
-            rn_m2v_rt_texture *tt = api->texture_create_tiled_over_buffer(rtdev, box->buf, td, poff, pbpr, err, errlen);
-            if (tt) {
-                RNRTTexBox *tb = [RNRTTexBox boxWithTexture:tt];
-                if (box->tiledCount >= RN_RT_TILED_SLOTS) {
-                    for (unsigned j = 0; j + 1 < box->tiledCount; j++) box->tiled[j] = box->tiled[j + 1];
-                    box->tiled[box->tiledCount - 1].texBox = nil;
-                    box->tiledCount--;
-                }
-                box->tiled[box->tiledCount++] = (RNRTTiledSlot){ plane, td->pixel_format, td->width, td->height, swzKey, tb, curSeed };
-                *outTex = tb->tex;
-                if (outTexOwner) *outTexOwner = tb;
-                if (outBufOwner) *outBufOwner = box;
-                if (outBorrowed) *outBorrowed = YES;
-                if (outSeedTiled) *outSeedTiled = YES;
-                if (outSeed) *outSeed = curSeed;
-                return YES;
+        }
+        // Plain over-buffer root (shared across sRGB/swizzle views; never mixes InPlace and Copied on one box).
+        RNRTPlainSlot *foundPlain = NULL;
+        for (unsigned i = 0; i < box->plainCount; i++) {
+            RNRTPlainSlot *pl = &box->plain[i];
+            if (pl->plane == plane && pl->basePf == basePf &&
+                pl->w == td->width && pl->h == td->height &&
+                pl->poff == poff && pl->pbpr == pbpr && pl->texBox) {
+                foundPlain = pl;
+                break;
             }
         }
-        rn_m2v_rt_texture *rt = api->texture_create_over_buffer(rtdev, box->buf, td, poff, pbpr, err, errlen);
-        if (!rt) return NO;
-        *outTex = rt;
-        if (outTexOwner) *outTexOwner = nil;
+        if (!foundPlain) {
+            rn_m2v_rt_tex_desc rootTd = *td;
+            rootTd.pixel_format = basePf;
+            rootTd.usage |= (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
+            memset(rootTd.swizzle, 0, sizeof(rootTd.swizzle));
+            rn_m2v_rt_texture *rt = rn_rt_make_over_buf_tex(api, rtdev, box, &rootTd, poff, pbpr, err, errlen);
+            if (!rt) {
+                // Retry with caller's exact usage flags (e.g. formats without ShaderWrite/RenderTarget).
+                rootTd = *td;
+                rootTd.pixel_format = basePf;
+                memset(rootTd.swizzle, 0, sizeof(rootTd.swizzle));
+                rt = rn_rt_make_over_buf_tex(api, rtdev, box, &rootTd, poff, pbpr, err, errlen);
+            }
+            if (!rt) return NO;
+            RNRTTexBox *pb = [RNRTTexBox boxWithTexture:rt];
+            if (box->plainCount >= RN_RT_PLAIN_SLOTS) {
+                for (unsigned j = 0; j + 1 < box->plainCount; j++) box->plain[j] = box->plain[j + 1];
+                box->plain[box->plainCount - 1].texBox = nil;
+                box->plainCount--;
+            }
+            box->plain[box->plainCount++] = (RNRTPlainSlot){ plane, basePf, td->width, td->height, poff, pbpr, pb };
+            foundPlain = &box->plain[box->plainCount - 1];
+        }
+        if (!needView) {
+            *outTex = foundPlain->texBox->tex;
+            if (outTexOwner) *outTexOwner = foundPlain->texBox;
+            if (outBufOwner) *outBufOwner = box;
+            if (outBorrowed) *outBorrowed = YES;
+            if (outSeedTiled) *outSeedTiled = NO;
+            if (outSeed) *outSeed = IOSurfaceGetSeed(io);
+            return YES;
+        }
+        rn_m2v_rt_texture *vt = api->texture_create_view(
+            rtdev, foundPlain->texBox->tex, td->pixel_format, td->texture_type,
+            0, 1, 0, 1, defSwz ? NULL : td->swizzle, err, errlen);
+        if (!vt) return NO;
+        *outTex = vt;
+        if (outTexOwner) *outTexOwner = foundPlain->texBox;
         if (outBufOwner) *outBufOwner = box;
         if (outBorrowed) *outBorrowed = NO;
         if (outSeedTiled) *outSeedTiled = NO;
@@ -574,78 +845,256 @@ static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device 
     }
 }
 
+static void rn_rt_demote(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, RedNaviMTLTexture *r) {
+    if (!api || !rtdev || !r || !r->rtSeedTiled) return;
+    RNRTBufBox *box = (RNRTBufBox *)r->rtBufOwner;
+    if (!box || !box->buf) return;
+    rn_m2v_rt_tex_desc td;
+    memset(&td, 0, sizeof(td));
+    td.texture_type = (uint32_t)r->ttype;
+    td.pixel_format = (uint32_t)r->pf;
+    td.width = (uint32_t)MAX((NSUInteger)1, r->w);
+    td.height = (uint32_t)MAX((NSUInteger)1, r->h);
+    td.depth = 1;
+    td.mipmap_levels = 1;
+    td.sample_count = 1;
+    td.array_length = 1;
+    td.usage = r->usage_ ? (uint32_t)r->usage_ : (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+    td.storage_mode = 0;
+    td.swizzle[0] = (uint8_t)r->swz.red;
+    td.swizzle[1] = (uint8_t)r->swz.green;
+    td.swizzle[2] = (uint8_t)r->swz.blue;
+    td.swizzle[3] = (uint8_t)r->swz.alpha;
+    char err[256] = "";
+    rn_m2v_rt_texture *nt = rn_rt_make_over_buf_tex(api, rtdev, box, &td, r->rtPoff, r->rtPbpr, err, sizeof(err));
+    if (!nt) {
+        rn_log("m2v-rt: demote over_buffer(%lux%lu pf=%lu) failed: %s", (unsigned long)r->w, (unsigned long)r->h, (unsigned long)r->pf, err);
+        return;
+    }
+    @synchronized ([RNRTBufBox class]) {
+        box->localWrite = YES;
+        for (unsigned i = 0; i < box->tiledCount; ) {
+            if (box->tiled[i].texBox && (box->tiled[i].texBox == r->rtTexOwner || box->tiled[i].texBox->tex == r->rtTex)) {
+                for (unsigned j = i; j + 1 < box->tiledCount; j++) box->tiled[j] = box->tiled[j + 1];
+                box->tiled[box->tiledCount - 1].texBox = nil;
+                box->tiledCount--;
+            } else {
+                i++;
+            }
+        }
+    }
+    if (r->rtTex && !r->rtTexBorrowed) api->texture_destroy(r->rtTex);
+    r->rtTex = nt;
+    r->rtSeedTiled = NO;
+    r->rtTexBorrowed = NO;
+    r->rtTexOwner = nil;
+    r->rtGen++;
+}
+
+static void rn_rt_refresh_view(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, RedNaviMTLTexture *t) {
+    if (!api || !rtdev || !t || !t->parent || !t->parent->rtTex) return;
+    if (t->parent->rtGen == t->rtGenSeen) return;
+    uint8_t swa[4] = { (uint8_t)t->swz.red, (uint8_t)t->swz.green, (uint8_t)t->swz.blue, (uint8_t)t->swz.alpha };
+    char err[256] = "";
+    rn_m2v_rt_texture *vt = api->texture_create_view(
+        rtdev, t->parent->rtTex, (uint32_t)t->pf, (uint32_t)t->rtViewType,
+        (uint32_t)t->rtViewLevels.location, (uint32_t)MAX((NSUInteger)1, t->rtViewLevels.length),
+        (uint32_t)t->rtViewSlices.location, (uint32_t)MAX((NSUInteger)1, t->rtViewSlices.length),
+        t->rtHasSwz ? swa : NULL, err, sizeof(err));
+    if (!vt) {
+        rn_log("m2v-rt: view rebuild after demote failed: %s", err);
+        return;
+    }
+    if (t->rtTex && !t->rtTexBorrowed) api->texture_destroy(t->rtTex);
+    t->rtTex = vt;
+    t->rtTexBorrowed = NO;
+    t->rtTexOwner = nil;
+    t->rtGenSeen = t->parent->rtGen;
+}
+
 static void rn_rt_iosurf_check_seed(const rn_m2v_rt_api *api, RedNaviMTLTexture *root) {
     if (!api || !root || !root->surf || !root->rtSeedTiled || !root->rtTex) return;
     RNRTBufBox *box = (RNRTBufBox *)root->rtBufOwner;
     if (!box) return;
     const uint32_t curSeed = IOSurfaceGetSeed(root->surf);
+    const uint32_t curGen = atomic_load(&box->localGen);
+    const BOOL force = rn_rt_no_seed_skip() || (root->w * root->h < 65536);
     @synchronized ([RNRTBufBox class]) {
-        if (box->localWrite) {
-            char derr[128] = "";
-            (void)api->texture_did_modify_data(root->rtTex, derr, sizeof(derr));
-            root->surfSeed = curSeed;
-            return;
-        }
         for (unsigned i = 0; i < box->tiledCount; i++) {
             RNRTTiledSlot *sl = &box->tiled[i];
-            if (sl->texBox && sl->texBox->tex == root->rtTex) {
-                if (curSeed != sl->lastSeed) {
-                    char derr[128] = "";
-                    (void)api->texture_did_modify_data(root->rtTex, derr, sizeof(derr));
+            if (sl->texBox && (sl->texBox == root->rtTexOwner || sl->texBox->tex == root->rtTex)) {
+                if (force || curSeed != sl->lastSeed || curGen != sl->lastGen) {
                     sl->lastSeed = curSeed;
+                    sl->lastGen = curGen;
+                    char derr[128] = "";
+                    (void)api->texture_did_modify_data(sl->texBox->tex, derr, sizeof(derr));
                 }
                 root->surfSeed = curSeed;
                 return;
             }
         }
-        if (curSeed != root->surfSeed) {
-            char derr[128] = "";
-            (void)api->texture_did_modify_data(root->rtTex, derr, sizeof(derr));
+        if (force || curSeed != root->surfSeed) {
             root->surfSeed = curSeed;
+            char derr[128] = "";
+            rn_m2v_rt_texture *target = root->rtTexOwner ? ((RNRTTexBox *)root->rtTexOwner)->tex : root->rtTex;
+            if (target) (void)api->texture_did_modify_data(target, derr, sizeof(derr));
         }
     }
 }
 
-typedef struct { uint32_t sid; uint64_t gen; } RNRTScanGenEntry;
+typedef struct { uint32_t sid; unsigned head; uint64_t gen; } RNRTScanGenEntry;
 static RNRTScanGenEntry g_rt_scan_gens[64];
 static unsigned g_rt_scan_gen_count;
 static os_unfair_lock g_rt_scan_gen_mu = OS_UNFAIR_LOCK_INIT;
 
-static uint64_t rn_rt_scan_gen_bump(uint32_t sid) {
+static uint64_t rn_rt_scan_gen_bump(unsigned head, uint32_t sid) {
     if (!sid) return 0;
     os_unfair_lock_lock(&g_rt_scan_gen_mu);
     for (unsigned i = 0; i < g_rt_scan_gen_count; i++) {
-        if (g_rt_scan_gens[i].sid == sid) {
+        if (g_rt_scan_gens[i].sid == sid && g_rt_scan_gens[i].head == head) {
             uint64_t g = ++g_rt_scan_gens[i].gen;
             os_unfair_lock_unlock(&g_rt_scan_gen_mu);
             return g;
         }
     }
-    const unsigned idx = (g_rt_scan_gen_count < 64) ? g_rt_scan_gen_count++ : (sid & 63u);
-    g_rt_scan_gens[idx] = (RNRTScanGenEntry){ sid, 1u };
+    const unsigned idx = (g_rt_scan_gen_count < 64) ? g_rt_scan_gen_count++ : ((sid ^ (head * 17u)) & 63u);
+    g_rt_scan_gens[idx] = (RNRTScanGenEntry){ sid, head, 1u };
     os_unfair_lock_unlock(&g_rt_scan_gen_mu);
     return 1u;
 }
 
-static uint64_t rn_rt_scan_gen_cur(uint32_t sid) {
+static uint64_t rn_rt_scan_gen_cur(unsigned head, uint32_t sid) {
     if (!sid) return 0;
     os_unfair_lock_lock(&g_rt_scan_gen_mu);
     uint64_t g = 0;
     for (unsigned i = 0; i < g_rt_scan_gen_count; i++) {
-        if (g_rt_scan_gens[i].sid == sid) { g = g_rt_scan_gens[i].gen; break; }
+        if (g_rt_scan_gens[i].sid == sid && g_rt_scan_gens[i].head == head) { g = g_rt_scan_gens[i].gen; break; }
     }
     os_unfair_lock_unlock(&g_rt_scan_gen_mu);
     return g;
 }
 
-static dispatch_queue_t rn_rt_reap_queue(void) {
+static uint32_t rn_rt_presenting_scan_sid(RedNaviMTLCommandBuffer *cb, size_t *outW, size_t *outH) {
+    uint32_t sid = 0;
+    size_t sw = 0, sh = 0;
+    for (id rec in cb->records) {
+        if (![rec isKindOfClass:[RNRenderPass class]]) continue;
+        RNRenderPass *rp = rec;
+        if (rp->nt == 0 || !rp->tex[0]) continue;
+        RedNaviMTLTexture *r0 = rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0];
+        if (!r0->displayScan || !r0->surf) continue;
+        BOOL onlyFills = (rp->draws.count > 0 ? YES : (rp->rtLoad[0] == 2u));
+        for (RNDraw *dk in rp->draws) {
+            if (!dk->pso || !dk->pso->names[1] || ![dk->pso->names[1] hasPrefix:@"ColorFill"]) {
+                onlyFills = NO;
+                break;
+            }
+        }
+        if (!onlyFills) {
+            sid = (uint32_t)IOSurfaceGetID(r0->surf);
+            sw = r0->w;
+            sh = r0->h;
+        }
+    }
+    if (outW) *outW = sw;
+    if (outH) *outH = sh;
+    return sid;
+}
+
+static _Atomic int g_rt_async_out;
+static pthread_mutex_t g_rt_async_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rt_async_cv = PTHREAD_COND_INITIALIZER;
+
+static dispatch_queue_t rn_rt_tail_queue(void) {
     static dispatch_queue_t q;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         dispatch_queue_attr_t a = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-        q = dispatch_queue_create("rednavi.rt.reap", a);
+        q = dispatch_queue_create("rednavi.rt.tail", a);
     });
     return q;
+}
+
+typedef struct {
+    void *cbRef;
+    rn_m2v_rt_cb *rcb;
+    int status;
+    char msg[512];
+} RNRTAsyncDone;
+
+static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb);
+
+static void rn_rt_async_tail(void *arg) {
+    RNRTAsyncDone *m = (RNRTAsyncDone *)arg;
+    RedNaviMTLCommandBuffer *cb = (__bridge_transfer RedNaviMTLCommandBuffer *)m->cbRef;
+    const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+    if (m->rcb && api) api->cb_destroy(m->rcb);
+    if (m->status != 0) {
+        [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async: %s", m->msg[0] ? m->msg : "error"]];
+    }
+    cb->gpuEnd = rn_media_time();
+    cb->bodyEndT = cb->gpuEnd;
+    rn_rt_finish_cb(cb);
+    cb->records = nil;
+    free(m);
+    pthread_mutex_lock(&g_rt_async_mu);
+    atomic_fetch_sub(&g_rt_async_out, 1);
+    pthread_cond_broadcast(&g_rt_async_cv);
+    pthread_mutex_unlock(&g_rt_async_mu);
+}
+
+static void rn_rt_async_done(void *ctx, int status, const char *msg) {
+    RNRTAsyncDone *m = (RNRTAsyncDone *)ctx;
+    m->status = status;
+    if (msg && msg[0]) snprintf(m->msg, sizeof(m->msg), "%s", msg);
+    else m->msg[0] = '\0';
+    dispatch_async_f(rn_rt_tail_queue(), m, rn_rt_async_tail);
+}
+
+static void rn_rt_async_drain(uint64_t timeout_ms) {
+    if (atomic_load(&g_rt_async_out) <= 0) return;
+    pthread_mutex_lock(&g_rt_async_mu);
+    if (timeout_ms == 0) {
+        while (atomic_load(&g_rt_async_out) > 0) {
+            pthread_cond_wait(&g_rt_async_cv, &g_rt_async_mu);
+        }
+    } else {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += (time_t)(timeout_ms / 1000ull);
+        ts.tv_nsec += (long)((timeout_ms % 1000ull) * 1000000ull);
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+        while (atomic_load(&g_rt_async_out) > 0) {
+            if (pthread_cond_timedwait(&g_rt_async_cv, &g_rt_async_mu, &ts) != 0) break;
+        }
+    }
+    pthread_mutex_unlock(&g_rt_async_mu);
+}
+
+static void rn_rt_metrics_report(void) {
+    const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+    rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
+    if (!api || !rtdev || !api->metrics) return;
+    rn_m2v_rt_metrics m;
+    memset(&m, 0, sizeof(m));
+    if (api->metrics(rtdev, &m) != 0) return;
+    static rn_m2v_rt_metrics prev;
+    static BOOL havePrev;
+    if (!havePrev) {
+        prev = m;
+        havePrev = YES;
+        return;
+    }
+    const uint64_t dFills = m.tiled_fills - prev.tiled_fills;
+    const uint64_t dFillB = m.tiled_fill_bytes - prev.tiled_fill_bytes;
+    const uint64_t dCopied = m.bytes_copied - prev.bytes_copied;
+    const uint64_t dOver = m.over_copies - prev.over_copies;
+    const uint64_t dSubs = m.submissions - prev.submissions;
+    prev = m;
+    rn_log("m2v-rt metrics (5s): tiled_fills=%llu (%.1f MB), bytes_copied=%.1f MB, over_copies=%llu, submits=%llu",
+           (unsigned long long)dFills, (double)dFillB / 1048576.0,
+           (double)dCopied / 1048576.0, (unsigned long long)dOver,
+           (unsigned long long)dSubs);
 }
 
 #define RN_RT_DVRAM_CAP 64
@@ -810,21 +1259,49 @@ static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, siz
             e->sid = sid; e->head = head; e->w = w; e->h = h; e->vramPf = wantPf;
             e->vramBox = [RNRTTexBox boxWithTexture:vr];
             e->srgbBox = nil;
-            rn_m2v_rt_texture *seed = (g_rt_last_shown[head] && g_rt_last_shown[head]->tex &&
-                                       g_rt_last_shown_w[head] == w && g_rt_last_shown_h[head] == h)
-                ? g_rt_last_shown[head]->tex : ss->tex[0];
-            const MTLPixelFormat seedPf = (g_rt_last_shown[head] && seed == g_rt_last_shown[head]->tex)
-                ? g_rt_last_shown_pf[head] : MTLPixelFormatBGRA8Unorm;
-            if (seed && !getenv("RN_M2V_SCANOUT_DRYRUN")) {
-                if (seedPf == wantPf) {
-                    (void)rn_rt_oneshot_copy_tex(api, rtdev, seed, vr, (uint32_t)w, (uint32_t)h);
-                } else if (g_rt_scan_dev) {
-                    char serr[256] = "";
-                    rn_m2v_rt_cb *scb = api->cb_create(rtdev, serr, sizeof(serr));
-                    if (scb) {
-                        if (rn_rt_encode_scanout_convert(api, g_rt_scan_dev, scb, seed, vr, wantPf, (uint32_t)w, (uint32_t)h, serr, sizeof(serr)) == 0)
-                            (void)api->cb_commit_and_wait(scb, serr, sizeof(serr));
-                        api->cb_destroy(scb);
+            if (!rn_rt_scanout_dryrun()) {
+                if (g_rt_last_shown[head] && g_rt_last_shown[head]->tex &&
+                    g_rt_last_shown_w[head] == w && g_rt_last_shown_h[head] == h) {
+                    rn_m2v_rt_texture *seed = g_rt_last_shown[head]->tex;
+                    const MTLPixelFormat seedPf = g_rt_last_shown_pf[head];
+                    if (seedPf == wantPf) {
+                        (void)rn_rt_oneshot_copy_tex(api, rtdev, seed, vr, (uint32_t)w, (uint32_t)h);
+                    } else if (g_rt_scan_dev) {
+                        char serr[256] = "";
+                        rn_m2v_rt_cb *scb = api->cb_create(rtdev, serr, sizeof(serr));
+                        if (scb) {
+                            if (rn_rt_encode_scanout_convert(api, g_rt_scan_dev, scb, seed, vr, wantPf, (uint32_t)w, (uint32_t)h, serr, sizeof(serr)) == 0)
+                                (void)api->cb_commit_and_wait(scb, serr, sizeof(serr));
+                            api->cb_destroy(scb);
+                        }
+                    }
+                } else {
+                    pthread_mutex_lock(&g_rt_stage_mu);
+                    int f = (ss->front >= 0 && (unsigned)ss->front < ss->n) ? ss->front : 0;
+                    pthread_mutex_unlock(&g_rt_stage_mu);
+                    rn_m2v_rt_buffer *fbuf = (f >= 0 && (unsigned)f < ss->n) ? ss->buf[f] : NULL;
+                    const uint64_t fbpr = (f >= 0 && (unsigned)f < ss->n) ? (uint64_t)ss->pitch[f] : 0ull;
+                    if (fbuf && fbpr) {
+                        char serr[256] = "";
+                        rn_m2v_rt_cb *scb = api->cb_create(rtdev, serr, sizeof(serr));
+                        if (scb) {
+                            rn_m2v_rt_texture *bDst = (wantPf == MTLPixelFormatBGRA8Unorm) ? vr : rn_rt_scan_cvt(api, rtdev, ss);
+                            if (bDst) {
+                                rn_m2v_rt_blit_enc *mb = api->blit_begin(scb, serr, sizeof(serr));
+                                if (mb) {
+                                    int brc = api->blit_copy_buf_to_tex(mb, fbuf, 0, fbpr, fbpr * (uint64_t)h,
+                                                                        (uint32_t)w, (uint32_t)h, 1,
+                                                                        bDst, 0, 0, 0, 0, 0, serr, sizeof(serr));
+                                    api->blit_end(mb);
+                                    if (brc == 0 && bDst != vr && g_rt_scan_dev) {
+                                        brc = rn_rt_encode_scanout_convert(api, g_rt_scan_dev, scb, bDst, vr, wantPf,
+                                                                           (uint32_t)w, (uint32_t)h, serr, sizeof(serr));
+                                    }
+                                    if (brc == 0) (void)api->cb_commit_and_wait(scb, serr, sizeof(serr));
+                                }
+                            }
+                            api->cb_destroy(scb);
+                        }
                     }
                 }
             }
@@ -853,10 +1330,8 @@ static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, siz
     }
 }
 
-static rn_m2v_rt_texture *rn_rt_stage_lease(uint32_t id, size_t w, size_t h, uint32_t *slot, uint32_t *headOut) {
-    static int nostage = -1;
-    if (nostage < 0) nostage = access("/Users/Shared/rednavi-nostage", F_OK) == 0;
-    if (nostage || !id) return NULL;
+static RNRTScanSet *rn_rt_stage_lease(uint32_t id, size_t w, size_t h, uint32_t *slot, uint32_t *headOut) {
+    if (rn_rt_nostage() || !id) return NULL;
     rn_rt_present_fn present = rn_rt_present_sym();
     RNRTScanSet *set = present ? rn_rt_scan_set(id, w, h) : NULL;
     if (!set || (set->head != 0u && set->head != 1u) || set->n != 3u) return NULL;
@@ -865,10 +1340,10 @@ static rn_m2v_rt_texture *rn_rt_stage_lease(uint32_t id, size_t w, size_t h, uin
     rn_rt_stage_id_locked(present, id);
     int r = present(leaseCmd, 0);
     pthread_mutex_unlock(&g_rt_stage_mu);
-    if (r < 0 || r > 2) return NULL;
+    if (r < 0 || r > 2) { rn_rt_scan_info_invalidate(); return NULL; }
     *slot = (uint32_t)r;
     if (headOut) *headOut = set->head;
-    return set->tex[r];
+    return set;
 }
 
 static int rn_rt_stage_commit(uint32_t head, uint32_t id, uint32_t slot) {
@@ -1180,14 +1655,25 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         return;
     }
 
-    // Collect caller-memory (bytesNoCopy) buffers and IOSurface/srcRaw textures touched by this CB.
-    // Lazy-allocate collections so common WindowServer CBs do zero heap churn here.
+    // Collect caller-memory (bytesNoCopy) buffers, IOSurface/srcRaw textures, written RNRTBufBox*,
+    // and child views touched by this CB. Lazy-allocate collections to avoid heap churn on common WS CBs.
     __block NSMutableSet<RedNaviMTLBuffer *> *noCopyUsed = nil;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfUsed = nil;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = nil;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfZeroWritten = nil;
     __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfSeedCheck = nil;
+    __block NSMutableOrderedSet<RedNaviMTLTexture *> *directWritten = nil;
+    __block NSMutableArray<RedNaviMTLTexture *> *rtViews = nil;
+    __unsafe_unretained RNRTBufBox *writtenBoxes[64];
+    __unsafe_unretained RNRTBufBox **wBoxesPtr = writtenBoxes;
+    __block unsigned writtenBoxCount = 0;
 
+    void (^noteWrittenBox)(RedNaviMTLTexture *) = ^(RedNaviMTLTexture *root) {
+        if (!root->rtBufOwner) return;
+        __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)root->rtBufOwner;
+        for (unsigned i = 0; i < writtenBoxCount; i++) if (wBoxesPtr[i] == bx) return;
+        if (writtenBoxCount < 64) wBoxesPtr[writtenBoxCount++] = bx;
+    };
     void (^noteBuf)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) {
         if (bf->userPtr && bf->rtBuf && !bf->rtZeroCopy) {
             if (!noCopyUsed) noCopyUsed = [NSMutableSet set];
@@ -1195,6 +1681,10 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         }
     };
     void (^noteTex)(RedNaviMTLTexture *, BOOL) = ^(RedNaviMTLTexture *t, BOOL written) {
+        if (t->parent) {
+            if (!rtViews) rtViews = [NSMutableArray array];
+            [rtViews addObject:t];
+        }
         RedNaviMTLTexture *root = t->parent ? t->parent : t;
         if (root->srcBuf) noteBuf(root->srcBuf);
         if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
@@ -1214,6 +1704,13 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (!surfSeedCheck) surfSeedCheck = [NSMutableOrderedSet orderedSet];
             [surfSeedCheck addObject:root];
         }
+        if (written) {
+            noteWrittenBox(root);
+            if (root->rtSeedTiled) {
+                if (!directWritten) directWritten = [NSMutableOrderedSet orderedSet];
+                [directWritten addObject:root];
+            }
+        }
     };
 
     for (id rec in cb->records) {
@@ -1227,9 +1724,19 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (rp->rtStencilTex) noteTex(rp->rtStencilTex, YES);
             for (RNDraw *dw in rp->draws) {
                 if (dw->indexBuf) noteBuf(dw->indexBuf);
-                for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
-                    if (dw->bufs[st][i]) noteBuf(dw->bufs[st][i]);
-                    if (dw->texs[st][i]) noteTex(dw->texs[st][i], NO);
+                for (int st = 0; st < 2; st++) {
+                    uint32_t bm = dw->bufMask[st];
+                    while (bm) {
+                        const unsigned i = (unsigned)__builtin_ctz(bm);
+                        bm &= bm - 1u;
+                        if (dw->bufs[st][i]) noteBuf(dw->bufs[st][i]);
+                    }
+                    uint32_t tm = dw->texMask[st];
+                    while (tm) {
+                        const unsigned i = (unsigned)__builtin_ctz(tm);
+                        tm &= tm - 1u;
+                        if (dw->texs[st][i]) noteTex(dw->texs[st][i], NO);
+                    }
                 }
             }
         } else if ([rec isKindOfClass:[RNDispatch class]]) {
@@ -1247,6 +1754,10 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         }
     }
 
+    if (surfUsed.count || noCopyUsed.count || surfSeedCheck.count) {
+        rn_rt_async_drain(0);
+    }
+
     if (noCopyUsed.count) {
         const uint64_t tNc = mach_absolute_time();
         for (RedNaviMTLBuffer *bf in noCopyUsed) {
@@ -1262,9 +1773,25 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t);
         }
         for (RedNaviMTLTexture *t in surfSeedCheck) {
-            rn_rt_iosurf_check_seed(api, t);
+            BOOL demote = (directWritten && [directWritten containsObject:t]);
+            if (!demote && t->rtBufOwner && writtenBoxCount) {
+                __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)t->rtBufOwner;
+                for (unsigned i = 0; i < writtenBoxCount; i++) {
+                    if (writtenBoxes[i] == bx) { demote = YES; break; }
+                }
+            }
+            if (demote) {
+                rn_rt_demote(api, rtdev, t);
+            } else {
+                rn_rt_iosurf_check_seed(api, t);
+            }
         }
         rn_ph(3, tSi);
+    }
+    if (rtViews.count) {
+        for (RedNaviMTLTexture *v in rtViews) {
+            rn_rt_refresh_view(api, rtdev, v);
+        }
     }
     if (rn_is_ws()) [cb publishScheduled];
 
@@ -1284,10 +1811,23 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     MTLPixelFormat scanSrcPf = MTLPixelFormatBGRA8Unorm;
     size_t scanW = 0, scanH = 0;
     uint32_t scanId = 0;
+    RNRTScanSet *scanSetRef = NULL;
     BOOL scanStaged = NO, scanDirectCopy = NO;
     uint32_t scanSlot = 0, scanHead = 0;
     uint64_t passCount = 0;
     const uint64_t tEnc0 = mach_absolute_time();
+
+    // Per-compute-encoder state cache (reset whenever cenc is opened).
+    rn_m2v_rt_compute_pso *cLastPso = NULL;
+    uint32_t prevCBufMask = 0, prevCTexMask = 0, prevCSampMask = 0;
+    rn_m2v_rt_vft *cLastVft[RN_MTL_SLOTS] = {0};
+    rn_m2v_rt_buffer *cLastBuf[RN_MTL_SLOTS] = {0};
+    uint64_t cLastOff[RN_MTL_SLOTS] = {0};
+    const void *cLastBytesPtr[RN_MTL_SLOTS] = {0};
+    size_t cLastBytesLen[RN_MTL_SLOTS] = {0};
+    rn_m2v_rt_texture *cLastTex[RN_MTL_SLOTS] = {0};
+    rn_m2v_rt_sampler *cLastSamp[16] = {0};
+    uint32_t cLastTgLen[RN_TG_SLOTS] = {0};
 
     cb->hostStart = rn_media_time();
     cb->gpuStart = cb->hostStart;
@@ -1302,35 +1842,96 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (!cenc) {
                 cenc = api->comp_begin(rcb, err, sizeof(err));
                 if (!cenc) { [cb fail:[NSString stringWithFormat:@"m2v-rt comp_begin: %s", err]]; break; }
+                cLastPso = NULL;
+                prevCBufMask = prevCTexMask = prevCSampMask = 0;
+                memset(cLastVft, 0, sizeof(cLastVft));
+                memset(cLastBuf, 0, sizeof(cLastBuf));
+                memset(cLastOff, 0, sizeof(cLastOff));
+                memset(cLastBytesPtr, 0, sizeof(cLastBytesPtr));
+                memset(cLastBytesLen, 0, sizeof(cLastBytesLen));
+                memset(cLastTex, 0, sizeof(cLastTex));
+                memset(cLastSamp, 0, sizeof(cLastSamp));
+                memset(cLastTgLen, 0, sizeof(cLastTgLen));
             }
-            if (api->comp_set_pso(cenc, d->pso->rtPso, err, sizeof(err)) != 0) {
-                [cb fail:[NSString stringWithFormat:@"m2v-rt comp_set_pso: %s", err]]; break;
+            if (d->pso->rtPso != cLastPso) {
+                if (api->comp_set_pso(cenc, d->pso->rtPso, err, sizeof(err)) != 0) {
+                    [cb fail:[NSString stringWithFormat:@"m2v-rt comp_set_pso: %s", err]]; break;
+                }
+                cLastPso = d->pso->rtPso;
             }
+            uint32_t curCBuf = 0, curCTex = 0, curCSamp = 0;
             for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
-                if (d->vfts[i] && d->vfts[i]->rtVft) {
-                    api->comp_set_vft(cenc, d->vfts[i]->rtVft, i, err, sizeof(err));
-                } else if (d->bufs[i] && d->bufs[i]->rtBuf) {
-                    api->comp_set_buffer(cenc, d->bufs[i]->rtBuf, d->offs[i], i, err, sizeof(err));
-                } else if (d->bytesAt[i]) {
-                    api->comp_set_bytes(cenc, d->bytesAt[i].bytes, d->bytesAt[i].length, i, err, sizeof(err));
+                const uint32_t bit = 1u << i;
+                if (d->vfts[i] && d->vfts[i]->rtVft) curCBuf |= bit;
+                else if (d->bufs[i] && d->bufs[i]->rtBuf) curCBuf |= bit;
+                else if (d->bytesAt[i]) curCBuf |= bit;
+                if (d->texs[i] && d->texs[i]->rtTex) curCTex |= bit;
+                if (i < 16 && d->samps[i] && d->samps[i]->rtSamp) curCSamp |= bit;
+            }
+            uint32_t btodo = curCBuf | prevCBufMask;
+            while (btodo) {
+                const unsigned i = (unsigned)__builtin_ctz(btodo);
+                btodo &= btodo - 1u;
+                const uint32_t bit = 1u << i;
+                if (curCBuf & bit) {
+                    if (d->vfts[i] && d->vfts[i]->rtVft) {
+                        rn_m2v_rt_vft *vf = d->vfts[i]->rtVft;
+                        if (vf != cLastVft[i]) {
+                            api->comp_set_vft(cenc, vf, i, err, sizeof(err));
+                            cLastVft[i] = vf; cLastBuf[i] = NULL; cLastBytesPtr[i] = NULL; cLastBytesLen[i] = 0;
+                        }
+                    } else if (d->bufs[i] && d->bufs[i]->rtBuf) {
+                        rn_m2v_rt_buffer *bf = d->bufs[i]->rtBuf;
+                        const uint64_t off = d->offs[i];
+                        if (bf != cLastBuf[i] || off != cLastOff[i] || cLastVft[i] || cLastBytesPtr[i]) {
+                            api->comp_set_buffer(cenc, bf, off, i, err, sizeof(err));
+                            cLastBuf[i] = bf; cLastOff[i] = off; cLastVft[i] = NULL; cLastBytesPtr[i] = NULL; cLastBytesLen[i] = 0;
+                        }
+                    } else if (d->bytesAt[i]) {
+                        const void *bp = d->bytesAt[i].bytes;
+                        const size_t bl = d->bytesAt[i].length;
+                        const BOOL same = (cLastBytesPtr[i] && bl == cLastBytesLen[i] &&
+                                           (bp == cLastBytesPtr[i] || (bl <= 256 && memcmp(bp, cLastBytesPtr[i], bl) == 0)));
+                        if (!same || cLastVft[i] || cLastBuf[i]) {
+                            api->comp_set_bytes(cenc, bp, bl, i, err, sizeof(err));
+                            cLastBytesPtr[i] = bp; cLastBytesLen[i] = bl; cLastVft[i] = NULL; cLastBuf[i] = NULL; cLastOff[i] = 0;
+                        }
+                    }
                 } else {
                     api->comp_set_buffer(cenc, NULL, 0, i, err, sizeof(err));
-                }
-                if (d->texs[i] && d->texs[i]->rtTex) {
-                    api->comp_set_texture(cenc, d->texs[i]->rtTex, i, err, sizeof(err));
-                } else {
-                    api->comp_set_texture(cenc, NULL, i, err, sizeof(err));
-                }
-                if (i < 16) {
-                    if (d->samps[i] && d->samps[i]->rtSamp) {
-                        api->comp_set_sampler(cenc, d->samps[i]->rtSamp, i, err, sizeof(err));
-                    } else {
-                        api->comp_set_sampler(cenc, NULL, i, err, sizeof(err));
-                    }
+                    cLastVft[i] = NULL; cLastBuf[i] = NULL; cLastOff[i] = 0; cLastBytesPtr[i] = NULL; cLastBytesLen[i] = 0;
                 }
             }
+            uint32_t ttodo = curCTex | prevCTexMask;
+            while (ttodo) {
+                const unsigned i = (unsigned)__builtin_ctz(ttodo);
+                ttodo &= ttodo - 1u;
+                const uint32_t bit = 1u << i;
+                rn_m2v_rt_texture *tx = (curCTex & bit) ? d->texs[i]->rtTex : NULL;
+                if (tx != cLastTex[i]) {
+                    api->comp_set_texture(cenc, tx, i, err, sizeof(err));
+                    cLastTex[i] = tx;
+                }
+            }
+            uint32_t stodo = curCSamp | prevCSampMask;
+            while (stodo) {
+                const unsigned i = (unsigned)__builtin_ctz(stodo);
+                stodo &= stodo - 1u;
+                const uint32_t bit = 1u << i;
+                rn_m2v_rt_sampler *sp = (curCSamp & bit) ? d->samps[i]->rtSamp : NULL;
+                if (sp != cLastSamp[i]) {
+                    api->comp_set_sampler(cenc, sp, i, err, sizeof(err));
+                    cLastSamp[i] = sp;
+                }
+            }
+            prevCBufMask = curCBuf;
+            prevCTexMask = curCTex;
+            prevCSampMask = curCSamp;
             for (unsigned i = 0; i < RN_TG_SLOTS; i++) {
-                if (d->tgLen[i]) api->comp_set_tg_len(cenc, d->tgLen[i], i, err, sizeof(err));
+                if (d->tgLen[i] && d->tgLen[i] != cLastTgLen[i]) {
+                    api->comp_set_tg_len(cenc, d->tgLen[i], i, err, sizeof(err));
+                    cLastTgLen[i] = d->tgLen[i];
+                }
             }
             const uint32_t tpt[3] = {
                 (uint32_t)MAX((NSUInteger)1, d->tpt.width),
@@ -1365,6 +1966,8 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             pd.ncolor = rp->nt;
             pd.render_target_width = rp->areaW;
             pd.render_target_height = rp->areaH;
+            BOOL checkedScissorPartial = NO;
+            BOOL hasPartialScissor = NO;
             for (unsigned i = 0; i < rp->nt && i < 8; i++) {
                 if (!rp->tex[i] || !rp->tex[i]->rtTex) continue;
                 RedNaviMTLTexture *ri = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
@@ -1372,9 +1975,27 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 pd.colors[i].resolve_texture = (rp->resolve[i] && rp->resolve[i]->rtTex) ? rp->resolve[i]->rtTex : NULL;
                 pd.colors[i].level = rp->rtLevel[i];
                 pd.colors[i].slice = rp->rtSlice[i];
-                // Preserve prior pixels on DontCare for displayScan (or WindowServer partial dirty-rect passes),
-                // matching legacy rn_vk.c which always uses VK_ATTACHMENT_LOAD_OP_LOAD when not clearing.
-                pd.colors[i].load_action = (rp->rtLoad[i] == 0u && (ri->displayScan || rn_is_ws())) ? 1u : rp->rtLoad[i];
+                uint32_t la = rp->rtLoad[i];
+                if (la == 0u) {
+                    if (ri->displayScan) {
+                        la = 1u;
+                    } else if (rn_is_ws() && ri->surf != NULL) {
+                        BOOL isPartial = (rp->areaW > 0 && rp->areaW < (uint32_t)ri->w) ||
+                                         (rp->areaH > 0 && rp->areaH < (uint32_t)ri->h);
+                        if (!isPartial && !checkedScissorPartial) {
+                            checkedScissorPartial = YES;
+                            for (RNDraw *dk in rp->draws) {
+                                if (dk->hasScissor && (dk->scissor[0] > 0 || dk->scissor[1] > 0 ||
+                                                       dk->scissor[2] < (uint32_t)ri->w || dk->scissor[3] < (uint32_t)ri->h)) {
+                                    hasPartialScissor = YES;
+                                    break;
+                                }
+                            }
+                        }
+                        if (isPartial || hasPartialScissor) la = 1u;
+                    }
+                }
+                pd.colors[i].load_action = la;
                 pd.colors[i].store_action = rp->rtStore[i];
                 for (int c = 0; c < 4; c++) pd.colors[i].clear_rgba[c] = rp->clearColor[i][c];
             }
@@ -1393,58 +2014,142 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             rn_m2v_rt_rend_enc *renc = api->rend_begin(rcb, &pd, err, sizeof(err));
             if (!renc) { [cb fail:[NSString stringWithFormat:@"m2v-rt rend_begin: %s", err]]; break; }
 
+            // Per-render-encoder state-delta cache.
+            rn_m2v_rt_render_pso *lastPso = NULL;
+            BOOL hasLastDs = NO; rn_m2v_rt_ds *lastDs = NULL;
+            BOOL hasLastCull = NO; uint32_t lastCull = 0;
+            BOOL hasLastWind = NO; uint32_t lastWind = 0;
+            BOOL lastHasVp = NO; double lastVp[6] = {0};
+            BOOL lastHasSc = NO; uint32_t lastSc[4] = {0};
+            BOOL lastHasBlend = NO; float lastBlend[4] = {0};
+            BOOL hasLastSref = NO; uint32_t lastSref[2] = {0};
             uint32_t prevBufMask[2] = {0, 0}, prevTexMask[2] = {0, 0}, prevSampMask[2] = {0, 0};
+            rn_m2v_rt_buffer *lastBuf[2][RN_MTL_SLOTS] = {{0}};
+            uint64_t lastOff[2][RN_MTL_SLOTS] = {{0}};
+            const void *lastBytesPtr[2][RN_MTL_SLOTS] = {{0}};
+            size_t lastBytesLen[2][RN_MTL_SLOTS] = {{0}};
+            rn_m2v_rt_texture *lastTex[2][RN_MTL_SLOTS] = {{0}};
+            rn_m2v_rt_sampler *lastSamp[2][16] = {{0}};
+
+            const uint32_t defScW = (rp->nt > 0 && rp->tex[0]) ? (uint32_t)rp->tex[0]->w : 0u;
+            const uint32_t defScH = (rp->nt > 0 && rp->tex[0]) ? (uint32_t)rp->tex[0]->h : 0u;
+
             for (RNDraw *dw in rp->draws) {
                 if (!dw->pso || dw->pso->discard) continue;
                 if (!dw->pso->rtPso) { [cb fail:@"m2v-rt: draw without runtime render PSO"]; break; }
-                if (api->rend_set_pso(renc, dw->pso->rtPso, err, sizeof(err)) != 0) {
-                    [cb fail:[NSString stringWithFormat:@"m2v-rt rend_set_pso: %s", err]]; break;
+                if (dw->pso->rtPso != lastPso) {
+                    if (api->rend_set_pso(renc, dw->pso->rtPso, err, sizeof(err)) != 0) {
+                        [cb fail:[NSString stringWithFormat:@"m2v-rt rend_set_pso: %s", err]]; break;
+                    }
+                    lastPso = dw->pso->rtPso;
                 }
-                api->rend_set_ds(renc, (dw->dsObj && dw->dsObj->rtDs) ? dw->dsObj->rtDs : NULL);
-                api->rend_set_cull(renc, dw->cull);
-                api->rend_set_winding(renc, dw->clockwise ? 1u : 0u);
+                rn_m2v_rt_ds *curDs = (dw->dsObj && dw->dsObj->rtDs) ? dw->dsObj->rtDs : NULL;
+                if (!hasLastDs || curDs != lastDs) {
+                    api->rend_set_ds(renc, curDs);
+                    hasLastDs = YES; lastDs = curDs;
+                }
+                if (!hasLastCull || dw->cull != lastCull) {
+                    api->rend_set_cull(renc, dw->cull);
+                    hasLastCull = YES; lastCull = dw->cull;
+                }
+                const uint32_t curWind = dw->clockwise ? 1u : 0u;
+                if (!hasLastWind || curWind != lastWind) {
+                    api->rend_set_winding(renc, curWind);
+                    hasLastWind = YES; lastWind = curWind;
+                }
                 if (dw->hasViewport) {
-                    if (api->rend_set_viewport(renc, dw->viewport[0], dw->viewport[1], dw->viewport[2],
-                                               dw->viewport[3], dw->viewport[4], dw->viewport[5], err, sizeof(err)) != 0)
-                        rn_log("m2v-rt set_viewport failed: %s", err);
+                    if (!lastHasVp || memcmp(dw->viewport, lastVp, sizeof(lastVp)) != 0) {
+                        if (api->rend_set_viewport(renc, dw->viewport[0], dw->viewport[1], dw->viewport[2],
+                                                   dw->viewport[3], dw->viewport[4], dw->viewport[5], err, sizeof(err)) != 0)
+                            rn_log("m2v-rt set_viewport failed: %s", err);
+                        lastHasVp = YES;
+                        memcpy(lastVp, dw->viewport, sizeof(lastVp));
+                    }
                 }
                 if (dw->hasScissor) {
-                    api->rend_set_scissor(renc, dw->scissor[0], dw->scissor[1], dw->scissor[2], dw->scissor[3]);
-                } else if (rp->nt > 0 && rp->tex[0]) {
-                    api->rend_set_scissor(renc, 0, 0, (uint32_t)rp->tex[0]->w, (uint32_t)rp->tex[0]->h);
+                    if (!lastHasSc || memcmp(dw->scissor, lastSc, sizeof(lastSc)) != 0) {
+                        api->rend_set_scissor(renc, dw->scissor[0], dw->scissor[1], dw->scissor[2], dw->scissor[3]);
+                        lastHasSc = YES;
+                        memcpy(lastSc, dw->scissor, sizeof(lastSc));
+                    }
+                } else if (defScW || defScH) {
+                    const uint32_t ds[4] = { 0u, 0u, defScW, defScH };
+                    if (!lastHasSc || memcmp(ds, lastSc, sizeof(lastSc)) != 0) {
+                        api->rend_set_scissor(renc, 0, 0, defScW, defScH);
+                        lastHasSc = YES;
+                        memcpy(lastSc, ds, sizeof(lastSc));
+                    }
                 }
                 if (dw->hasBlendColor) {
-                    api->rend_set_blend_color(renc, dw->blendColor[0], dw->blendColor[1], dw->blendColor[2], dw->blendColor[3]);
+                    if (!lastHasBlend || memcmp(dw->blendColor, lastBlend, sizeof(lastBlend)) != 0) {
+                        api->rend_set_blend_color(renc, dw->blendColor[0], dw->blendColor[1], dw->blendColor[2], dw->blendColor[3]);
+                        lastHasBlend = YES;
+                        memcpy(lastBlend, dw->blendColor, sizeof(lastBlend));
+                    }
                 }
-                api->rend_set_stencil_ref(renc, dw->ds.front.ref, dw->ds.back.ref);
+                if (!hasLastSref || dw->ds.front.ref != lastSref[0] || dw->ds.back.ref != lastSref[1]) {
+                    api->rend_set_stencil_ref(renc, dw->ds.front.ref, dw->ds.back.ref);
+                    hasLastSref = YES;
+                    lastSref[0] = dw->ds.front.ref;
+                    lastSref[1] = dw->ds.back.ref;
+                }
 
                 for (unsigned st = 0; st < 2; st++) {
                     uint32_t newBuf = 0, newTex = 0, newSamp = 0;
-                    for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+                    uint32_t btodo = dw->bufMask[st] | prevBufMask[st];
+                    while (btodo) {
+                        const unsigned i = (unsigned)__builtin_ctz(btodo);
+                        btodo &= btodo - 1u;
                         const uint32_t bit = 1u << i;
                         if (dw->bufs[st][i] && dw->bufs[st][i]->rtBuf) {
-                            api->rend_set_buffer(renc, st, dw->bufs[st][i]->rtBuf, dw->offs[st][i], i, err, sizeof(err));
+                            rn_m2v_rt_buffer *bf = dw->bufs[st][i]->rtBuf;
+                            const uint64_t off = dw->offs[st][i];
+                            if (bf != lastBuf[st][i] || off != lastOff[st][i] || lastBytesPtr[st][i]) {
+                                api->rend_set_buffer(renc, st, bf, off, i, err, sizeof(err));
+                                lastBuf[st][i] = bf; lastOff[st][i] = off;
+                                lastBytesPtr[st][i] = NULL; lastBytesLen[st][i] = 0;
+                            }
                             newBuf |= bit;
                         } else if (dw->bytesAt[st][i]) {
-                            api->rend_set_bytes(renc, st, dw->bytesAt[st][i].bytes, dw->bytesAt[st][i].length, i, err, sizeof(err));
+                            const void *bp = dw->bytesAt[st][i].bytes;
+                            const size_t bl = dw->bytesAt[st][i].length;
+                            const BOOL same = (lastBytesPtr[st][i] && bl == lastBytesLen[st][i] &&
+                                               (bp == lastBytesPtr[st][i] || (bl <= 256 && memcmp(bp, lastBytesPtr[st][i], bl) == 0)));
+                            if (!same || lastBuf[st][i]) {
+                                api->rend_set_bytes(renc, st, bp, bl, i, err, sizeof(err));
+                                lastBytesPtr[st][i] = bp; lastBytesLen[st][i] = bl;
+                                lastBuf[st][i] = NULL; lastOff[st][i] = 0;
+                            }
                             newBuf |= bit;
                         } else if (prevBufMask[st] & bit) {
                             api->rend_set_buffer(renc, st, NULL, 0, i, err, sizeof(err));
+                            lastBuf[st][i] = NULL; lastOff[st][i] = 0;
+                            lastBytesPtr[st][i] = NULL; lastBytesLen[st][i] = 0;
                         }
-                        if (dw->texs[st][i] && dw->texs[st][i]->rtTex) {
-                            if (api->rend_set_texture(renc, st, dw->texs[st][i]->rtTex, i, err, sizeof(err)) != 0)
+                    }
+                    uint32_t ttodo = dw->texMask[st] | prevTexMask[st];
+                    while (ttodo) {
+                        const unsigned i = (unsigned)__builtin_ctz(ttodo);
+                        ttodo &= ttodo - 1u;
+                        const uint32_t bit = 1u << i;
+                        rn_m2v_rt_texture *tx = (dw->texs[st][i] && dw->texs[st][i]->rtTex) ? dw->texs[st][i]->rtTex : NULL;
+                        if (tx) newTex |= bit;
+                        if (tx != lastTex[st][i]) {
+                            if (api->rend_set_texture(renc, st, tx, i, err, sizeof(err)) != 0 && tx)
                                 rn_log("m2v-rt set_texture(%u,%u) failed: %s", st, i, err);
-                            newTex |= bit;
-                        } else if (prevTexMask[st] & bit) {
-                            api->rend_set_texture(renc, st, NULL, i, err, sizeof(err));
+                            lastTex[st][i] = tx;
                         }
-                        if (i < 16) {
-                            if (dw->samps[st][i] && dw->samps[st][i]->rtSamp) {
-                                api->rend_set_sampler(renc, st, dw->samps[st][i]->rtSamp, i, err, sizeof(err));
-                                newSamp |= bit;
-                            } else if (prevSampMask[st] & bit) {
-                                api->rend_set_sampler(renc, st, NULL, i, err, sizeof(err));
-                            }
+                    }
+                    uint32_t stodo = dw->sampMask[st] | prevSampMask[st];
+                    while (stodo) {
+                        const unsigned i = (unsigned)__builtin_ctz(stodo);
+                        stodo &= stodo - 1u;
+                        const uint32_t bit = 1u << i;
+                        rn_m2v_rt_sampler *sp = (i < 16 && dw->samps[st][i] && dw->samps[st][i]->rtSamp) ? dw->samps[st][i]->rtSamp : NULL;
+                        if (sp) newSamp |= bit;
+                        if (i < 16 && sp != lastSamp[st][i]) {
+                            api->rend_set_sampler(renc, st, sp, i, err, sizeof(err));
+                            lastSamp[st][i] = sp;
                         }
                     }
                     prevBufMask[st] = newBuf;
@@ -1579,7 +2284,8 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     // IOSurfaceID is already queued right behind this CB on rn_commit_queue(), skip this
     // half-frame scanout convert/flip (the final CB renders on top with Load and flips once).
     if (scanSrc && cb->st != MTLCommandBufferStatusError && scanId &&
-        cb->rtScanGen && cb->rtScanGenId == scanId && cb->rtScanGen != rn_rt_scan_gen_cur(scanId)) {
+        cb->rtScanGen && cb->rtScanGenId == scanId &&
+        cb->rtScanGen != rn_rt_scan_gen_cur(cb->rtScanGenHead, scanId)) {
         scanSrc = NULL;
     }
 
@@ -1592,34 +2298,50 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         RNRTScanSet *preSet = rn_rt_scan_set(scanId, scanW, scanH);
         if (!preSet || !rn_rt_surf_should_present(scanId, preSet->head)) scanSrc = NULL;
     }
-    if (scanSrc && cb->st != MTLCommandBufferStatusError && !getenv("RN_M2V_SCANOUT_DRYRUN")) {
-        rn_m2v_rt_texture *stageTex = rn_rt_stage_lease(scanId, scanW, scanH, &scanSlot, &scanHead);
-        rn_m2v_rt_texture *copyDst = stageTex;
-        if (stageTex) {
+    if (scanSrc && cb->st != MTLCommandBufferStatusError && !rn_rt_scanout_dryrun()) {
+        RNRTScanSet *leased = rn_rt_stage_lease(scanId, scanW, scanH, &scanSlot, &scanHead);
+        rn_m2v_rt_buffer *dstBuf = NULL;
+        uint64_t dstBpr = 0;
+        if (leased && scanSlot < leased->n && leased->buf[scanSlot]) {
+            scanSetRef = leased;
+            dstBuf = leased->buf[scanSlot];
+            dstBpr = (uint64_t)leased->pitch[scanSlot];
             scanStaged = YES;
         } else {
             RNRTScanSet *ss = rn_rt_scan_set(scanId, scanW, scanH);
-            const BOOL nostage = (access("/Users/Shared/rednavi-nostage", F_OK) == 0);
-            if (ss && ss->n && (ss->n < 2 || nostage)) {
-                copyDst = ss->tex[0];
+            const BOOL nostage = rn_rt_nostage();
+            if (ss && ss->n && ss->buf[0] && (ss->n < 2 || nostage)) {
+                scanSetRef = ss;
+                dstBuf = ss->buf[0];
+                dstBpr = (uint64_t)ss->pitch[0];
+                scanSlot = 0;
                 scanHead = ss->head < 2u ? ss->head : 0u;
                 scanDirectCopy = YES;
             }
         }
-        if (copyDst) {
+        if (dstBuf && dstBpr) {
+            rn_m2v_rt_texture *srcForBuf = scanSrc;
+            BOOL okCvt = YES;
             if (scanSrcPf != MTLPixelFormatBGRA8Unorm) {
                 if (benc) { api->blit_end(benc); benc = NULL; }
-                if (rn_rt_encode_scanout_convert(api, cb->dev, rcb, scanSrc, copyDst, MTLPixelFormatBGRA8Unorm, (uint32_t)scanW, (uint32_t)scanH, err, sizeof(err)) != 0) {
+                rn_m2v_rt_texture *cvt = rn_rt_scan_cvt(api, rtdev, scanSetRef);
+                if (!cvt || rn_rt_encode_scanout_convert(api, cb->dev, rcb, scanSrc, cvt, MTLPixelFormatBGRA8Unorm, (uint32_t)scanW, (uint32_t)scanH, err, sizeof(err)) != 0) {
                     rn_log("m2v-rt direct scanout: format convert (%lu -> BGRA8, %zux%zu) failed: %s", (unsigned long)scanSrcPf, scanW, scanH, err);
+                    okCvt = NO;
                     scanStaged = NO;
                     scanDirectCopy = NO;
+                } else {
+                    srcForBuf = cvt;
                 }
-            } else {
+            }
+            if (okCvt) {
                 if (!benc) benc = api->blit_begin(rcb, err, sizeof(err));
                 if (benc) {
-                    if (api->blit_copy_tex(benc, scanSrc, 0, 0, 0, 0, 0, (uint32_t)scanW, (uint32_t)scanH, 1,
-                                           copyDst, 0, 0, 0, 0, 0, err, sizeof(err)) != 0) {
-                        rn_log("m2v-rt direct scanout: blit_copy_tex(%zux%zu) failed: %s", scanW, scanH, err);
+                    if (api->blit_copy_tex_to_buf(benc, srcForBuf, 0, 0, 0, 0, 0,
+                                                  (uint32_t)scanW, (uint32_t)scanH, 1,
+                                                  dstBuf, 0, dstBpr, dstBpr * (uint64_t)scanH,
+                                                  err, sizeof(err)) != 0) {
+                        rn_log("m2v-rt direct scanout: blit_copy_tex_to_buf(%zux%zu) failed: %s", scanW, scanH, err);
                         scanStaged = NO;
                         scanDirectCopy = NO;
                     }
@@ -1631,29 +2353,39 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     if (benc) { api->blit_end(benc); benc = NULL; }
     rn_ph(0, tEnc0);
 
-    // Async pipelining for GPU-only intermediate CBs (e.g. Liquid Glass 47-68-pass blur CB #2
-    // or coalesced backdrop CB #1): submit without blocking rn_commit_queue() so CB #1/#2/#3
-    // pipeline back-to-back on RADV, and reap completion/queuedTex/handlers in FIFO order.
+    // Async pipelining for GPU-only intermediate CBs via ABI v7 cb_commit_async (completion
+    // handler hops onto rednavi.rt.tail with no ObjC locks on the runtime thread).
+    static int noAsyncRt = -1;
+    static unsigned asyncChkN;
+    if (noAsyncRt < 0 || (asyncChkN++ & 63u) == 0) {
+        noAsyncRt = (access("/Users/Shared/rednavi-noasyncrt", F_OK) == 0 || getenv("RN_M2V_SYNC_CB") != NULL) ? 1 : 0;
+    }
     const BOOL canAsyncPipe = (cb->st != MTLCommandBufferStatusError &&
                                cb->asyncIntermediate_ &&
+                               api->cb_commit_async != NULL &&
+                               !noAsyncRt &&
                                !noCopyUsed.count && !surfWritten.count &&
                                !surfZeroWritten.count && !scanSrc &&
-                               !postSignals.count && !getenv("RN_M2V_SYNC_CB"));
+                               !postSignals.count);
     if (canAsyncPipe) {
-        if (api->cb_commit(rcb, err, sizeof(err)) == 0) {
-            dispatch_async(rn_rt_reap_queue(), ^{
-                char werr[512] = "";
-                if (api->cb_wait(rcb, werr, sizeof(werr)) != 0) {
-                    [cb fail:[NSString stringWithFormat:@"m2v-rt cb_wait: %s", werr]];
-                }
-                api->cb_destroy(rcb);
-                cb->gpuEnd = rn_media_time();
-                cb->bodyEndT = cb->gpuEnd;
-                rn_rt_finish_cb(cb);
-            });
-            return;
+        RNRTAsyncDone *doneCtx = (RNRTAsyncDone *)calloc(1, sizeof(*doneCtx));
+        if (doneCtx) {
+            doneCtx->cbRef = (__bridge_retained void *)cb;
+            doneCtx->rcb = rcb;
+            cb->rtAsync = YES;
+            atomic_fetch_add(&g_rt_async_out, 1);
+            if (api->cb_commit_async(rcb, rn_rt_async_done, doneCtx, err, sizeof(err)) == 0) {
+                return;
+            }
+            cb->rtAsync = NO;
+            pthread_mutex_lock(&g_rt_async_mu);
+            atomic_fetch_sub(&g_rt_async_out, 1);
+            pthread_cond_broadcast(&g_rt_async_cv);
+            pthread_mutex_unlock(&g_rt_async_mu);
+            CFRelease(doneCtx->cbRef);
+            free(doneCtx);
+            [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async: %s", err]];
         }
-        [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit: %s", err]];
     }
 
     if (cb->st != MTLCommandBufferStatusError) {
@@ -1684,6 +2416,11 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             BOOL presented = YES;
             if (scanStaged) presented = (rn_rt_stage_commit(scanHead, scanId, scanSlot) == 0);
             if (presented) {
+                if (scanSetRef) {
+                    pthread_mutex_lock(&g_rt_stage_mu);
+                    scanSetRef->front = (int)scanSlot;
+                    pthread_mutex_unlock(&g_rt_stage_mu);
+                }
                 rn_rt_frame_done();
                 rn_frame_note(scanSrc);
                 @synchronized ([RedNaviMTLTexture class]) {
@@ -1701,6 +2438,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         }
     }
 
+    rn_rt_async_drain(50);
     const uint64_t tHand0 = mach_absolute_time();
     rn_rt_finish_cb(cb);
     rn_ph(6, tHand0);
