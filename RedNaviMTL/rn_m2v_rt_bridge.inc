@@ -802,9 +802,33 @@ static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device 
         if (!foundPlain) {
             rn_m2v_rt_tex_desc rootTd = *td;
             rootTd.pixel_format = basePf;
-            rootTd.usage |= (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
+            // Do not force ShaderWrite unless caller requested it (or rawDescUsage == 0):
+            // inflated ShaderWrite can trigger silent fallback to Form::Copied.
+            rootTd.usage = (td->usage & MTLTextureUsageShaderWrite) |
+                           MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+            if (rawDescUsage == 0u) rootTd.usage |= MTLTextureUsageShaderWrite;
             memset(rootTd.swizzle, 0, sizeof(rootTd.swizzle));
+            const int8_t prevForm = box->form;
             rn_m2v_rt_texture *rt = rn_rt_make_over_buf_tex(api, rtdev, box, &rootTd, poff, pbpr, err, errlen);
+            if (rt && prevForm == 0 && !rn_rt_no_host_linear() &&
+                api->texture_in_place && !api->texture_in_place(rt)) {
+                rn_m2v_rt_tex_desc retryTd = *td;
+                retryTd.pixel_format = basePf;
+                if (needView) retryTd.usage |= MTLTextureUsagePixelFormatView;
+                memset(retryTd.swizzle, 0, sizeof(retryTd.swizzle));
+                if (retryTd.usage != rootTd.usage) {
+                    const int8_t savedForm = box->form;
+                    box->form = 0;
+                    rn_m2v_rt_texture *rt2 = rn_rt_make_over_buf_tex(api, rtdev, box, &retryTd, poff, pbpr, err, errlen);
+                    if (rt2 && api->texture_in_place(rt2)) {
+                        api->texture_destroy(rt);
+                        rt = rt2;
+                    } else {
+                        if (rt2) api->texture_destroy(rt2);
+                        box->form = savedForm;
+                    }
+                }
+            }
             if (!rt) {
                 // Retry with caller's exact usage flags (e.g. formats without ShaderWrite/RenderTarget).
                 rootTd = *td;
@@ -918,7 +942,7 @@ static void rn_rt_iosurf_check_seed(const rn_m2v_rt_api *api, RedNaviMTLTexture 
     if (!box) return;
     const uint32_t curSeed = IOSurfaceGetSeed(root->surf);
     const uint32_t curGen = atomic_load(&box->localGen);
-    const BOOL force = rn_rt_no_seed_skip() || (root->w * root->h < 65536);
+    const BOOL force = rn_rt_no_seed_skip() || (root->w * root->h < 4096);
     @synchronized ([RNRTBufBox class]) {
         for (unsigned i = 0; i < box->tiledCount; i++) {
             RNRTTiledSlot *sl = &box->tiled[i];
@@ -1036,6 +1060,8 @@ static void rn_rt_async_tail(void *arg) {
     cb->bodyEndT = cb->gpuEnd;
     rn_rt_finish_cb(cb);
     cb->records = nil;
+    cb->keepAlive = nil;
+    if (cb->inlineBuf) { free(cb->inlineBuf); cb->inlineBuf = NULL; cb->inlineUsed = cb->inlineCap = 0; }
     free(m);
     pthread_mutex_lock(&g_rt_async_mu);
     atomic_fetch_sub(&g_rt_async_out, 1);
@@ -1447,7 +1473,7 @@ static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error) {
         if (error) *error = [NSError errorWithDomain:@"RedNavi" code:3 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"m2v-rt compute PSO %@: %s", fn->name, err]}];
         return nil;
     }
-    if (getenv("RN_LOG_V2")) {
+    if (rn_env_log_v2()) {
         rn_log("m2v-rt: compute PSO %s compiled in %.2f ms (fcs=%u linked=%u)", fn->name.UTF8String, comp_us / 1000.0, nc, nl);
     }
     RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
@@ -1591,7 +1617,7 @@ static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *
         if (error) *error = [NSError errorWithDomain:@"RedNavi" code:3 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"m2v-rt render PSO %@/%@: %s", vfn->name, ffn ? ffn->name : @"-", err]}];
         return nil;
     }
-    if (getenv("RN_LOG_V2")) {
+    if (rn_env_log_v2()) {
         rn_log("m2v-rt: render PSO %s / %s compiled in %.2f ms (vs_fc=%u fs_fc=%u vattr=%u)",
                vfn->name.UTF8String, ffn ? ffn->name.UTF8String : "-", comp_us / 1000.0, vs_nc, fs_nc, rd.nvattr);
     }
@@ -1754,8 +1780,10 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         }
     }
 
-    if (surfUsed.count || noCopyUsed.count || surfSeedCheck.count) {
+    if (surfUsed.count || noCopyUsed.count) {
+        const uint64_t tDr0 = mach_absolute_time();
         rn_rt_async_drain(0);
+        __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tDr0, __ATOMIC_RELAXED);
     }
 
     if (noCopyUsed.count) {
@@ -1772,6 +1800,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (t->surf && !t->zeroCopy) rn_rt_sync_iosurface_in(t);
             if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t);
         }
+        BOOL drainedForDemote = NO;
         for (RedNaviMTLTexture *t in surfSeedCheck) {
             BOOL demote = (directWritten && [directWritten containsObject:t]);
             if (!demote && t->rtBufOwner && writtenBoxCount) {
@@ -1781,6 +1810,12 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 }
             }
             if (demote) {
+                if (!drainedForDemote) {
+                    const uint64_t tDr0 = mach_absolute_time();
+                    rn_rt_async_drain(0);
+                    __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tDr0, __ATOMIC_RELAXED);
+                    drainedForDemote = YES;
+                }
                 rn_rt_demote(api, rtdev, t);
             } else {
                 rn_rt_iosurf_check_seed(api, t);
@@ -2110,9 +2145,9 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                                 lastBytesPtr[st][i] = NULL; lastBytesLen[st][i] = 0;
                             }
                             newBuf |= bit;
-                        } else if (dw->bytesAt[st][i]) {
-                            const void *bp = dw->bytesAt[st][i].bytes;
-                            const size_t bl = dw->bytesAt[st][i].length;
+                        } else if ((dw->bytesMask[st] & bit) || dw->bytesAt[st][i]) {
+                            const void *bp = (dw->bytesMask[st] & bit) ? (cb->inlineBuf + dw->bytesOff[st][i]) : dw->bytesAt[st][i].bytes;
+                            const size_t bl = (dw->bytesMask[st] & bit) ? (size_t)dw->bytesLen[st][i] : dw->bytesAt[st][i].length;
                             const BOOL same = (lastBytesPtr[st][i] && bl == lastBytesLen[st][i] &&
                                                (bp == lastBytesPtr[st][i] || (bl <= 256 && memcmp(bp, lastBytesPtr[st][i], bl) == 0)));
                             if (!same || lastBuf[st][i]) {
@@ -2361,12 +2396,12 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         noAsyncRt = (access("/Users/Shared/rednavi-noasyncrt", F_OK) == 0 || getenv("RN_M2V_SYNC_CB") != NULL) ? 1 : 0;
     }
     const BOOL canAsyncPipe = (cb->st != MTLCommandBufferStatusError &&
-                               cb->asyncIntermediate_ &&
+                               (cb->asyncIntermediate_ || cb->rtAsyncPipeOnly) &&
                                api->cb_commit_async != NULL &&
                                !noAsyncRt &&
                                !noCopyUsed.count && !surfWritten.count &&
                                !surfZeroWritten.count && !scanSrc &&
-                               !postSignals.count);
+                               !postSignals.count && !cb->presents.count);
     if (canAsyncPipe) {
         RNRTAsyncDone *doneCtx = (RNRTAsyncDone *)calloc(1, sizeof(*doneCtx));
         if (doneCtx) {
