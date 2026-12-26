@@ -176,6 +176,11 @@ static int load_all_syms(void *h, uint32_t abi) {
         LOAD_OPT_SYM(texture_create_over_buffer_ex, "rn_m2v_rt_texture_create_over_buffer_ex");
         LOAD_OPT_SYM(texture_in_place, "rn_m2v_rt_texture_in_place");
     }
+    if (abi >= 10u) {
+        LOAD_SYM(cb_send_now, "rn_m2v_rt_cb_send_now");
+    } else {
+        LOAD_OPT_SYM(cb_send_now, "rn_m2v_rt_cb_send_now");
+    }
     return 0;
 }
 
@@ -229,8 +234,8 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
             if (!abi_fn) {
                 snprintf(g_rt_err, sizeof(g_rt_err), "missing symbol rn_m2v_rt_abi_version");
                 g_rt_state = -1;
-            } else if (abi < 9u || abi > RN_M2V_RT_ABI_VERSION) {
-                snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected 9..%u",
+            } else if (abi < 10u || abi > RN_M2V_RT_ABI_VERSION) {
+                snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected 10..%u",
                          abi, RN_M2V_RT_ABI_VERSION);
                 g_rt_state = -1;
             } else if (load_all_syms(h, abi) != 0) {
@@ -248,6 +253,22 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
                     snprintf(uid_cache, sizeof(uid_cache), "%s/u%d", bases[bi], euid);
                     (void)mkdir(uid_cache, 0755);
                     if (faccessat(AT_FDCWD, uid_cache, W_OK | X_OK, AT_EACCESS) == 0) {
+                        cache_dir = uid_cache;
+                    }
+                }
+                if (!cache_dir) {
+                    char darwin_cache[220];
+                    if (confstr(_CS_DARWIN_USER_CACHE_DIR, darwin_cache, sizeof(darwin_cache)) > 0) {
+                        snprintf(uid_cache, sizeof(uid_cache), "%s/rednavi-m2v-cache", darwin_cache);
+                        (void)mkdir(uid_cache, 0755);
+                        if (faccessat(AT_FDCWD, uid_cache, W_OK | X_OK, AT_EACCESS) == 0) {
+                            cache_dir = uid_cache;
+                        }
+                    }
+                }
+                if (!cache_dir) {
+                    snprintf(uid_cache, sizeof(uid_cache), "/Users/Shared/rednavi-m2v-cache/u%d", euid);
+                    if (faccessat(AT_FDCWD, uid_cache, R_OK | X_OK, AT_EACCESS) == 0) {
                         cache_dir = uid_cache;
                     }
                 }

@@ -136,9 +136,16 @@
 @implementation RedNaviMTLComputeCommandEncoder (RedNaviFunctionTable)
 - (void)setVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index {
     if (!rn_slot_ok(index, "visible function table")) return;
-    if (![table isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]) { vfts[index] = nil; return; }
+    const uint32_t bit = 1u << index;
+    if (![table isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]) { vfts[index] = nil; vftMask &= ~bit; return; }
     RedNaviMTLVisibleFunctionTable *vt = (RedNaviMTLVisibleFunctionTable *)table;
-    if (vt->rtVft) { vfts[index] = vt; bufs[index] = nil; bytesAt[index] = nil; return; }
+    if (vt->rtVft) {
+        vfts[index] = vt; vftMask |= bit;
+        bufs[index] = nil; bufMask &= ~bit;
+        bytesAt[index] = nil; bytesMask &= ~bit;
+        rn_cb_keep(cb, vt);
+        return;
+    }
     [self setBuffer:(id<MTLBuffer>)vt->buf_ offset:0 atIndex:index];
 }
 - (void)setVisibleFunctionTables:(const id __unsafe_unretained [])tables withBufferRange:(NSRange)range {

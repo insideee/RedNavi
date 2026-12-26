@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 9u
+#define RN_M2V_RT_ABI_VERSION 10u
 #define RN_M2V_OVER_HOST_IN_PLACE 1u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
@@ -265,6 +265,9 @@ typedef struct {
     // ABI v8 additions
     rn_m2v_rt_texture *(*texture_create_over_buffer_ex)(rn_m2v_rt_device *dev, rn_m2v_rt_buffer *buf, const rn_m2v_rt_tex_desc *desc, uint64_t offset, uint64_t bpr, uint32_t flags, char *err, size_t errlen);
     int (*texture_in_place)(const rn_m2v_rt_texture *tex);
+
+    // ABI v10 additions
+    void (*cb_send_now)(rn_m2v_rt_device *dev, rn_m2v_rt_cb *cb);
 } rn_m2v_rt_api;
 
 #ifdef __cplusplus

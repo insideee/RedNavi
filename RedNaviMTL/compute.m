@@ -255,6 +255,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
     void (^userDealloc)(void *, NSUInteger);
     BOOL hostBudget_;                                // its memory is host memory counted in rn_buf_budget_take
     NSUInteger heapOffset_;                          // a heap's buffer: its offset in the heap's memory
+    NSUInteger heapLeaseBytes_;                      // direct lease byte count (avoids objc_setAssociatedObject)
     BOOL managedDev_;                                // a Managed buffer in VRAM the CPU cannot map (the host budget refused it): the CPU works on shadow_
     void *shadow_;                                   // managedDev_: the CPU's copy, made on the first contents; the card's bytes come into it only on synchronizeResource (rn_synchronized)
     rn_vk_buffer *shbuf_;                            // shadow_ is the mapping of this host buffer (counted in rn_buf_budget_take): the card copies to and from it directly; else shadow_ is anonymous memory
@@ -272,11 +273,29 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
 static uint64_t rn_fnv64(const void *p, size_t n) { const uint64_t *w = p; uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n / 8; i++) h = (h ^ w[i]) * 1099511628211ull; const uint8_t *c = (const uint8_t *)p + (n & ~(size_t)7); for (size_t i = 0; i < (n & 7); i++) h = (h ^ c[i]) * 1099511628211ull; return h; }
 static int rn_msd_check(void) { static int v = -1; if (v < 0) v = getenv("RN_MSD_CHECK") != NULL; return v; }
 static _Atomic long g_shTotal;                       // bytes of shadow copies in host buffers (RN_SHBUF)
+static inline void rn_rt_flush_commit_queue(void);
+@interface NSObject (RNHeapLeaseReturn)
+- (void)rn_returnLease:(NSUInteger)bytes;
+@end
 @implementation RedNaviMTLBuffer
 - (uint64_t)gpuAddress { addrTaken_ = YES; if (rtBuf && rn_m2v_rt_get_api()) return rn_m2v_rt_get_api()->buffer_gpu_address(rtBuf); return b ? rn_vk_buffer_address(rn_vk_shared(), b) : 0; }       // the buffer's address on the card (0 without buffer device addresses): an argument buffer holds it
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 + (void)load { class_addProtocol(self, @protocol(MTLBuffer)); class_addProtocol(self, @protocol(MTLResource)); }
+- (instancetype)initWithDevice:(id<MTLDevice>)d bytes:(const void *)initBytes length:(NSUInteger)l options:(NSUInteger)o {
+    if (!rn_m2v_rt_enabled()) return [self initWithDevice:d length:l options:o];
+    if ((self = [super init])) {
+        const rn_m2v_rt_api *api = NULL; rn_m2v_rt_device *rtdev = NULL;
+        if (!rn_rt_ensure(&api, &rtdev, NULL)) return nil;
+        const uint32_t sm = rn_force_host_ ? 0u : rn_rt_storage_mode_from_opts(o);
+        char err[256] = "";
+        rtBuf = api->buffer_create(rtdev, (uint64_t)(l ? l : 16), sm, initBytes, initBytes ? (uint64_t)l : 0, err, sizeof(err));
+        if (!rtBuf) { rn_log("m2v-rt buffer_create(%lu, sm=%u) failed: %s", (unsigned long)l, sm, err); return nil; }
+        dev = d; len = l; options = o;
+        return self;
+    }
+    return nil;
+}
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o {
     if ((self = [super init])) {
         if (rn_m2v_rt_enabled()) {
@@ -357,13 +376,14 @@ static _Atomic long g_shTotal;                       // bytes of shadow copies i
 - (instancetype)initWithDevice:(id<MTLDevice>)d rtBuffer:(rn_m2v_rt_buffer *)sub length:(NSUInteger)l options:(NSUInteger)o heap:(id)h {
     if ((self = [super init])) {
         heap_ = h; rtBuf = sub;
-        dev = d; len = l; options = o; site_ = rn_site_enter('B');
+        dev = d; len = l; options = o;
     }
     return self;
 }
 - (void)dealloc {
     rn_site_leave(site_);
     if (placed_) [heap_ rn_unplace:(__bridge void *)self at:heapOffset_];
+    if (heapLeaseBytes_ && heap_) { [heap_ rn_returnLease:heapLeaseBytes_]; heapLeaseBytes_ = 0; }
     if (rtBuf && rn_m2v_rt_get_api()) { rn_m2v_rt_get_api()->buffer_destroy(rtBuf); rtBuf = NULL; }
     if (userPtr) { @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] removeObject:self]; } if (userDealloc) userDealloc(userPtr, len); }
     if (shbuf_) { rn_buf_budget_give(len ? len : 1); atomic_fetch_sub(&g_shTotal, (long)(len ? len : 1)); rn_vk_buffer_destroy(rn_vk_shared(), shbuf_); }
@@ -558,6 +578,7 @@ static _Atomic unsigned g_ndirty;
         if (range.location < len && range.length) {
             const NSUInteger n = MIN(range.length, len - range.location);
             char err[256] = "";
+            rn_rt_flush_commit_queue();
             rn_m2v_rt_get_api()->buffer_did_modify_range(rtBuf, (uint64_t)range.location, (uint64_t)n, err, sizeof(err));
         }
         return;
@@ -944,6 +965,26 @@ static MTLSharedTextureHandle *rn_shared_texture_handle_of(RedNaviMTLTexture *t)
 // two seconds: a handler that needs a lock the waiting thread holds must not stop both for good.
 static pthread_mutex_t g_texq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_texq_cv = PTHREAD_COND_INITIALIZER;
 static void *g_commit_key = &g_commit_key;      // set on the commit queue
+@class RedNaviMTLCommandBuffer;
+static void rn_rt_cb_send_now_safe(RedNaviMTLCommandBuffer *cb);
+static _Atomic uint64_t g_rt_commit_queued;
+static dispatch_queue_t rn_commit_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("rednavi.commit",
+            getenv("RN_NO_COMMIT_QOS") ? DISPATCH_QUEUE_SERIAL
+            : dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL);
+    });
+    return q;
+}
+static inline void rn_rt_flush_commit_queue(void) {
+    if (rn_m2v_rt_enabled() && atomic_load_explicit(&g_rt_commit_queued, memory_order_acquire) > 0 &&
+        dispatch_get_specific(g_commit_key) != g_commit_key) {
+        dispatch_sync(rn_commit_queue(), ^{});
+    }
+}
 static void rn_tex_wait_idle(RedNaviMTLTexture *t) {
     RedNaviMTLTexture *r = t->parent ? t->parent : t;
     if (atomic_load(&r->queued_) <= 0 || dispatch_get_specific(g_commit_key) == g_commit_key) return;
@@ -1578,6 +1619,7 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
     if (rtTex && rn_m2v_rt_get_api()) {
         const uint64_t total = rn_rt_region_byte_span(region, bpr, bpi, texel);
         char err[256] = "";
+        rn_rt_flush_commit_queue();
         if (rn_m2v_rt_get_api()->texture_replace_region(rtTex,
                 (uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z,
                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)MAX((NSUInteger)1, region.size.depth),
@@ -1631,6 +1673,7 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
         if (root->surf) rn_rt_sync_iosurface_in(root, NULL, 0);
         const uint64_t total = rn_rt_region_byte_span(region, bpr, bpi, texel);
         char err[256] = "";
+        rn_rt_flush_commit_queue();
         if (rn_m2v_rt_get_api()->texture_get_bytes(rtTex, out, total, (uint64_t)bpr, (uint64_t)bpi,
                 (uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z,
                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)MAX((NSUInteger)1, region.size.depth),
@@ -1882,14 +1925,18 @@ static void rn_use_argument_buffer_textures(RNDispatch *d);
 @class RedNaviMTLVisibleFunctionTable;
 @interface RNDispatch : NSObject {
 @public
-    RedNaviMTLComputePipelineState *pso;
-    RedNaviMTLBuffer *bufs[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLComputePipelineState *pso;
+    __unsafe_unretained RedNaviMTLBuffer *bufs[RN_MTL_SLOTS];
     uint64_t offs[RN_MTL_SLOTS];
     NSData *bytesAt[RN_MTL_SLOTS];
-    RedNaviMTLTexture *texs[RN_MTL_SLOTS];
-    RedNaviMTLSamplerState *samps[RN_MTL_SLOTS];
-    RedNaviMTLVisibleFunctionTable *vfts[RN_MTL_SLOTS];
+    uint32_t bytesOff[RN_MTL_SLOTS];
+    size_t bytesLen[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLTexture *texs[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLSamplerState *samps[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLVisibleFunctionTable *vfts[RN_MTL_SLOTS];
     uint32_t tgLen[RN_TG_SLOTS];
+    uint32_t bufMask, bytesMask, texMask, sampMask, vftMask;
+    uint8_t tgMask;
     uint8_t push[128];
     uint32_t pushLen;
     MTLSize groups, threads, tpt;     // threads: the whole grid in threads
@@ -1898,6 +1945,29 @@ static void rn_use_argument_buffer_textures(RNDispatch *d);
 @end
 @implementation RNDispatch
 @end
+
+#define RN_DISP_POOL_CAP 512
+static __strong RNDispatch *g_rn_disp_pool[RN_DISP_POOL_CAP];
+static unsigned g_rn_disp_pool_n;
+static os_unfair_lock g_rn_disp_pool_mu = OS_UNFAIR_LOCK_INIT;
+
+static inline RNDispatch *rn_disp_acquire(void) {
+    if (!rn_m2v_rt_enabled()) return [RNDispatch new];
+    RNDispatch *d = nil;
+    os_unfair_lock_lock(&g_rn_disp_pool_mu);
+    if (g_rn_disp_pool_n > 0) {
+        d = g_rn_disp_pool[--g_rn_disp_pool_n];
+        g_rn_disp_pool[g_rn_disp_pool_n] = nil;
+    }
+    os_unfair_lock_unlock(&g_rn_disp_pool_mu);
+    if (!d) return [RNDispatch new];
+    d->pso = nil;
+    d->bufMask = d->bytesMask = d->texMask = d->sampMask = d->vftMask = 0;
+    d->tgMask = 0;
+    d->pushLen = 0;
+    d->useThreads = NO;
+    return d;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- render pipelines and passes
 
@@ -2239,34 +2309,50 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 
 static inline void rn_draw_recycle_records(NSArray *recs) {
     if (!rn_m2v_rt_enabled() || !recs.count) return;
+    Class clsRP = [RNRenderPass class];
+    Class clsDP = [RNDispatch class];
     os_unfair_lock_lock(&g_rn_draw_pool_mu);
     for (id rec in recs) {
-        if (![rec isKindOfClass:[RNRenderPass class]]) continue;
+        if (object_getClass(rec) != clsRP) continue;
         RNRenderPass *rp = rec;
         for (RNDraw *dw in rp->draws) {
-            if (g_rn_draw_pool_n >= RN_DRAW_POOL_CAP) {
-                os_unfair_lock_unlock(&g_rn_draw_pool_mu);
-                return;
-            }
+            if (g_rn_draw_pool_n >= RN_DRAW_POOL_CAP) break;
             g_rn_draw_pool[g_rn_draw_pool_n++] = dw;
         }
     }
     os_unfair_lock_unlock(&g_rn_draw_pool_mu);
+    os_unfair_lock_lock(&g_rn_disp_pool_mu);
+    for (id rec in recs) {
+        if (object_getClass(rec) != clsDP) continue;
+        if (g_rn_disp_pool_n >= RN_DISP_POOL_CAP) break;
+        RNDispatch *dp = (RNDispatch *)rec;
+        uint32_t bm = dp->bytesMask;
+        while (bm) { unsigned i = (unsigned)__builtin_ctz(bm); bm &= bm - 1u; dp->bytesAt[i] = nil; }
+        g_rn_disp_pool[g_rn_disp_pool_n++] = dp;
+    }
+    os_unfair_lock_unlock(&g_rn_disp_pool_mu);
 }
 
 
 @class RedNaviMTLCommandBuffer;
 
+@class RedNaviMTLCommandBuffer;
+static inline void rn_cb_keep(RedNaviMTLCommandBuffer *cb, id obj);
+static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, size_t len, uint32_t *outOff);
 @interface RedNaviMTLComputeCommandEncoder : NSObject {
     RedNaviMTLCommandBuffer *cb;
-    RedNaviMTLComputePipelineState *pso;
+    __unsafe_unretained RedNaviMTLComputePipelineState *pso;
     uint32_t tgLen[RN_TG_SLOTS];                // -setThreadgroupMemoryLength:atIndex:
-    RedNaviMTLVisibleFunctionTable *vfts[RN_MTL_SLOTS];
-    RedNaviMTLBuffer *bufs[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLVisibleFunctionTable *vfts[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLBuffer *bufs[RN_MTL_SLOTS];
     uint64_t offs[RN_MTL_SLOTS];
     NSData *bytesAt[RN_MTL_SLOTS];
-    RedNaviMTLTexture *texs[RN_MTL_SLOTS];
-    RedNaviMTLSamplerState *samps[RN_MTL_SLOTS];
+    uint32_t bytesOff[RN_MTL_SLOTS];
+    size_t bytesLen[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLTexture *texs[RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLSamplerState *samps[RN_MTL_SLOTS];
+    uint32_t bufMask, bytesMask, texMask, sampMask, vftMask;
+    uint8_t tgMask;
     uint8_t push[128];
     uint32_t pushLen;
     NSString *label_;
@@ -2388,7 +2474,8 @@ static inline void rn_draw_recycle_records(NSArray *recs) {
     uint32_t rtScanGenHead;
     BOOL rtAsync;                               // YES when rn_rt_async_tail owns records/keepAlive cleanup
     BOOL rtPipeEvaluated;
-    BOOL rtAsyncPipeOnly;                       // Managed-buffer RNDispatch CB: async commit without skipping waitUntilCompleted
+    BOOL rtAsyncPipeOnly;                       // Async commit without skipping waitUntilCompleted
+    rn_m2v_rt_cb *rtCbForSend;                  // non-owning handle for waitUntilCompleted send_now hint
     NSMutableArray *keepAlive;                  // retains objects referenced by __unsafe_unretained RNDraw slots
     uint8_t *inlineBuf;                         // bump buffer for m2v-rt setVertexBytes/setFragmentBytes
     size_t inlineUsed, inlineCap;
@@ -2414,13 +2501,18 @@ static inline void rn_draw_recycle_records(NSArray *recs) {
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
 - (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)state { pso = (RedNaviMTLComputePipelineState *)state; }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    pso = (RedNaviMTLComputePipelineState *)state;
+    if (pso) rn_cb_keep(cb, pso);
+}
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (!rn_slot_ok(index, "buffer")) return;
+    const uint32_t bit = 1u << index;
     bufs[index] = (RedNaviMTLBuffer *)buffer;
     offs[index] = offset;
-    bytesAt[index] = nil;
-    vfts[index] = nil;
+    if (buffer) { bufMask |= bit; rn_cb_keep(cb, buffer); } else bufMask &= ~bit;
+    bytesAt[index] = nil; bytesMask &= ~bit;
+    vfts[index] = nil; vftMask &= ~bit;
 }
 // A new offset for the buffer already bound at the index (MoltenVK moves through its buffers this way). Without it the offset of the previous binding stayed, and llama.cpp's first
 // dispatches failed with an offset past the end of the buffer (2026-12-08).
@@ -2440,56 +2532,104 @@ static inline void rn_draw_recycle_records(NSArray *recs) {
         pushLen = (uint32_t)length;
         return;
     }
-    bytesAt[index] = [NSData dataWithBytes:bytes length:length];
-    bufs[index] = nil;
-    vfts[index] = nil;
+    const uint32_t bit = 1u << index;
+    if (rn_m2v_rt_enabled() && bytes && length) {
+        uint32_t boff = 0;
+        if (rn_cb_bump_bytes(cb, bytes, length, &boff)) {
+            bytesOff[index] = boff;
+            bytesLen[index] = length;
+            bytesAt[index] = nil;
+            bytesMask |= bit;
+            bufs[index] = nil; bufMask &= ~bit;
+            vfts[index] = nil; vftMask &= ~bit;
+            return;
+        }
+    }
+    if (bytes && length) {
+        bytesAt[index] = [NSData dataWithBytes:bytes length:length];
+        bytesLen[index] = 0;
+        bytesMask |= bit;
+    } else {
+        bytesAt[index] = nil; bytesLen[index] = 0; bytesMask &= ~bit;
+    }
+    bufs[index] = nil; bufMask &= ~bit;
+    vfts[index] = nil; vftMask &= ~bit;
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    if (rn_slot_ok(index, "texture")) texs[index] = (RedNaviMTLTexture *)texture;
+    if (!rn_slot_ok(index, "texture")) return;
+    const uint32_t bit = 1u << index;
+    texs[index] = (RedNaviMTLTexture *)texture;
+    if (texture) { texMask |= bit; rn_cb_keep(cb, texture); } else texMask &= ~bit;
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     // the module holds each threadgroup buffer at a fixed length (the translator's default is 2048 bytes): the dispatch picks a pipeline built with the lengths set here (rn_pso_for_tg)
-    if (index < RN_TG_SLOTS) tgLen[index] = (uint32_t)length;
-    else rn_log("setThreadgroupMemoryLength: index %lu is past the %d slots kept", (unsigned long)index, RN_TG_SLOTS);
+    if (index < RN_TG_SLOTS) {
+        tgLen[index] = (uint32_t)length;
+        if (length) tgMask |= (uint8_t)(1u << index); else tgMask &= (uint8_t)~(1u << index);
+    } else rn_log("setThreadgroupMemoryLength: index %lu is past the %d slots kept", (unsigned long)index, RN_TG_SLOTS);
 }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setTexture:textures[i] atIndex:range.location + i];
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
-    if (rn_slot_ok(index, "sampler")) samps[index] = (RedNaviMTLSamplerState *)sampler;
+    if (!rn_slot_ok(index, "sampler")) return;
+    const uint32_t bit = 1u << index;
+    samps[index] = (RedNaviMTLSamplerState *)sampler;
+    if (sampler) { sampMask |= bit; rn_cb_keep(cb, sampler); } else sampMask &= ~bit;
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers[i] atIndex:range.location + i];
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index { [self setSamplerState:sampler atIndex:index]; }
 - (void)record:(MTLSize)groups grid:(MTLSize)threads threads:(MTLSize)tpt useThreads:(BOOL)useTh {
-    if (!pso) { rn_log("dispatch without a pipeline state"); return; }
-    RNDispatch *d = [RNDispatch new];
-    d->pso = (!pso->rtPso && pso->src && pso->ntg) ? rn_pso_for_tg(pso, tgLen) : pso;
+    if (ended || !pso) { if (!pso) rn_log("dispatch without a pipeline state"); return; }
+    RNDispatch *d = rn_disp_acquire();
+    RedNaviMTLComputePipelineState *usePso = (!pso->rtPso && pso->src && pso->ntg) ? rn_pso_for_tg(pso, tgLen) : pso;
+    if (usePso != pso && usePso) rn_cb_keep(cb, usePso);
+    d->pso = usePso;
     d->useThreads = useTh;
-    memcpy(d->tgLen, tgLen, sizeof(tgLen));   // the length set stays for later pipelines of the encoder, which need not use it
-    {   // once per kernel: where its buffers live (an atomic on host memory crosses PCIe), and threadgroup lengths a pipeline without variants cannot honour
+    d->tgMask = tgMask;
+    uint8_t tgm = tgMask;
+    while (tgm) { unsigned i = (unsigned)__builtin_ctz(tgm); tgm &= (uint8_t)(tgm - 1u); d->tgLen[i] = tgLen[i]; }
+    if (__builtin_expect(rn_diag, 0)) {   // once per kernel when diagnostics are on
         static NSMutableSet *seen; static dispatch_once_t once; dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
         NSString *nm = pso->fname ? pso->fname : @"?";
         BOOL first; @synchronized (seen) { first = ![seen containsObject:nm]; if (first) [seen addObject:nm]; }
         if (first) {
             NSMutableString *m = [NSMutableString string];
-            for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+            uint32_t dbm = bufMask;
+            while (dbm) {
+                unsigned i = (unsigned)__builtin_ctz(dbm); dbm &= dbm - 1u;
                 RedNaviMTLBuffer *x = bufs[i];
                 if (!x) continue;
-                if (x->rtBuf) { [m appendFormat:@" [%u] %lu bytes m2v-rt", i, (unsigned long)x->len]; continue; }
+                if (x->rtBuf) { [m appendFormat:@" [%u] %lu bytes sm=%lu m2v-rt", i, (unsigned long)x->len, (unsigned long)((x->options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift)]; continue; }
                 const BOOL inHeap = x->backing != nil;
                 const BOOL vram = inHeap ? rn_vk_buffer_is_vram(x->backing->b) : rn_vk_buffer_is_vram(x->b);
                 const BOOL devl = rn_vk_buffer_is_device(inHeap ? x->backing->b : x->b);
                 [m appendFormat:@" [%u] %lu bytes storage %lu%s %s", i, (unsigned long)x->len, (unsigned long)((x->options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift),
                                 inHeap ? " heap" : "", devl ? "device" : vram ? "vram" : x->userPtr ? "nocopy" : "host"];
             }
-            for (unsigned i = 0; i < RN_TG_SLOTS; i++) if (tgLen[i]) [m appendFormat:@" threadgroup[%u] %u bytes%s (%u reported)", i, tgLen[i], !pso->ntg || d->pso->tgBuilt[i] == tgLen[i] ? "" : " NOT honoured", pso->ntg];
+            uint8_t dtgm = tgMask;
+            while (dtgm) { unsigned i = (unsigned)__builtin_ctz(dtgm); dtgm &= (uint8_t)(dtgm - 1u); [m appendFormat:@" threadgroup[%u] %u bytes%s (%u reported)", i, tgLen[i], !pso->ntg || d->pso->tgBuilt[i] == tgLen[i] ? "" : " NOT honoured", pso->ntg]; }
             rn_log("kernel %s buffers:%s", nm.UTF8String, m.UTF8String);
         }
     }
-    for (unsigned i = 0; i < RN_MTL_SLOTS; i++) { d->bufs[i] = bufs[i]; d->offs[i] = offs[i]; d->bytesAt[i] = bytesAt[i]; d->texs[i] = texs[i]; d->samps[i] = samps[i]; d->vfts[i] = vfts[i]; }
-    memcpy(d->push, push, sizeof(push));
+    d->bufMask = bufMask; d->bytesMask = bytesMask; d->texMask = texMask; d->sampMask = sampMask; d->vftMask = vftMask;
+    if (rn_m2v_rt_enabled()) {
+        uint32_t m = bufMask;
+        while (m) { unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u; d->bufs[i] = bufs[i]; d->offs[i] = offs[i]; }
+        m = bytesMask;
+        while (m) { unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u; d->bytesOff[i] = bytesOff[i]; d->bytesLen[i] = bytesLen[i]; d->bytesAt[i] = bytesAt[i]; }
+        m = texMask;
+        while (m) { unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u; d->texs[i] = texs[i]; }
+        m = sampMask;
+        while (m) { unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u; d->samps[i] = samps[i]; }
+        m = vftMask;
+        while (m) { unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u; d->vfts[i] = vfts[i]; }
+    } else {
+        for (unsigned i = 0; i < RN_MTL_SLOTS; i++) { d->bufs[i] = bufs[i]; d->offs[i] = offs[i]; d->bytesAt[i] = bytesAt[i]; d->texs[i] = texs[i]; d->samps[i] = samps[i]; d->vfts[i] = vfts[i]; }
+        memcpy(d->push, push, sizeof(push));
+    }
     d->pushLen = pushLen;
     d->groups = groups;
     d->threads = threads;
@@ -4298,7 +4438,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         return NO;
     }
     BOOL gpuOnly = !foreign;
-    BOOL pipeOk = (rn_m2v_rt_enabled() && rn_is_ws() && !foreign);
+    BOOL pipeOk = (rn_m2v_rt_enabled() && !foreign);
     for (id rec in records) {
         if ([rec isKindOfClass:[RNRenderPass class]]) continue;
         if ([rec isKindOfClass:[RNEventOp class]]) {
@@ -4318,21 +4458,28 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             BOOL managedOk = YES;
             char bmodes[128] = "";
             int bmLen = 0;
-            for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
-                if (dp->vfts[i]) { privOnly = NO; managedOk = NO; }
-                if (dp->bufs[i]) {
-                    const NSUInteger sm = dp->bufs[i]->options & MTLResourceStorageModeMask;
-                    if (logDisp && bmLen < 100) bmLen += snprintf(bmodes + bmLen, sizeof(bmodes) - (size_t)bmLen, "%s0x%lx", bmLen ? "," : "", (unsigned long)sm);
-                    if (sm != MTLResourceStorageModePrivate || dp->bufs[i]->userPtr) privOnly = NO;
-                    if ((sm != MTLResourceStorageModePrivate && sm != MTLResourceStorageModeManaged) ||
-                        dp->bufs[i]->userPtr || !dp->bufs[i]->rtBuf) {
-                        managedOk = NO;
-                    }
+            if (dp->vftMask) { privOnly = NO; managedOk = NO; }
+            uint32_t bm = dp->bufMask;
+            while (bm) {
+                unsigned i = (unsigned)__builtin_ctz(bm); bm &= bm - 1u;
+                RedNaviMTLBuffer *bf = dp->bufs[i];
+                if (!bf) continue;
+                const NSUInteger sm = bf->options & MTLResourceStorageModeMask;
+                if (logDisp && bmLen < 100) bmLen += snprintf(bmodes + bmLen, sizeof(bmodes) - (size_t)bmLen, "%s0x%lx", bmLen ? "," : "", (unsigned long)sm);
+                if (sm != MTLResourceStorageModePrivate || bf->userPtr) privOnly = NO;
+                if ((sm != MTLResourceStorageModePrivate && sm != MTLResourceStorageModeManaged &&
+                     (rn_is_ws() || sm != MTLResourceStorageModeShared)) ||
+                    bf->userPtr || !bf->rtBuf) {
+                    managedOk = NO;
                 }
-                if (dp->texs[i]) {
-                    RedNaviMTLTexture *rt = dp->texs[i]->parent ? dp->texs[i]->parent : dp->texs[i];
-                    if (rt->surf || rt->srcRaw || rt->srcBuf || rt->displayScan) { privOnly = NO; managedOk = NO; }
-                }
+            }
+            uint32_t tm = dp->texMask;
+            while (tm) {
+                unsigned i = (unsigned)__builtin_ctz(tm); tm &= tm - 1u;
+                RedNaviMTLTexture *tx = dp->texs[i];
+                if (!tx) continue;
+                RedNaviMTLTexture *rt = tx->parent ? tx->parent : tx;
+                if (rt->surf || rt->srcRaw || rt->srcBuf || rt->displayScan) { privOnly = NO; managedOk = NO; }
             }
             if (logDisp && rn_is_ws() && dp->pso && dp->pso->fname) {
                 static os_unfair_lock dlk = OS_UNFAIR_LOCK_INIT;
@@ -4762,6 +4909,15 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     if (st >= MTLCommandBufferStatusCommitted || !records.count) return;
     RedNaviMTLCommandBuffer *part = [[RedNaviMTLCommandBuffer alloc] initWithQueue:queue device:dev];
     part->records = records; part->label_ = label_;
+    part->keepAlive = keepAlive ? [keepAlive mutableCopy] : nil;
+    if (inlineBuf && inlineUsed) {
+        part->inlineBuf = (uint8_t *)malloc(inlineUsed);
+        if (part->inlineBuf) {
+            memcpy(part->inlineBuf, inlineBuf, inlineUsed);
+            part->inlineUsed = inlineUsed;
+            part->inlineCap = inlineUsed;
+        }
+    }
     records = [NSMutableArray new];
     [part commit];
 }
@@ -4770,10 +4926,9 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 // Commit order is kept by one serial queue; the caller goes on while the card works. The completion handlers, the presents and the semaphore run at the end of the body, on the queue.
 // A buffer that waits for an event runs on the caller's thread after the queue is drained: the signal may come from a buffer committed later by another thread, and the queue must not block on it.
 - (void)commitAsync:(BOOL)wait {
-    static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.commit", getenv("RN_NO_COMMIT_QOS") ? DISPATCH_QUEUE_SERIAL : dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL); });
+    dispatch_queue_t q = rn_commit_queue();
     if (st >= MTLCommandBufferStatusCommitted) return;
-    if (!wait && rn_m2v_rt_enabled() && rn_is_ws() && !self->asyncIntermediate_ && !self->rtAsyncPipeOnly && !self->rtPipeEvaluated && !presents.count && records.count > 0) {
+    if (!wait && rn_m2v_rt_enabled() && !self->asyncIntermediate_ && !self->rtAsyncPipeOnly && !self->rtPipeEvaluated && !presents.count && records.count > 0) {
         static int syncFinCA = -1; static unsigned finCAN;
         if ((finCAN++ & 63u) == 0 || syncFinCA < 0) syncFinCA = access("/Users/Shared/rednavi-syncfinish", F_OK) == 0;
         if (!syncFinCA) {
@@ -4934,6 +5089,11 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         }
     }
     st = MTLCommandBufferStatusCommitted;       // visible at once; the body sets the final state
+    {
+        void (^r1)(void) = run;
+        atomic_fetch_add_explicit(&g_rt_commit_queued, 1, memory_order_release);
+        run = ^{ r1(); atomic_fetch_sub_explicit(&g_rt_commit_queued, 1, memory_order_release); };
+    }
     if (rtPresSid) {
         os_unfair_lock_lock(&g_rt_submit_mu);
         self->rtScanGenId = rtPresSid;
@@ -4985,7 +5145,8 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             note(bl->dt, YES);
         } else {
             RNDispatch *dp = rec;
-            for (int i = 0; i < RN_MTL_SLOTS; i++) note(dp->texs[i], dp->texs[i] && (dp->texs[i]->usage_ & MTLTextureUsageShaderWrite));
+            uint32_t dtm = dp->texMask;
+            while (dtm) { unsigned i = (unsigned)__builtin_ctz(dtm); dtm &= dtm - 1u; RedNaviMTLTexture *t = dp->texs[i]; if (t) note(t, (t->usage_ & MTLTextureUsageShaderWrite) != 0); }
         }
 }
 // The buffers the draws of a pass have bound (index: the index buffers too), without the repeats of the draw before in the same slot.
@@ -5070,7 +5231,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         void (^nb)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) { if (bf && bf->userPtr) [noCopyUsed addObject:bf]; };
         for (id rec in records) {
             if ([rec isKindOfClass:[RNRenderPass class]]) rn_pass_buffers(rec, YES, nb);
-            else if ([rec isKindOfClass:[RNDispatch class]]) { for (int i = 0; i < RN_MTL_SLOTS; i++) nb(((RNDispatch *)rec)->bufs[i]); }
+            else if ([rec isKindOfClass:[RNDispatch class]]) { RNDispatch *dp = rec; uint32_t bm = dp->bufMask; while (bm) { unsigned i = (unsigned)__builtin_ctz(bm); bm &= bm - 1u; nb(dp->bufs[i]); } }
             else if ([rec isKindOfClass:[RNBlit class]]) { nb(((RNBlit *)rec)->sb); nb(((RNBlit *)rec)->db); }
         }
     }
@@ -5096,7 +5257,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         };
         for (id rec in records) {
             if ([rec isKindOfClass:[RNRenderPass class]]) rn_pass_buffers(rec, NO, ck);
-            else if ([rec isKindOfClass:[RNDispatch class]]) { for (int i = 0; i < RN_MTL_SLOTS; i++) ck(((RNDispatch *)rec)->bufs[i]); }
+            else if ([rec isKindOfClass:[RNDispatch class]]) { RNDispatch *dp = rec; uint32_t bm = dp->bufMask; while (bm) { unsigned i = (unsigned)__builtin_ctz(bm); bm &= bm - 1u; ck(dp->bufs[i]); } }
             else if ([rec isKindOfClass:[RNBlit class]]) { ck(((RNBlit *)rec)->sb); ck(((RNBlit *)rec)->db); }
         }
     }
@@ -5111,7 +5272,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         void (^mt)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) { if (bf && bf->managedDev_) atomic_store(&bf->cardTouched_, YES); };
         for (id rec in records) {
             if ([rec isKindOfClass:[RNRenderPass class]]) rn_pass_buffers(rec, NO, mt);
-            else if ([rec isKindOfClass:[RNDispatch class]]) { for (int i = 0; i < RN_MTL_SLOTS; i++) mt(((RNDispatch *)rec)->bufs[i]); }
+            else if ([rec isKindOfClass:[RNDispatch class]]) { RNDispatch *dp = rec; uint32_t bm = dp->bufMask; while (bm) { unsigned i = (unsigned)__builtin_ctz(bm); bm &= bm - 1u; mt(dp->bufs[i]); } }
             else if ([rec isKindOfClass:[RNBlit class]]) { if (((RNBlit *)rec)->kind != 6) mt(((RNBlit *)rec)->db); }
             [self eachTextureOf:rec draws:NO note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r) mt(r->srcBuf); }];
         }
@@ -5320,6 +5481,9 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
 }
 - (void)waitUntilCompleted {
     if (asyncIntermediate_) return;
+    if (rn_m2v_rt_enabled() && !atomic_load_explicit(&signaled_, memory_order_acquire)) {
+        rn_rt_cb_send_now_safe(self);
+    }
     [self rn_waitCompleted];
 }
 - (void)rn_waitCompleted {
@@ -6999,8 +7163,15 @@ static char rn_heap_lease_key;
     do { if (cur + need > desc_.size) return NO; } while (!atomic_compare_exchange_weak(&used_, &cur, cur + need));
     return YES;
 }
+- (void)rn_returnLease:(NSUInteger)bytes {
+    if (bytes) atomic_fetch_sub(&used_, bytes);
+}
 - (void)lease:(id)resource bytes:(NSUInteger)need {
     if (!resource) { atomic_fetch_sub(&used_, need); return; }
+    if ([resource isKindOfClass:[RedNaviMTLBuffer class]]) {
+        ((RedNaviMTLBuffer *)resource)->heapLeaseBytes_ = need;
+        return;
+    }
     RNHeapLease *l = [RNHeapLease new];
     l->heap = self; l->bytes = need;
     objc_setAssociatedObject(resource, &rn_heap_lease_key, l, OBJC_ASSOCIATION_RETAIN);
@@ -7025,6 +7196,7 @@ static char rn_heap_lease_key;
 }
 - (void)rn_aliased:(RedNaviMTLBuffer *)x {
     atomic_fetch_add(&g_hb_alias, 1);
+    if (x->heapLeaseBytes_) { atomic_fetch_sub(&used_, x->heapLeaseBytes_); x->heapLeaseBytes_ = 0; return; }
     RNHeapLease *l = objc_getAssociatedObject(x, &rn_heap_lease_key);
     if (l && l->bytes) { atomic_fetch_sub(&used_, l->bytes); l->bytes = 0; }
 }
@@ -7053,10 +7225,13 @@ static char rn_heap_lease_key;
 // A buffer died or was made aliasable: its range is free again.
 - (void)rn_unplace:(const void *)buffer at:(NSUInteger)offset {
     @synchronized(self) {
+        if (nranges_ == 1 && ranges_[0].off == offset && ranges_[0].owner == buffer) {
+            nranges_ = 0; packed_ = 0; return;
+        }
         size_t lo = 0, hi = nranges_;
         while (lo < hi) { const size_t m = (lo + hi) / 2; if (ranges_[m].off < offset) lo = m + 1; else hi = m; }
         if (lo >= nranges_ || ranges_[lo].off != offset || ranges_[lo].owner != buffer) return;
-        memmove(ranges_ + lo, ranges_ + lo + 1, (nranges_ - lo - 1) * sizeof(*ranges_));
+        if (lo + 1 < nranges_) memmove(ranges_ + lo, ranges_ + lo + 1, (nranges_ - lo - 1) * sizeof(*ranges_));
         nranges_--;
         if (lo < packed_) packed_ = lo;
     }
@@ -7230,6 +7405,10 @@ void rn_compute_install(Class k, Class sup) {
     rn_imp_bytes o2 = m2 ? (rn_imp_bytes)method_getImplementation(m2) : NULL;
     class_addMethod(k, s2, imp_implementationWithBlock(^uintptr_t(id self, const void *bytes, NSUInteger length, NSUInteger options) {
         if (!rn_gate()) return o2 ? o2(self, s2, bytes, length, options) : 0;
+        if (rn_m2v_rt_enabled()) {
+            RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self bytes:bytes length:length options:options];
+            return (uintptr_t)CFBridgingRetain(b);
+        }
         RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length options:options];
         if (b && bytes && ![b rn_fill:bytes length:length]) return 0;
         return (uintptr_t)CFBridgingRetain(b);

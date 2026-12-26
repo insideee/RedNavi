@@ -1254,7 +1254,19 @@ typedef struct {
     CFTypeRef postSignalsRef;
     IOSurfaceRef zeroSurfs[16];
     unsigned nZeroSurfs;
+    BOOL fastSignal;
 } RNRTAsyncDone;
+
+static os_unfair_lock g_rt_send_mu = OS_UNFAIR_LOCK_INIT;
+static void rn_rt_cb_send_now_safe(RedNaviMTLCommandBuffer *cb) {
+    const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+    rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
+    if (!api || !rtdev || !api->cb_send_now) return;
+    os_unfair_lock_lock(&g_rt_send_mu);
+    rn_m2v_rt_cb *rcb = cb->rtCbForSend;
+    if (rcb) api->cb_send_now(rtdev, rcb);
+    os_unfair_lock_unlock(&g_rt_send_mu);
+}
 
 static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb);
 static void rn_rt_publish_scheduled(RedNaviMTLCommandBuffer *cb);
@@ -1266,6 +1278,20 @@ static void rn_rt_async_done(void *ctx, int status, const char *msg) {
     m->status = status;
     if (msg && msg[0]) snprintf(m->msg, sizeof(m->msg), "%s", msg);
     else m->msg[0] = '\0';
+    RedNaviMTLCommandBuffer *cb = (__bridge RedNaviMTLCommandBuffer *)m->cbRef;
+    os_unfair_lock_lock(&g_rt_send_mu);
+    cb->rtCbForSend = NULL;
+    os_unfair_lock_unlock(&g_rt_send_mu);
+    if (status == 0 && m->fastSignal) {
+        cb->st = MTLCommandBufferStatusCompleted;
+        const double now = rn_media_time();
+        cb->gpuEnd = now;
+        cb->bodyEndT = now;
+        cb->sigT = now;
+        if (!atomic_exchange_explicit(&cb->signaled_, 1, memory_order_release)) {
+            dispatch_semaphore_signal(cb->done);
+        }
+    }
     dispatch_async_f(rn_rt_tail_queue(), m, rn_rt_async_tail);
 }
 
@@ -1638,9 +1664,29 @@ typedef struct {
     void *ctx;
 } rn_rt_bigstack_job;
 
-static void *rn_rt_bigstack_tramp(void *arg) {
-    rn_rt_bigstack_job *j = (rn_rt_bigstack_job *)arg;
-    j->fn(j->ctx);
+static pthread_mutex_t g_bs_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_bs_req = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_bs_done = PTHREAD_COND_INITIALIZER;
+static pthread_t g_bs_th;
+static int g_bs_state; // 0=uninit, 1=ready, -1=failed
+static rn_rt_bigstack_job g_bs_cur;
+static int g_bs_has_job;
+
+static void *rn_rt_bigstack_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_bs_mu);
+        while (!g_bs_has_job) pthread_cond_wait(&g_bs_req, &g_bs_mu);
+        rn_rt_bigstack_job job = g_bs_cur;
+        g_bs_has_job = 0;
+        pthread_mutex_unlock(&g_bs_mu);
+        job.fn(job.ctx);
+        pthread_mutex_lock(&g_bs_mu);
+        g_bs_cur.fn = NULL;
+        g_bs_cur.ctx = NULL;
+        pthread_cond_broadcast(&g_bs_done);
+        pthread_mutex_unlock(&g_bs_mu);
+    }
     return NULL;
 }
 
@@ -1655,19 +1701,38 @@ static void rn_rt_run_on_big_stack(void (*fn)(void *), void *ctx) {
         fn(ctx);
         return;
     }
-    rn_rt_bigstack_job job = { fn, ctx };
-    pthread_attr_t attr;
-    pthread_t th;
-    if (pthread_attr_init(&attr) == 0) {
-        (void)pthread_attr_setstacksize(&attr, 8u << 20);
-        if (pthread_create(&th, &attr, rn_rt_bigstack_tramp, &job) == 0) {
-            pthread_attr_destroy(&attr);
-            pthread_join(th, NULL);
-            return;
-        }
-        pthread_attr_destroy(&attr);
+    pthread_mutex_lock(&g_bs_mu);
+    if (g_bs_state == 1 && pthread_equal(self, g_bs_th)) {
+        pthread_mutex_unlock(&g_bs_mu);
+        fn(ctx);
+        return;
     }
-    fn(ctx);
+    if (g_bs_state == 0) {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            (void)pthread_attr_setstacksize(&attr, 8u << 20);
+            if (pthread_create(&g_bs_th, &attr, rn_rt_bigstack_worker, NULL) == 0) {
+                g_bs_state = 1;
+            } else {
+                g_bs_state = -1;
+            }
+            pthread_attr_destroy(&attr);
+        } else {
+            g_bs_state = -1;
+        }
+    }
+    if (g_bs_state != 1) {
+        pthread_mutex_unlock(&g_bs_mu);
+        fn(ctx);
+        return;
+    }
+    while (g_bs_has_job || g_bs_cur.fn != NULL) pthread_cond_wait(&g_bs_done, &g_bs_mu);
+    g_bs_cur.fn = fn;
+    g_bs_cur.ctx = ctx;
+    g_bs_has_job = 1;
+    pthread_cond_signal(&g_bs_req);
+    while (g_bs_has_job || g_bs_cur.fn != NULL) pthread_cond_wait(&g_bs_done, &g_bs_mu);
+    pthread_mutex_unlock(&g_bs_mu);
 }
 
 typedef struct {
@@ -1998,9 +2063,10 @@ static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb) {
     }
     for (MTLCommandBufferHandler h in ch) h((id<MTLCommandBuffer>)cb);
     for (id<MTLDrawable> dr in cb->presents) [dr present];
-    atomic_store_explicit(&cb->signaled_, 1, memory_order_release);
-    cb->sigT = rn_media_time();
-    dispatch_semaphore_signal(cb->done);
+    if (!atomic_exchange_explicit(&cb->signaled_, 1, memory_order_release)) {
+        cb->sigT = rn_media_time();
+        dispatch_semaphore_signal(cb->done);
+    }
 }
 
 static void rn_rt_async_tail(void *arg) {
@@ -2219,12 +2285,18 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             }
         } else if (rcls == s_clsDisp) {
             RNDispatch *d = rec;
-            for (int i = 0; i < RN_MTL_SLOTS; i++) {
+            uint32_t dbm = d->bufMask;
+            while (dbm) {
+                const unsigned i = (unsigned)__builtin_ctz(dbm); dbm &= dbm - 1u;
                 RedNaviMTLBuffer *bf = d->bufs[i];
                 if (bf && bf->userPtr && bf->rtBuf && !bf->rtZeroCopy && bf->rtBufEpoch != epoch) {
                     bf->rtBufEpoch = epoch;
                     if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = bf;
                 }
+            }
+            uint32_t dtm = d->texMask;
+            while (dtm) {
+                const unsigned i = (unsigned)__builtin_ctz(dtm); dtm &= dtm - 1u;
                 RedNaviMTLTexture *t = d->texs[i];
                 if (!t) continue;
                 if (t->parent) {
@@ -2429,13 +2501,23 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 cLastPso = d->pso->rtPso;
             }
             uint32_t curCBuf = 0, curCTex = 0, curCSamp = 0;
-            for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+            uint32_t cbm = d->vftMask | d->bufMask | d->bytesMask;
+            while (cbm) {
+                const unsigned i = (unsigned)__builtin_ctz(cbm); cbm &= cbm - 1u;
                 const uint32_t bit = 1u << i;
-                if (d->vfts[i] && d->vfts[i]->rtVft) curCBuf |= bit;
-                else if (d->bufs[i] && d->bufs[i]->rtBuf) curCBuf |= bit;
-                else if (d->bytesAt[i]) curCBuf |= bit;
-                if (d->texs[i] && d->texs[i]->rtTex) curCTex |= bit;
-                if (i < 16 && d->samps[i] && d->samps[i]->rtSamp) curCSamp |= bit;
+                if ((d->vftMask & bit) && d->vfts[i] && d->vfts[i]->rtVft) curCBuf |= bit;
+                else if ((d->bufMask & bit) && d->bufs[i] && d->bufs[i]->rtBuf) curCBuf |= bit;
+                else if ((d->bytesMask & bit) && (d->bytesLen[i] || d->bytesAt[i])) curCBuf |= bit;
+            }
+            uint32_t ctm = d->texMask;
+            while (ctm) {
+                const unsigned i = (unsigned)__builtin_ctz(ctm); ctm &= ctm - 1u;
+                if (d->texs[i] && d->texs[i]->rtTex) curCTex |= (1u << i);
+            }
+            uint32_t csm = d->sampMask & 0xFFFFu;
+            while (csm) {
+                const unsigned i = (unsigned)__builtin_ctz(csm); csm &= csm - 1u;
+                if (d->samps[i] && d->samps[i]->rtSamp) curCSamp |= (1u << i);
             }
             uint32_t btodo = curCBuf | prevCBufMask;
             while (btodo) {
@@ -2443,22 +2525,22 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 btodo &= btodo - 1u;
                 const uint32_t bit = 1u << i;
                 if (curCBuf & bit) {
-                    if (d->vfts[i] && d->vfts[i]->rtVft) {
+                    if ((d->vftMask & bit) && d->vfts[i] && d->vfts[i]->rtVft) {
                         rn_m2v_rt_vft *vf = d->vfts[i]->rtVft;
                         if (vf != cLastVft[i]) {
                             api->comp_set_vft(cenc, vf, i, err, sizeof(err));
                             cLastVft[i] = vf; cLastBuf[i] = NULL; cLastBytesPtr[i] = NULL; cLastBytesLen[i] = 0;
                         }
-                    } else if (d->bufs[i] && d->bufs[i]->rtBuf) {
+                    } else if ((d->bufMask & bit) && d->bufs[i] && d->bufs[i]->rtBuf) {
                         rn_m2v_rt_buffer *bf = d->bufs[i]->rtBuf;
                         const uint64_t off = d->offs[i];
                         if (bf != cLastBuf[i] || off != cLastOff[i] || cLastVft[i] || cLastBytesPtr[i]) {
                             api->comp_set_buffer(cenc, bf, off, i, err, sizeof(err));
                             cLastBuf[i] = bf; cLastOff[i] = off; cLastVft[i] = NULL; cLastBytesPtr[i] = NULL; cLastBytesLen[i] = 0;
                         }
-                    } else if (d->bytesAt[i]) {
-                        const void *bp = d->bytesAt[i].bytes;
-                        const size_t bl = d->bytesAt[i].length;
+                    } else if ((d->bytesMask & bit) && (d->bytesLen[i] || d->bytesAt[i])) {
+                        const void *bp = d->bytesLen[i] ? (cb->inlineBuf + d->bytesOff[i]) : d->bytesAt[i].bytes;
+                        const size_t bl = d->bytesLen[i] ? d->bytesLen[i] : d->bytesAt[i].length;
                         const BOOL same = (cLastBytesPtr[i] && bl == cLastBytesLen[i] &&
                                            (bp == cLastBytesPtr[i] || (bl <= 256 && memcmp(bp, cLastBytesPtr[i], bl) == 0)));
                         if (!same || cLastVft[i] || cLastBuf[i]) {
@@ -2496,7 +2578,9 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             prevCBufMask = curCBuf;
             prevCTexMask = curCTex;
             prevCSampMask = curCSamp;
-            for (unsigned i = 0; i < RN_TG_SLOTS; i++) {
+            uint8_t tgm = d->tgMask;
+            while (tgm) {
+                const unsigned i = (unsigned)__builtin_ctz(tgm); tgm &= (uint8_t)(tgm - 1u);
                 if (d->tgLen[i] && d->tgLen[i] != cLastTgLen[i]) {
                     api->comp_set_tg_len(cenc, d->tgLen[i], i, err, sizeof(err));
                     cLastTgLen[i] = d->tgLen[i];
@@ -3046,13 +3130,22 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 RedNaviMTLTexture *zt = s_surfZeroWritten[zi];
                 if (zt->zeroCopy && zt->surf) doneCtx->zeroSurfs[doneCtx->nZeroSurfs++] = (IOSurfaceRef)CFRetain(zt->surf);
             }
+            BOOL hasCh = NO;
+            @synchronized (cb->completed) { hasCh = (cb->completed.count > 0); }
+            doneCtx->fastSignal = NO;
+            os_unfair_lock_lock(&g_rt_send_mu);
+            cb->rtCbForSend = rcb;
+            os_unfair_lock_unlock(&g_rt_send_mu);
             cb->rtAsync = YES;
             atomic_fetch_add(&g_rt_async_out, 1);
             if (api->cb_commit_async(rcb, rn_rt_async_done, doneCtx, err, sizeof(err)) == 0) {
                 atomic_fetch_add(&g_rt_path_pipe, 1);
-                rn_rt_publish_scheduled(cb);
+                if (doneCtx->nZeroSurfs == 0) rn_rt_publish_scheduled(cb);
                 return;
             }
+            os_unfair_lock_lock(&g_rt_send_mu);
+            cb->rtCbForSend = NULL;
+            os_unfair_lock_unlock(&g_rt_send_mu);
             cb->rtAsync = NO;
             pthread_mutex_lock(&g_rt_async_mu);
             atomic_fetch_sub(&g_rt_async_out, 1);
