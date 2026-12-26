@@ -238,6 +238,25 @@ typedef struct {
 int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out);
 int rn_vk_video_client_allowed(void);             // not WindowServer, and RN_VIDEO_DISABLE unset
 uint32_t rn_vk_video_codec_ops(const rn_vk *vk);  // the decode codec operations of the GPU's video decode queue family (0: none)
+// Raw Vulkan handles for the Set 1 bindless / metal2vulkan 0.2.0 layer (rn_vk_v2.c).
+typedef struct {
+    void *instance;
+    void *physical_device;
+    void *device;
+    void *queue;
+    void *cmd_pool;
+    void *gipa;
+    uint32_t api_version;
+    uint32_t queue_family;
+    int has_set1_v2;
+} rn_vk_raw_handles;
+void rn_vk_get_raw_handles(const rn_vk *vk, rn_vk_raw_handles *out);
+int rn_vk_image_get_raw(const rn_vk_image *im, void **out_image, void **out_view, uint32_t *out_vk_fmt, uint32_t *out_w, uint32_t *out_h, uint32_t *out_levels, int *out_storage);
+int rn_vk_buffer_get_raw(const rn_vk_buffer *b, void **out_buf, size_t *out_size, uint64_t *out_addr);
+int rn_vk_image_ensure_uploaded(rn_vk *vk, rn_vk_image *im);
+int rn_vk_image_readback_to_host(rn_vk *vk, rn_vk_image *im);
+void rn_vk_image_mark_gpu_dirty(rn_vk_image *im);
+
 int rn_vk_selftest(const char *dir);
 
 #ifdef __cplusplus

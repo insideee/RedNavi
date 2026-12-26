@@ -66,6 +66,8 @@ struct rn_vk {
     PFN_vkGetInstanceProcAddr gipa;
     VkInstance inst;
     VkPhysicalDevice pd;
+    uint32_t apiVer;
+    int v2_set1;
     VkPhysicalDeviceMemoryProperties mp;
     VkDeviceSize storageAlign;
     VkDeviceSize maxStorageRange;               // maxStorageBufferRange: the longest buffer a shader can address
@@ -282,10 +284,17 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     vk->gipa = gipa;
 
     PFN_vkCreateInstance createInstance = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
-    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "RedNaviMTL", .apiVersion = VK_API_VERSION_1_1};
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "RedNaviMTL", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkResult r = createInstance(&ici, NULL, &vk->inst);
-    if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateInstance", r); goto fail; }
+    if (r == VK_SUCCESS) {
+        vk->apiVer = VK_API_VERSION_1_3;
+    } else {
+        app.apiVersion = VK_API_VERSION_1_1;
+        r = createInstance(&ici, NULL, &vk->inst);
+        if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateInstance", r); goto fail; }
+        vk->apiVer = VK_API_VERSION_1_1;
+    }
 #define X(n) vk->n = (PFN_vk##n)gipa(vk->inst, "vk" #n);
     FUNCS(X)
 #undef X
@@ -359,7 +368,61 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     r = VK_ERROR_INITIALIZATION_FAILED;
     // RN_W32 (experiment): the subgroup size control of VK_EXT_subgroup_size_control as well, so that the kernels it names run in wave32 (rn_vk_compute_create)
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sscf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT, .subgroupSizeControl = VK_TRUE};
-    if (!getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
+    if (vk->apiVer >= VK_API_VERSION_1_3 && getenv("RN_AIR_V2") && !getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
+        PFN_vkGetPhysicalDeviceFeatures2 getf2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(vk->inst, "vkGetPhysicalDeviceFeatures2");
+        PFN_vkEnumerateDeviceExtensionProperties edep2 = (PFN_vkEnumerateDeviceExtensionProperties)gipa(vk->inst, "vkEnumerateDeviceExtensionProperties");
+        int haveRob2 = 0, haveExtHost = 0, haveEds = 0;
+        if (edep2) {
+            uint32_t ne = 0;
+            if (edep2(vk->pd, NULL, &ne, NULL) == VK_SUCCESS && ne) {
+                VkExtensionProperties *ep = calloc(ne, sizeof(*ep));
+                if (ep && edep2(vk->pd, NULL, &ne, ep) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < ne; i++) {
+                        if (strcmp(ep[i].extensionName, "VK_EXT_robustness2") == 0) haveRob2 = 1;
+                        else if (strcmp(ep[i].extensionName, "VK_EXT_external_memory_host") == 0) haveExtHost = 1;
+                        else if (strcmp(ep[i].extensionName, "VK_EXT_extended_dynamic_state") == 0) haveEds = 1;
+                    }
+                }
+                free(ep);
+            }
+        }
+        if (getf2 && haveRob2) {
+            VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+            VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            VkPhysicalDeviceVulkan13Features v13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            VkPhysicalDeviceRobustness2FeaturesEXT rob2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+            VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+            VkPhysicalDeviceDepthClipControlFeaturesEXT dcc2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            void **tail = &f2.pNext;
+            *tail = &v11; tail = &v11.pNext;
+            *tail = &v12; tail = &v12.pNext;
+            *tail = &v13; tail = &v13.pNext;
+            *tail = &rob2; tail = &rob2.pNext;
+            if (haveEds) { *tail = &eds2; tail = &eds2.pNext; }
+            if (haveDcc) { *tail = &dcc2; tail = &dcc2.pNext; }
+            getf2(vk->pd, &f2);
+            const char *v2Exts[8]; uint32_t nv2Exts = 0;
+            if (haveExtHost) v2Exts[nv2Exts++] = "VK_EXT_external_memory_host";
+            if (haveEds) v2Exts[nv2Exts++] = "VK_EXT_extended_dynamic_state";
+            v2Exts[nv2Exts++] = "VK_EXT_robustness2";
+            if (haveDcc) v2Exts[nv2Exts++] = "VK_EXT_depth_clip_control";
+            VkDeviceCreateInfo dci2 = dci;
+            dci2.pEnabledFeatures = NULL;
+            dci2.pNext = &f2;
+            dci2.enabledExtensionCount = nv2Exts;
+            dci2.ppEnabledExtensionNames = v2Exts;
+            r = vk->CreateDevice(vk->pd, &dci2, NULL, &vk->dev);
+            if (r == VK_SUCCESS) {
+                vk->bda = v12.bufferDeviceAddress ? 1 : 0;
+                vk->bindless = v12.runtimeDescriptorArray ? 1 : 0;
+                vk->dcc = haveDcc && dcc2.depthClipControl ? 1 : 0;
+                vk->ssc = v13.subgroupSizeControl ? 1 : 0;
+                vk->v2_set1 = 1;
+            }
+        }
+    }
+    if (r != VK_SUCCESS && !getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
         const bool wantSsc = getenv("RN_W32") != NULL;
         for (int i = 0; i < 4; i++) extBuf[i] = diExt[i];
         if (haveDcc) {
@@ -431,6 +494,7 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
 #define X(n) vk->n = (PFN_vk##n)vk->GetDeviceProcAddr(vk->dev, "vk" #n);
     DFUNCS(X)
 #undef X
+    if (!vk->GetBufferDeviceAddressKHR) vk->GetBufferDeviceAddressKHR = (PFN_vkGetBufferDeviceAddressKHR)vk->GetDeviceProcAddr(vk->dev, "vkGetBufferDeviceAddress");
     g_wait_real = vk->WaitForFences; vk->WaitForFences = rn_wait_fences; g_fault_report = (void (*)(void))dlsym(vk->lib, "rn_bridge_fault_report");
     vk->GetDeviceQueue(vk->dev, vk->family, 0, &vk->queue);
     VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = vk->family};
@@ -1414,8 +1478,8 @@ rn_vk_image *rn_vk_image_create_mips(rn_vk *vk, int format, uint32_t w, uint32_t
     im->color = d == 1 && (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;   // a 3D texture is never a render target here
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = d > 1 && !array ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = im->fmt, .extent = {w, h, RN_IMG_DEPTH(im)}, .mipLevels = levels, .arrayLayers = RN_IMG_LAYERS(im),
                              .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-                                .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (im->storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (im->color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0)};
+                             .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | ((vk->v2_set1 && (im->fmt == VK_FORMAT_R8G8B8A8_SRGB || im->fmt == VK_FORMAT_B8G8R8A8_SRGB)) ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0),
+                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | ((im->storage || (vk->v2_set1 && (im->fmt == VK_FORMAT_R8G8B8A8_SRGB || im->fmt == VK_FORMAT_B8G8R8A8_SRGB))) ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (im->color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0)};
     if (vk->CreateImage(vk->dev, &ici, NULL, &im->img) != VK_SUCCESS) { g_image_err = "vkCreateImage"; goto fail; }
     VkMemoryRequirements mr;
     vk->GetImageMemoryRequirements(vk->dev, im->img, &mr);
@@ -3971,4 +4035,85 @@ uint32_t rn_vk_video_codec_ops(const rn_vk *vk) {
     for (uint32_t i = 0; i < n; i++)
         if (qp[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) ops |= vp[i].videoCodecOperations;
     return ops;
+}
+
+void rn_vk_get_raw_handles(const rn_vk *vk, rn_vk_raw_handles *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!vk) return;
+    out->instance = vk->inst;
+    out->physical_device = vk->pd;
+    out->device = vk->dev;
+    out->queue = vk->queue;
+    out->cmd_pool = vk->pool;
+    out->gipa = (void *)vk->gipa;
+    out->api_version = vk->apiVer;
+    out->queue_family = vk->family;
+    out->has_set1_v2 = vk->v2_set1;
+}
+
+int rn_vk_image_get_raw(const rn_vk_image *im, void **out_image, void **out_view, uint32_t *out_vk_fmt, uint32_t *out_w, uint32_t *out_h, uint32_t *out_levels, int *out_storage) {
+    if (!im || !im->img || !im->view) return 0;
+    if (out_image) *out_image = im->img;
+    if (out_view) *out_view = im->view;
+    if (out_vk_fmt) *out_vk_fmt = (uint32_t)im->fmt;
+    if (out_w) *out_w = im->w;
+    if (out_h) *out_h = im->h;
+    if (out_levels) *out_levels = im->levels ? im->levels : 1;
+    if (out_storage) *out_storage = im->storage;
+    return 1;
+}
+
+int rn_vk_buffer_get_raw(const rn_vk_buffer *b, void **out_buf, size_t *out_size, uint64_t *out_addr) {
+    if (!b || !b->buf) return 0;
+    if (out_buf) *out_buf = b->buf;
+    if (out_size) *out_size = b->size;
+    if (out_addr) *out_addr = b->addr;
+    return 1;
+}
+
+int rn_vk_image_ensure_uploaded(rn_vk *vk, rn_vk_image *im) {
+    if (!vk || !im) return 1;
+    rn_vk_image *r = im->base ? im->base : im;
+    if (!r->dirty && r->initialized) return 0;
+    batch_lock();
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    int rc = 1;
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) == VK_SUCCESS) {
+        VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        rn_vk_image *one[1] = {r};
+        if (vk->BeginCommandBuffer(cb, &cbb) == VK_SUCCESS) {
+            images_in(vk, cb, one, 1);
+            if (vk->EndCommandBuffer(cb) == VK_SUCCESS && vk->CreateFence(vk->dev, &fci, NULL, &fence) == VK_SUCCESS) {
+                VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+                if (rn_qsubmit(vk, vk->queue, 1, &si, fence) == VK_SUCCESS &&
+                    vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS) {
+                    rc = 0;
+                }
+            }
+        }
+        if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    }
+    batch_unlock();
+    return rc;
+}
+
+int rn_vk_image_readback_to_host(rn_vk *vk, rn_vk_image *im) {
+    if (!vk || !im) return 1;
+    rn_vk_image *r = im->base ? im->base : im;
+    if (r->hostmem) return 0;
+    batch_lock();
+    r->gpudirty = 1;
+    image_readback_now(vk, r);
+    batch_unlock();
+    return 0;
+}
+
+void rn_vk_image_mark_gpu_dirty(rn_vk_image *im) {
+    if (!im) return;
+    rn_vk_image *r = im->base ? im->base : im;
+    if (!r->hostmem && !RN_IMG_MS(r)) r->gpudirty = 1;
 }
