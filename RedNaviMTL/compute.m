@@ -348,11 +348,11 @@ static _Atomic long g_shTotal;                       // bytes of shadow copies i
 - (void)dealloc {
     rn_site_leave(site_);
     if (placed_) [heap_ rn_unplace:(__bridge void *)self at:heapOffset_];
+    if (rtBuf && rn_m2v_rt_get_api()) { rn_m2v_rt_get_api()->buffer_destroy(rtBuf); rtBuf = NULL; }
     if (userPtr) { @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] removeObject:self]; } if (userDealloc) userDealloc(userPtr, len); }
     if (shbuf_) { rn_buf_budget_give(len ? len : 1); atomic_fetch_sub(&g_shTotal, (long)(len ? len : 1)); rn_vk_buffer_destroy(rn_vk_shared(), shbuf_); }
     else if (shadow_) munmap(shadow_, len ? len : 1);
     free(dirty_);
-    if (rtBuf && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->buffer_destroy(rtBuf);
     if (b) { if (!backing && hostBudget_) rn_buf_budget_give(len ? len : 1); rn_vk_buffer_destroy(rn_vk_shared(), b); }   // a heap's buffer: only its range (the heap's memory is the backing's)
 }
 + (NSHashTable *)noCopyBuffers { static NSHashTable *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [NSHashTable weakObjectsHashTable]; }); return t; }
@@ -861,6 +861,7 @@ static void rn_park_touch(void) {
     rn_m2v_rt_texture *rtTex;                                // a depth or stencil texture: no image, no host copy
     rn_m2v_rt_texture *rtScanRoot;                           // RN_M2V_RT=1 direct scanout BGRA8 Private VRAM card copy root
     BOOL rtTexBorrowed;                                      // YES when rtTex is owned by the per-IOSurface scanout cache
+    BOOL rtFallbackBufCopy;                                  // YES when texture_create_over_buffer fell back to a copy texture
     id<MTLDevice> dev;
     MTLPixelFormat pf;
     NSUInteger w, h, d;                              // d: depth of a 3D texture, else 1
@@ -4885,8 +4886,15 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         rn_m2v_rt_tex_desc td;
         rn_rt_tex_desc_from_mtl(desc, &td, NO);
         char err[256] = "";
+        BOOL fellBack = NO;
         rn_m2v_rt_texture *rt = api->texture_create_over_buffer(rtdev, rtBuf, &td, (uint64_t)offset, (uint64_t)bytesPerRow, err, sizeof(err));
-        if (!rt) { rn_log("m2v-rt texture_create_over_buffer failed: %s", err); return nil; }
+        if (!rt) {
+            td.storage_mode = 0; // Shared copy fallback
+            if (!td.usage) td.usage = MTLTextureUsageShaderRead;
+            rt = api->texture_create(rtdev, &td, err, sizeof(err));
+            if (!rt) { rn_log("m2v-rt texture_create_over_buffer fallback failed: %s", err); return nil; }
+            fellBack = YES;
+        }
         RedNaviMTLTexture *t = [RedNaviMTLTexture new];
         t->rtTex = rt; t->dev = dev; t->pf = desc.pixelFormat;
         t->w = MAX((NSUInteger)1, desc.width); t->h = MAX((NSUInteger)1, desc.height); t->d = MAX((NSUInteger)1, desc.depth);
@@ -4895,6 +4903,8 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         const int vf = rn_vk_format_of(desc.pixelFormat);
         t->texel = vf ? rn_vk_format_texel_bytes(vf) : 4;
         t->srcBuf = self; t->srcOff = offset; t->srcBpr = bytesPerRow;
+        t->rtFallbackBufCopy = fellBack;
+        if (fellBack) rn_rt_sync_srcraw_in(t);
         return (id<MTLTexture>)t;
     }
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] initWithDevice:dev descriptor:desc];

@@ -77,9 +77,10 @@ static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t) {
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
     if (IOSurfaceLock(t->surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return;
-    const void *base = IOSurfaceGetBaseAddressOfPlane(t->surf, t->surfPlane);
-    const size_t bpr = IOSurfaceGetBytesPerRowOfPlane(t->surf, t->surfPlane);
-    const size_t h = IOSurfaceGetHeightOfPlane(t->surf, t->surfPlane);
+    const size_t planes = IOSurfaceGetPlaneCount(t->surf);
+    const void *base = planes ? IOSurfaceGetBaseAddressOfPlane(t->surf, t->surfPlane) : IOSurfaceGetBaseAddress(t->surf);
+    const size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(t->surf, t->surfPlane) : IOSurfaceGetBytesPerRow(t->surf);
+    const size_t h = planes ? IOSurfaceGetHeightOfPlane(t->surf, t->surfPlane) : IOSurfaceGetHeight(t->surf);
     if (base && bpr && h) {
         char err[256] = "";
         const uint64_t total = (uint64_t)bpr * (uint64_t)h;
@@ -96,9 +97,10 @@ static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t) {
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
     if (IOSurfaceLock(t->surf, 0, NULL) != kIOReturnSuccess) return;
-    void *base = IOSurfaceGetBaseAddressOfPlane(t->surf, t->surfPlane);
-    const size_t bpr = IOSurfaceGetBytesPerRowOfPlane(t->surf, t->surfPlane);
-    const size_t h = IOSurfaceGetHeightOfPlane(t->surf, t->surfPlane);
+    const size_t planes = IOSurfaceGetPlaneCount(t->surf);
+    void *base = planes ? IOSurfaceGetBaseAddressOfPlane(t->surf, t->surfPlane) : IOSurfaceGetBaseAddress(t->surf);
+    const size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(t->surf, t->surfPlane) : IOSurfaceGetBytesPerRow(t->surf);
+    const size_t h = planes ? IOSurfaceGetHeightOfPlane(t->surf, t->surfPlane) : IOSurfaceGetHeight(t->surf);
     if (base && bpr && h) {
         char err[256] = "";
         const uint64_t total = (uint64_t)bpr * (uint64_t)h;
@@ -111,13 +113,19 @@ static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t) {
 }
 
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
-    if (!t || !t->srcRaw || !t->rtTex) return;
+    if (!t || !t->rtTex) return;
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
+    const uint8_t *src = (const uint8_t *)t->srcRaw;
+    if (!src && t->srcBuf && t->srcBuf->rtBuf) {
+        const uint8_t *bp = (const uint8_t *)api->buffer_contents(t->srcBuf->rtBuf);
+        if (bp) src = bp + t->srcOff;
+    }
+    if (!src) return;
     char err[256] = "";
     const uint64_t total = (t->h > 1 ? (t->h - 1) * t->srcBpr : 0) + t->w * (t->texel ? t->texel : 4);
     api->texture_replace_region(t->rtTex, 0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1,
-                                0, 0, t->srcRaw, total, (uint64_t)t->srcBpr, 0, err, sizeof(err));
+                                0, 0, src, total, (uint64_t)t->srcBpr, 0, err, sizeof(err));
 }
 
 // ---------------- Direct Display Scanout Bridge (RedNaviAccel2, Pipe 0 + Pipe 1) ----------------
@@ -730,6 +738,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     NSMutableSet<RedNaviMTLBuffer *> *noCopyUsed = [NSMutableSet set];
     NSMutableOrderedSet<RedNaviMTLTexture *> *surfUsed = [NSMutableOrderedSet orderedSet];
     NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = [NSMutableOrderedSet orderedSet];
+    NSMutableOrderedSet<RedNaviMTLTexture *> *surfZeroWritten = [NSMutableOrderedSet orderedSet];
 
     void (^noteBuf)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) {
         if (bf && bf->userPtr && bf->rtBuf && !bf->rtZeroCopy) [noCopyUsed addObject:bf];
@@ -737,9 +746,13 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     void (^noteTex)(RedNaviMTLTexture *, BOOL) = ^(RedNaviMTLTexture *t, BOOL written) {
         if (!t) return;
         RedNaviMTLTexture *root = t->parent ? t->parent : t;
-        if ((root->surf && !root->zeroCopy) || root->srcRaw) {
+        if (root->srcBuf) noteBuf(root->srcBuf);
+        if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
             [surfUsed addObject:root];
             if (written && root->surf && !root->zeroCopy) [surfWritten addObject:root];
+        }
+        if (written && root->surf && root->zeroCopy && !root->displayScan) {
+            [surfZeroWritten addObject:root];
         }
     };
 
@@ -769,12 +782,13 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
 
     for (RedNaviMTLBuffer *bf in noCopyUsed) {
         void *dst = api->buffer_contents(bf->rtBuf);
-        if (dst && bf->userPtr && bf->len) memcpy(dst, bf->userPtr, bf->len);
+        if (dst && bf->userPtr && bf->len) (void)rn_copy_from_caller(dst, bf->userPtr, bf->len);
     }
     for (RedNaviMTLTexture *t in surfUsed) {
-        if (t->surf) rn_rt_sync_iosurface_in(t);
-        if (t->srcRaw) rn_rt_sync_srcraw_in(t);
+        if (t->surf && !t->zeroCopy) rn_rt_sync_iosurface_in(t);
+        if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t);
     }
+    if (rn_is_ws()) [cb publishScheduled];
 
     char err[512] = "";
     rn_m2v_rt_cb *rcb = api->cb_create(rtdev, err, sizeof(err));
@@ -1087,6 +1101,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         for (RedNaviMTLTexture *t in surfWritten) {
             rn_rt_sync_iosurface_out(t);
         }
+        if (surfZeroWritten.count) rn_seed_bump(surfZeroWritten, nil);
         if (scanSrc && (scanStaged || scanDirectCopy)) {
             BOOL presented = YES;
             if (scanStaged) presented = (rn_rt_stage_commit(scanHead, scanId, scanSlot) == 0);

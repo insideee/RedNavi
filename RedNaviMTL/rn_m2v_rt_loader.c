@@ -23,7 +23,9 @@ int rn_m2v_rt_enabled(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("RN_M2V_RT");
-        v = (e && e[0] == '1') ? 1 : 0;
+        if (e && e[0] == '0') v = 0;
+        else if (e && e[0] == '1') v = 1;
+        else v = (access("/Users/Shared/rednavi-m2v-rt", F_OK) == 0) ? 1 : 0;
     }
     return v;
 }
@@ -188,6 +190,12 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
             g_rt_state = -1;
         } else {
             const char *cache_dir = getenv("RN_M2V_RT_CACHE");
+            if (!cache_dir || !cache_dir[0]) {
+                if (access("/Users/Shared/rednavi-m2v-cache", W_OK | X_OK) == 0)
+                    cache_dir = "/Users/Shared/rednavi-m2v-cache";
+                else if (access("/tmp/rednavi-m2v-cache", W_OK | X_OK) == 0)
+                    cache_dir = "/tmp/rednavi-m2v-cache";
+            }
             g_rt_dev = g_rt_api.device_open(cache_dir, g_rt_err, sizeof(g_rt_err));
             if (!g_rt_dev) {
                 g_rt_state = -1;
