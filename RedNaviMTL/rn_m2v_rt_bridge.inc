@@ -58,15 +58,52 @@ static inline void rn_rt_tex_desc_from_mtl(MTLTextureDescriptor *desc, rn_m2v_rt
     }
 }
 
-static uint64_t rn_rt_region_byte_span(MTLRegion r, NSUInteger bpr, NSUInteger bpi, unsigned texel) {
-    const uint64_t t = texel ? (uint64_t)texel : 4ull;
-    const uint64_t row_bytes = r.size.width * t;
-    const uint64_t eff_bpr = bpr ? (uint64_t)bpr : row_bytes;
-    const uint64_t h = MAX((uint64_t)1, (uint64_t)r.size.height);
+static void rn_rt_pf_block_geom(MTLPixelFormat pf, uint32_t *outBw, uint32_t *outBh, uint32_t *outBsz) {
+    uint32_t bw = 1u, bh = 1u, bsz = 0u;
+    switch ((uint32_t)pf) {
+    case 130: case 131: /* BC1 */
+    case 140: case 141: /* BC4 */
+    case 170: case 172: /* EAC R11 */
+    case 180: case 181: case 182: case 183: /* ETC2 RGB8 / A1 */
+        bw = 4u; bh = 4u; bsz = 8u; break;
+    case 132: case 133: /* BC2 */
+    case 134: case 135: /* BC3 */
+    case 142: case 143: /* BC5 */
+    case 150: case 151: /* BC6H */
+    case 152: case 153: /* BC7 */
+    case 174: case 176: /* EAC RG11 */
+    case 178: case 179: /* EAC RGBA8 */
+        bw = 4u; bh = 4u; bsz = 16u; break;
+    case 186: case 204: case 222: bw = 4u;  bh = 4u;  bsz = 16u; break;
+    case 187: case 205: case 223: bw = 5u;  bh = 4u;  bsz = 16u; break;
+    case 188: case 206: case 224: bw = 5u;  bh = 5u;  bsz = 16u; break;
+    case 189: case 207: case 225: bw = 6u;  bh = 5u;  bsz = 16u; break;
+    case 190: case 208: case 226: bw = 6u;  bh = 6u;  bsz = 16u; break;
+    case 192: case 210: case 228: bw = 8u;  bh = 5u;  bsz = 16u; break;
+    case 193: case 211: case 229: bw = 8u;  bh = 6u;  bsz = 16u; break;
+    case 194: case 212: case 230: bw = 8u;  bh = 8u;  bsz = 16u; break;
+    case 195: case 213: case 231: bw = 10u; bh = 5u;  bsz = 16u; break;
+    case 196: case 214: case 232: bw = 10u; bh = 6u;  bsz = 16u; break;
+    case 197: case 215: case 233: bw = 10u; bh = 8u;  bsz = 16u; break;
+    case 198: case 216: case 234: bw = 10u; bh = 10u; bsz = 16u; break;
+    case 199: case 217: case 235: bw = 12u; bh = 10u; bsz = 16u; break;
+    case 200: case 218: case 236: bw = 12u; bh = 12u; bsz = 16u; break;
+    default: break;
+    }
+    *outBw = bw; *outBh = bh; *outBsz = bsz;
+}
+static uint64_t rn_rt_region_byte_span_pf(MTLRegion r, NSUInteger bpr, NSUInteger bpi, unsigned texel, MTLPixelFormat pf) {
+    uint32_t bw = 1u, bh = 1u, bsz = 0u;
+    rn_rt_pf_block_geom(pf, &bw, &bh, &bsz);
+    const uint64_t t = bsz ? (uint64_t)bsz : (texel ? (uint64_t)texel : 4ull);
+    const uint64_t w_blk = (MAX((uint64_t)1, (uint64_t)r.size.width) + bw - 1u) / bw;
+    const uint64_t h_blk = (MAX((uint64_t)1, (uint64_t)r.size.height) + bh - 1u) / bh;
     const uint64_t d = MAX((uint64_t)1, (uint64_t)r.size.depth);
-    const uint64_t slice_span = (h > 1) ? ((h - 1) * eff_bpr + row_bytes) : row_bytes;
+    const uint64_t row_bytes = w_blk * t;
+    const uint64_t eff_bpr = bpr ? (uint64_t)bpr : row_bytes;
+    const uint64_t slice_span = (h_blk > 1) ? ((h_blk - 1) * eff_bpr + row_bytes) : row_bytes;
     if (d <= 1) return slice_span;
-    const uint64_t eff_bpi = bpi ? (uint64_t)bpi : (eff_bpr * h);
+    const uint64_t eff_bpi = bpi ? (uint64_t)bpi : (eff_bpr * h_blk);
     return (d - 1) * eff_bpi + slice_span;
 }
 
@@ -779,8 +816,13 @@ static BOOL rn_rt_no_host_linear(void) {
 }
 
 static inline uint32_t rn_rt_base_pf(uint32_t pf) {
-    if (pf == MTLPixelFormatBGRA8Unorm_sRGB) return (uint32_t)MTLPixelFormatBGRA8Unorm;
-    return pf;
+    switch ((MTLPixelFormat)pf) {
+    case MTLPixelFormatBGRA8Unorm_sRGB: return (uint32_t)MTLPixelFormatBGRA8Unorm;
+    case MTLPixelFormatRGBA8Unorm_sRGB: return (uint32_t)MTLPixelFormatRGBA8Unorm;
+    case MTLPixelFormatR8Unorm_sRGB:    return (uint32_t)MTLPixelFormatR8Unorm;
+    case MTLPixelFormatRG8Unorm_sRGB:   return (uint32_t)MTLPixelFormatRG8Unorm;
+    default: return pf;
+    }
 }
 
 static inline BOOL rn_rt_is_default_swz(const uint8_t sw[4]) {
@@ -2763,6 +2805,15 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                         lastHasVp = YES;
                         memcpy(lastVp, dw->viewport, sizeof(lastVp));
                     }
+                } else if (useOpenGLMode && defScW > 0u && defScH > 0u) {
+                    const double defVp[6] = { 0.0, 0.0, (double)defScW, (double)defScH, 0.5, 1.0 };
+                    if (!lastHasVp || memcmp(defVp, lastVp, sizeof(lastVp)) != 0) {
+                        if (api->rend_set_viewport(renc, defVp[0], defVp[1], defVp[2],
+                                                   defVp[3], defVp[4], defVp[5], err, sizeof(err)) != 0)
+                            rn_log("m2v-rt default GL viewport failed: %s", err);
+                        lastHasVp = YES;
+                        memcpy(lastVp, defVp, sizeof(lastVp));
+                    }
                 }
                 if (dw->hasScissor) {
                     if (!lastHasSc || memcmp(dw->scissor, lastSc, sizeof(lastSc)) != 0) {
@@ -2976,8 +3027,13 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         } else if (ecls == s_clsEv) {
             RNEventOp *ev = rec;
             if (ev->wait) {
-                // Wait before submitting subsequent commands if needed.
-                if (ev->event) {
+                BOOL sameCbSatisfied = NO;
+                if (ev->event && postSignals) {
+                    for (RNEventOp *ps in postSignals) {
+                        if (ps->event == ev->event && ps->value >= ev->value) { sameCbSatisfied = YES; break; }
+                    }
+                }
+                if (ev->event && !sameCbSatisfied) {
                     const uint64_t t0 = mach_absolute_time();
                     while (ev->event.signaledValue < ev->value && mach_absolute_time() - t0 < 5000000000ull) usleep(100);
                 }

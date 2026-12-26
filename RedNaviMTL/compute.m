@@ -44,7 +44,7 @@ static void rn_rt_note_local_write(id bufOwner);
 static inline BOOL rn_rt_ensure(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev, NSString **why);
 static inline uint32_t rn_rt_storage_mode_from_opts(MTLResourceOptions o);
 static inline void rn_rt_tex_desc_from_mtl(MTLTextureDescriptor *desc, rn_m2v_rt_tex_desc *out, BOOL forceShared);
-static uint64_t rn_rt_region_byte_span(MTLRegion r, NSUInteger bpr, NSUInteger bpi, unsigned texel);
+static uint64_t rn_rt_region_byte_span_pf(MTLRegion r, NSUInteger bpr, NSUInteger bpi, unsigned texel, MTLPixelFormat pf);
 static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t, BOOL *drainedAsync, int selfQ);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t, BOOL *drainedAsync, int selfQ);
@@ -915,6 +915,8 @@ static void rn_park_touch(void) {
     BOOL rtSrcRawHasHash;
     id<MTLDevice> dev;
     MTLPixelFormat pf;
+    MTLStorageMode storageMode_;
+    MTLResourceOptions resourceOptions_;
     NSUInteger w, h, d;                              // d: depth of a 3D texture, else 1
     MTLTextureType ttype;                            // the type asked for; a 1D texture is a one-row image, a 1D array a 2D array of one-row slices (RN_LAYERED)
     NSUInteger alen;                                 // set (1 or the array length) for the 1D types only: a zero ttype is also MTLTextureType1D
@@ -1053,8 +1055,9 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         dev = d; pf = desc.pixelFormat; ttype = desc.textureType;
         w = td.width; h = td.height;
         self->d = (ttype == MTLTextureType2DArray || ttype == MTLTextureType1DArray) ? td.array_length : (ttype == MTLTextureTypeCube ? 6 : (ttype == MTLTextureTypeCubeArray ? 6 * td.array_length : td.depth));
-        alen = (ttype == MTLTextureType1DArray || ttype == MTLTextureType2DArray || ttype == MTLTextureTypeCubeArray) ? td.array_length : 1;
+        alen = (ttype == MTLTextureType1DArray || ttype == MTLTextureType2DArray || ttype == MTLTextureTypeCubeArray || ttype == MTLTextureType2DMultisampleArray) ? td.array_length : 1;
         levels_ = td.mipmap_levels; samples_ = td.sample_count; usage_ = desc.usage;
+        storageMode_ = desc.storageMode; resourceOptions_ = desc.resourceOptions;
         const int vf = rn_vk_format_of(desc.pixelFormat);
         texel = vf ? rn_vk_format_texel_bytes(vf) : 4;
         if ([desc respondsToSelector:@selector(swizzle)]) swz = desc.swizzle;
@@ -1076,6 +1079,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         dep = dvk ? rn_vk_depth_create_ms(dvk, df, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)samples_) : NULL;
         if (!dep) { rn_log("depth texture %lux%lu pixel format %lu: not supported (type %ld, %s)", (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (long)desc.textureType, dvk ? "no depth image on the card" : "RADV is not available"); return nil; }
         dev = d; pf = desc.pixelFormat; w = desc.width; h = desc.height; self->d = 1; usage_ = desc.usage; texel = 4;
+        storageMode_ = desc.storageMode; resourceOptions_ = desc.resourceOptions;
         site_ = rn_site_enter('T');
         return self;
     }
@@ -1089,6 +1093,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     if (desc.mipmapLevelCount > levels_) { static unsigned said; if (said++ < 8) rn_log("texture %lux%lu type %ld: %lu mipmap levels asked, %lu made", (unsigned long)desc.width, (unsigned long)desc.height, (long)desc.textureType, (unsigned long)desc.mipmapLevelCount, (unsigned long)levels_); }
     if (!img) { rn_log("texture %lux%lu pixel format %lu: not supported (%s)", (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, f ? (vk ? rn_vk_image_last_error() : "RADV is not available") : "no Vulkan format for it"); return nil; }
     dev = d; pf = desc.pixelFormat; w = desc.width; h = rows; self->d = slices; usage_ = desc.usage; texel = rn_vk_format_texel_bytes(f);
+    storageMode_ = desc.storageMode; resourceOptions_ = desc.resourceOptions;
     site_ = rn_site_enter('T');
     counted_ = YES; atomic_fetch_add(&g_tex_live, 1); atomic_fetch_add(&g_tex_made, 1); atomic_fetch_add(&g_tex_bytes, (unsigned long)w * h * self->d * texel);
     // The descriptor's swizzle applies when the texture is sampled (RenderBox's RG8Unorm glyph masks carry one); render targets and storage writes see the texels as stored.
@@ -1478,8 +1483,8 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
-- (MTLResourceOptions)resourceOptions { return 0; }
-- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLResourceOptions)resourceOptions { return resourceOptions_; }
+- (MTLStorageMode)storageMode { return storageMode_; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeUntracked; }
 - (NSUInteger)allocatedSize { return w * h * d * texel; }
@@ -1518,8 +1523,9 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         t->rtTex = vt; t->dev = dev; t->pf = newPf;
         t->w = rn_lvl(w, lv.location); t->h = rn_lvl(h, lv.location);
         t->d = RN_LAYERED(type) ? sl.length : (type == MTLTextureType3D ? rn_lvl(d, lv.location) : 1);
-        t->ttype = type; t->alen = (type == MTLTextureType1DArray || type == MTLTextureType2DArray) ? sl.length : 1;
+        t->ttype = type; t->alen = (type == MTLTextureType1DArray || type == MTLTextureType2DArray || type == MTLTextureType2DMultisampleArray) ? sl.length : (type == MTLTextureTypeCubeArray ? MAX((NSUInteger)1, sl.length / 6) : 1);
         t->texel = texel; t->usage_ = usage_; t->levels_ = lv.length; t->samples_ = samples_;
+        t->storageMode_ = storageMode_; t->resourceOptions_ = resourceOptions_;
         t->parent = parent ? parent : self;
         t->displayScan = t->parent->displayScan;
         t->zeroCopy = t->parent->zeroCopy;
@@ -1564,7 +1570,11 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
     const MTLTextureType own = t.textureType;
     const NSUInteger n = own == MTLTextureType2DArray ? t.arrayLength : own == MTLTextureTypeCube ? 6 : own == MTLTextureTypeCubeArray ? 6 * t.arrayLength : own == MTLTextureType1DArray ? t.arrayLength : 1;
     if (levels.length && levels.location + levels.length <= t.mipmapLevelCount && slices.length && slices.location + slices.length <= n) {
-        if (type == own || (type == MTLTextureType2D && slices.length == 1 && RN_LAYERED(own)) || (type == MTLTextureType2DArray && own == MTLTextureType2D && slices.length == 1)) return YES;
+        const BOOL cubeTo2da = ((own == MTLTextureTypeCube || own == MTLTextureTypeCubeArray) && type == MTLTextureType2DArray);
+        const BOOL t2daToCube = (own == MTLTextureType2DArray && ((type == MTLTextureTypeCube && slices.length == 6) || (type == MTLTextureTypeCubeArray && (slices.length % 6) == 0)));
+        const BOOL cubeArrToCube = (own == MTLTextureTypeCubeArray && type == MTLTextureTypeCube && slices.length == 6);
+        const BOOL msArrToMs = (own == MTLTextureType2DMultisampleArray && type == MTLTextureType2DMultisample && slices.length == 1);
+        if (type == own || (type == MTLTextureType2D && slices.length == 1 && RN_LAYERED(own)) || (type == MTLTextureType2DArray && own == MTLTextureType2D && slices.length == 1) || cubeTo2da || t2daToCube || cubeArrToCube || msArrToMs) return YES;
     }
     rn_log("texture view: unsupported view (type %ld of %ld, slices %lu+%lu of %lu, levels %lu+%lu of %lu)", (long)type, (long)own, (unsigned long)slices.location, (unsigned long)slices.length, (unsigned long)n, (unsigned long)levels.location, (unsigned long)levels.length, (unsigned long)t.mipmapLevelCount);
     return NO;
@@ -1590,7 +1600,7 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
 - (MTLSharedTextureHandle *)newSharedTextureHandle { return rn_shared_texture_handle_of(self); }
 - (id<MTLTexture>)remoteStorageTexture { return nil; }
-- (MTLTextureType)textureType { return (alen && (ttype == MTLTextureType1D || ttype == MTLTextureType1DArray)) || RN_LAYERED(ttype) || ttype == MTLTextureType2DMultisample ? ttype : (d > 1 ? MTLTextureType3D : MTLTextureType2D); }
+- (MTLTextureType)textureType { return (alen && (ttype == MTLTextureType1D || ttype == MTLTextureType1DArray)) || RN_LAYERED(ttype) || ttype == MTLTextureType2DMultisample || ttype == MTLTextureType2DMultisampleArray || ttype == MTLTextureTypeTextureBuffer ? ttype : (d > 1 ? MTLTextureType3D : MTLTextureType2D); }
 - (MTLPixelFormat)pixelFormat { return pf; }
 - (NSUInteger)width { return w; }
 - (NSString *)formattedDescription:(NSUInteger)indent { return [self description]; }
@@ -1604,7 +1614,11 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 - (NSUInteger)depth { return RN_LAYERED(ttype) ? 1 : d; }
 - (NSUInteger)mipmapLevelCount { return levels_ ? levels_ : 1; }
 - (NSUInteger)sampleCount { return samples_ ? samples_ : 1; }
-- (NSUInteger)arrayLength { return ttype == MTLTextureType2DArray || ttype == MTLTextureType1DArray ? d : 1; }
+- (NSUInteger)arrayLength {
+    if (ttype == MTLTextureType2DArray || ttype == MTLTextureType1DArray || ttype == MTLTextureType2DMultisampleArray) return alen ? alen : (d ? d : 1);
+    if (ttype == MTLTextureTypeCubeArray) return alen ? alen : (d >= 6 ? d / 6 : 1);
+    return 1;
+}
 - (MTLTextureUsage)usage { return usage_; }
 - (BOOL)isShareable { return NO; }
 - (BOOL)isFramebufferOnly { return NO; }
@@ -1617,7 +1631,7 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
     if (rtTex && rn_m2v_rt_get_api()) {
-        const uint64_t total = rn_rt_region_byte_span(region, bpr, bpi, texel);
+        const uint64_t total = rn_rt_region_byte_span_pf(region, bpr, bpi, texel, pf);
         char err[256] = "";
         rn_rt_flush_commit_queue();
         if (rn_m2v_rt_get_api()->texture_replace_region(rtTex,
@@ -1671,7 +1685,7 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
     if (rtTex && rn_m2v_rt_get_api()) {
         RedNaviMTLTexture *root = parent ? parent : self;
         if (root->surf) rn_rt_sync_iosurface_in(root, NULL, 0);
-        const uint64_t total = rn_rt_region_byte_span(region, bpr, bpi, texel);
+        const uint64_t total = rn_rt_region_byte_span_pf(region, bpr, bpi, texel, pf);
         char err[256] = "";
         rn_rt_flush_commit_queue();
         if (rn_m2v_rt_get_api()->texture_get_bytes(rtTex, out, total, (uint64_t)bpr, (uint64_t)bpi,
@@ -2388,20 +2402,45 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     NSString *label_;
     NSString *shmName;
     _Atomic uint64_t *val;
+    _Atomic uint64_t localVal;
+    pthread_mutex_t waitMu;
+    pthread_cond_t waitCv;
+    BOOL waitInit;
+    BOOL localOnly;
     _Atomic uint64_t committed;                  // the highest value a command buffer committed on this process's commit queue will signal: a wait up to it is satisfied by the queue's order
     BOOL owner;
 }
+- (instancetype)initLocalWithDevice:(id<MTLDevice>)d;
 - (instancetype)initWithDevice:(id<MTLDevice>)d shmName:(NSString *)name create:(BOOL)create;
 - (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms;
 @end
 @implementation RedNaviMTLSharedEvent
 + (void)load { class_addProtocol(self, @protocol(MTLSharedEvent)); class_addProtocol(self, @protocol(MTLEvent)); }
+- (instancetype)initLocalWithDevice:(id<MTLDevice>)d {
+    if (!(self = [super init])) return nil;
+    dev = d; localOnly = YES; atomic_store(&localVal, 0); val = &localVal;
+    pthread_mutex_init(&waitMu, NULL);
+    pthread_cond_init(&waitCv, NULL);
+    waitInit = YES;
+    return self;
+}
 - (instancetype)initWithDevice:(id<MTLDevice>)d shmName:(NSString *)name create:(BOOL)create {
     if (!(self = [super init])) return nil;
     static _Atomic unsigned counter;
     if (create) name = [NSString stringWithFormat:@"/rnev.%d.%u", getpid(), atomic_fetch_add(&counter, 1)];
     const int fd = shm_open(name.UTF8String, create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
-    if (fd < 0) { rn_log("shared event %s: shm_open failed (%d)", name.UTF8String, errno); return nil; }
+    if (fd < 0) {
+        if (create) {
+            dev = d; localOnly = YES; atomic_store(&localVal, 0); val = &localVal;
+            pthread_mutex_init(&waitMu, NULL);
+            pthread_cond_init(&waitCv, NULL);
+            waitInit = YES;
+            rn_log("shared event %s: shm_open failed (%d), using process-local fallback", name.UTF8String, errno);
+            return self;
+        }
+        rn_log("shared event %s: shm_open failed (%d)", name.UTF8String, errno);
+        return nil;
+    }
     if (create && ftruncate(fd, 4096) != 0) { close(fd); shm_unlink(name.UTF8String); return nil; }
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
@@ -2409,13 +2448,42 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     val = p; shmName = name; owner = create; dev = d;
     return self;
 }
-- (void)dealloc { if (val) munmap((void *)val, 4096); if (owner) shm_unlink(shmName.UTF8String); }
+- (void)dealloc {
+    if (!localOnly && val) munmap((void *)val, 4096);
+    if (owner && shmName) shm_unlink(shmName.UTF8String);
+    if (waitInit) { pthread_cond_destroy(&waitCv); pthread_mutex_destroy(&waitMu); }
+}
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
 - (uint64_t)signaledValue { return atomic_load(val); }
-- (void)setSignaledValue:(uint64_t)v { atomic_store(val, v); }
+- (void)setSignaledValue:(uint64_t)v {
+    if (localOnly && waitInit) {
+        pthread_mutex_lock(&waitMu);
+        atomic_store(val, v);
+        pthread_cond_broadcast(&waitCv);
+        pthread_mutex_unlock(&waitMu);
+    } else {
+        atomic_store(val, v);
+    }
+}
 - (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms {
+    if (localOnly && waitInit) {
+        if (atomic_load(val) >= value) return YES;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += (time_t)(ms / 1000ull);
+        ts.tv_nsec += (long)((ms % 1000ull) * 1000000ull);
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+        pthread_mutex_lock(&waitMu);
+        int rc = 0;
+        while (atomic_load(val) < value && rc == 0) {
+            rc = pthread_cond_timedwait(&waitCv, &waitMu, &ts);
+        }
+        const BOOL ok = (atomic_load(val) >= value);
+        pthread_mutex_unlock(&waitMu);
+        return ok;
+    }
     const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull;
     while (atomic_load(val) < value) {
         if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) return NO;
@@ -7499,7 +7567,7 @@ void rn_compute_install(Class k, Class sup) {
     }), me1 ? method_getTypeEncoding(me1) : "@16@0:8");
     class_addMethod(k, se2, imp_implementationWithBlock(^uintptr_t(id self) {
         if (!rn_gate()) return oe2 ? oe2(self, se2) : 0;
-        return (uintptr_t)CFBridgingRetain([[RedNaviMTLSharedEvent alloc] initWithDevice:(id<MTLDevice>)self shmName:nil create:YES]);
+        return (uintptr_t)CFBridgingRetain([[RedNaviMTLSharedEvent alloc] initLocalWithDevice:(id<MTLDevice>)self]);
     }), me2 ? method_getTypeEncoding(me2) : "@16@0:8");
     class_addMethod(k, se3, imp_implementationWithBlock(^uintptr_t(id self, id handle) {
         if (!rn_gate() || ![handle isKindOfClass:[RedNaviSharedEventHandle class]]) return oe3 ? oe3(self, se3, handle) : 0;
@@ -7831,7 +7899,8 @@ void rn_compute_install(Class k, Class sup) {
             {"supportsInvariantVertexPosition", YES}, {"supportsNonUniformThreadgroupSize", YES}, {"supportsShaderMinLODClamp", YES}, {"supportsSamplerReductionMode", YES},
             {"supportsSamplerCompareFunction", YES}, {"supportsMirrorClampToEdgeSamplerMode", YES}, {"supportsBlackOrWhiteSamplerBorderColors", YES}, {"supportsFastMathInfNaNPropagation", YES},
             {"supportsFixedLinePointFillDepthGradient", YES}, {"supportsRelaxedTextureViewRequirements", YES}, {"supportsTextureOutOfBoundsReads", YES}, {"supportsLinearTextureFromSharedBuffer", YES},
-            {"supportsPullModelInterpolation", YES}, {"supportsSharedTextureHandles", YES}, {"supportsDynamicAttributeStride", YES}, {"supportsCountingOcclusionQuery", YES}};
+            {"supportsPullModelInterpolation", YES}, {"supportsSharedTextureHandles", YES}, {"supportsDynamicAttributeStride", YES}, {"supportsCountingOcclusionQuery", YES},
+            {"supportsSRGBwrites", YES}, {"supportsCustomBorderColor", YES}, {"supportsTexture2DMultisampleArray", YES}, {"supports32bpcMSAATextures", YES}, {"supportsForceSeamsOnCubemaps", YES}};
         typedef BOOL (*imp_bool)(id, SEL);
         // Multisampling, as the reference driver answers it: the sample counts Vulkan renders and samples, and 32-bit float multisample targets (RADV supports them on every count it offers).
         // Dawn and Graphite ask these before they make multisample textures and their resolve shaders (texture2d_ms).
