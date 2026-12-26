@@ -1386,6 +1386,21 @@ void *rn_vk_image_staging(rn_vk_image *im) {
     stage_zero(r);
     return rn_vk_buffer_contents(im->stage);
 }
+void *rn_vk_image_staging_overwrite(rn_vk_image *im, int *was_unzeroed) {
+    if (was_unzeroed) *was_unzeroed = 0;
+    if (!im) return NULL;
+    rn_vk_image *r = im->base ? im->base : im;
+    if (im != r || r->levels > 1 || r->d > 1 || r->array) return rn_vk_image_staging(im);
+    if (r->pending && g_readback_vk) bsync(g_readback_vk);
+    if (r->hostmem) return r->hostptr;
+    if (r->gpudirty) { batch_lock(); r->gpudirty = 0; batch_unlock(); }
+    if (__atomic_load_n(&r->unzeroed, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&g_zero_mu);
+        if (r->unzeroed) { __atomic_store_n(&r->unzeroed, 0, __ATOMIC_RELEASE); if (was_unzeroed) *was_unzeroed = 1; }
+        pthread_mutex_unlock(&g_zero_mu);
+    }
+    return rn_vk_buffer_contents(r->stage);
+}
 void rn_vk_image_host_wrote(rn_vk_image *im) { (im->base ? im->base : im)->dirty = 1; }
 static void image_really_destroy(rn_vk *vk, rn_vk_image *im);
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
