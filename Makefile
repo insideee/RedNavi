@@ -210,6 +210,9 @@ test:
 	./build/hdmi_mode_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -DRN_HOST_TEST -Icompat/include -IRedNavi \
+		tests/host/smu13_policy_test.cpp RedNavi/smu13.cpp -o build/smu13_policy_test
+	./build/smu13_policy_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
