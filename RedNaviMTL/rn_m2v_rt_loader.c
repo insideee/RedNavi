@@ -111,6 +111,8 @@ static int load_all_syms(void *h) {
     LOAD_SYM(ds_destroy, "rn_m2v_rt_ds_destroy");
 
     LOAD_SYM(cb_create, "rn_m2v_rt_cb_create");
+    LOAD_SYM(cb_commit, "rn_m2v_rt_cb_commit");
+    LOAD_SYM(cb_wait, "rn_m2v_rt_cb_wait");
     LOAD_SYM(cb_commit_and_wait, "rn_m2v_rt_cb_commit_and_wait");
     LOAD_SYM(cb_destroy, "rn_m2v_rt_cb_destroy");
 

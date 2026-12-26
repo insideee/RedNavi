@@ -403,80 +403,6 @@ static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
     return (r && r->n) ? r : NULL;
 }
 
-@interface RNRTBufBox : NSObject {
-@public
-    rn_m2v_rt_buffer *buf;
-    IOSurfaceRef surf;
-}
-@end
-@implementation RNRTBufBox
-- (void)dealloc {
-    if (buf && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->buffer_destroy(buf);
-    buf = NULL;
-    if (surf) { CFRelease(surf); surf = NULL; }
-}
-@end
-
-#define RN_RT_IOSURF_BUF_CAP 48
-typedef struct {
-    uint32_t sid;
-    void *base;
-    size_t allocSz;
-    __strong RNRTBufBox *box;
-} RNRTIoSurfBufEntry;
-
-static RNRTIoSurfBufEntry g_rt_iobufs[RN_RT_IOSURF_BUF_CAP];
-static unsigned g_rt_iobuf_count;
-
-// Cache host-imported rt::Buffer per IOSurface so multiple MTLTexture wrappers (e.g. usage 0x5
-// RenderTarget + usage 0x1 ShaderRead, or per-frame re-wraps of the same surface) share the
-// exact same BlockId in metal2vulkan-runtime's over.rs (ensuring write-back/read-in coherency
-// and avoiding repeated RN_UC_BO_USERPTR kernel page-wiring stalls).
-static id rn_rt_iosurf_buf_acquire(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
-                                   IOSurfaceRef io, void *base, size_t allocSz,
-                                   rn_m2v_rt_buffer **outBuf, char *err, size_t errlen) {
-    if (outBuf) *outBuf = NULL;
-    if (!api || !rtdev || !io || !base || !allocSz) return nil;
-    const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
-    if (!sid) return nil;
-    @synchronized ([RNRTBufBox class]) {
-        for (unsigned i = 0; i < g_rt_iobuf_count; i++) {
-            if (g_rt_iobufs[i].sid == sid && g_rt_iobufs[i].base == base && g_rt_iobufs[i].allocSz == allocSz) {
-                RNRTIoSurfBufEntry hit = g_rt_iobufs[i];
-                if (i + 1 < g_rt_iobuf_count) {
-                    for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
-                    g_rt_iobufs[g_rt_iobuf_count - 1] = hit;
-                }
-                if (outBuf) *outBuf = hit.box->buf;
-                return hit.box;
-            }
-        }
-        // Remove any stale entry with the same sid or overlapping base before importing fresh.
-        for (unsigned i = 0; i < g_rt_iobuf_count; ) {
-            if (g_rt_iobufs[i].sid == sid || g_rt_iobufs[i].base == base) {
-                for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
-                g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
-                g_rt_iobuf_count--;
-            } else {
-                i++;
-            }
-        }
-        rn_m2v_rt_buffer *rb = api->buffer_import_host(rtdev, base, (uint64_t)allocSz, err, errlen);
-        if (!rb) return nil;
-        RNRTBufBox *box = [RNRTBufBox new];
-        box->buf = rb;
-        box->surf = (IOSurfaceRef)CFRetain(io);
-        if (g_rt_iobuf_count >= RN_RT_IOSURF_BUF_CAP) {
-            for (unsigned j = 0; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
-            g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
-            g_rt_iobuf_count--;
-        }
-        g_rt_iobufs[g_rt_iobuf_count++] = (RNRTIoSurfBufEntry){ sid, base, allocSz, box };
-        if (outBuf) *outBuf = box->buf;
-        return box;
-    }
-}
-
 @interface RNRTTexBox : NSObject {
 @public
     rn_m2v_rt_texture *tex;
@@ -495,6 +421,232 @@ static id rn_rt_iosurf_buf_acquire(const rn_m2v_rt_api *api, rn_m2v_rt_device *r
     tex = NULL;
 }
 @end
+
+#define RN_RT_TILED_SLOTS 6
+typedef struct {
+    NSUInteger plane;
+    uint32_t pf;
+    uint32_t w, h;
+    uint32_t swizzleKey;
+    __strong RNRTTexBox *texBox;
+    uint32_t lastSeed;
+} RNRTTiledSlot;
+
+@interface RNRTBufBox : NSObject {
+@public
+    rn_m2v_rt_buffer *buf;
+    IOSurfaceRef surf;
+    BOOL localWrite;
+    unsigned tiledCount;
+    RNRTTiledSlot tiled[RN_RT_TILED_SLOTS];
+}
+@end
+@implementation RNRTBufBox
+- (void)dealloc {
+    for (unsigned i = 0; i < tiledCount; i++) tiled[i].texBox = nil;
+    tiledCount = 0;
+    if (buf && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->buffer_destroy(buf);
+    buf = NULL;
+    if (surf) { CFRelease(surf); surf = NULL; }
+}
+@end
+
+#define RN_RT_IOSURF_BUF_CAP 256
+typedef struct {
+    uint32_t sid;
+    void *base;
+    size_t allocSz;
+    __strong RNRTBufBox *box;
+} RNRTIoSurfBufEntry;
+
+static RNRTIoSurfBufEntry g_rt_iobufs[RN_RT_IOSURF_BUF_CAP];
+static unsigned g_rt_iobuf_count;
+
+// Cache host-imported rt::Buffer per IOSurface so multiple MTLTexture wrappers share the
+// exact same BlockId in metal2vulkan-runtime's over.rs. For read-only IOSurfaces (!localWrite),
+// also cache a seed-gated Form::Tiled texture in optimal VRAM so unchanged frames cost 0 PCIe DMA.
+static RNRTBufBox *rn_rt_iosurf_buf_locked(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
+                                           IOSurfaceRef io, void *base, size_t allocSz,
+                                           char *err, size_t errlen) {
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
+    if (!sid) return nil;
+    for (unsigned i = 0; i < g_rt_iobuf_count; i++) {
+        if (g_rt_iobufs[i].sid == sid && g_rt_iobufs[i].base == base && g_rt_iobufs[i].allocSz == allocSz) {
+            RNRTIoSurfBufEntry hit = g_rt_iobufs[i];
+            if (i + 1 < g_rt_iobuf_count) {
+                for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
+                g_rt_iobufs[g_rt_iobuf_count - 1] = hit;
+            }
+            return hit.box;
+        }
+    }
+    for (unsigned i = 0; i < g_rt_iobuf_count; ) {
+        if (g_rt_iobufs[i].sid == sid || g_rt_iobufs[i].base == base) {
+            for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
+            g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
+            g_rt_iobuf_count--;
+        } else {
+            i++;
+        }
+    }
+    rn_m2v_rt_buffer *rb = api->buffer_import_host(rtdev, base, (uint64_t)allocSz, err, errlen);
+    if (!rb) return nil;
+    RNRTBufBox *box = [RNRTBufBox new];
+    box->buf = rb;
+    box->surf = (IOSurfaceRef)CFRetain(io);
+    if (g_rt_iobuf_count >= RN_RT_IOSURF_BUF_CAP) {
+        for (unsigned j = 0; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
+        g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
+        g_rt_iobuf_count--;
+    }
+    g_rt_iobufs[g_rt_iobuf_count++] = (RNRTIoSurfBufEntry){ sid, base, allocSz, box };
+    return box;
+}
+
+static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
+                                     IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz,
+                                     uint64_t poff, uint64_t pbpr, const rn_m2v_rt_tex_desc *td,
+                                     rn_m2v_rt_texture **outTex, __strong id *outTexOwner,
+                                     __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled,
+                                     uint32_t *outSeed, char *err, size_t errlen) {
+    static int noTiledIo = -1;
+    if (noTiledIo < 0) noTiledIo = (getenv("RN_M2V_NO_TILED_IO") != NULL || access("/Users/Shared/rednavi-notiledio", F_OK) == 0) ? 1 : 0;
+    if (!api || !rtdev || !io || !base || !allocSz || !td) return NO;
+    const BOOL isWritable = (td->usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
+    const uint32_t swzKey = (uint32_t)td->swizzle[0] | ((uint32_t)td->swizzle[1] << 8) |
+                            ((uint32_t)td->swizzle[2] << 16) | ((uint32_t)td->swizzle[3] << 24);
+    @synchronized ([RNRTBufBox class]) {
+        RNRTBufBox *box = rn_rt_iosurf_buf_locked(api, rtdev, io, base, allocSz, err, errlen);
+        if (!box || !box->buf) return NO;
+        if (isWritable) {
+            box->localWrite = YES;
+            for (unsigned i = 0; i < box->tiledCount; i++) box->tiled[i].texBox = nil;
+            box->tiledCount = 0;
+        }
+        if (!noTiledIo && !isWritable && !box->localWrite &&
+            td->texture_type == MTLTextureType2D && td->mipmap_levels <= 1 && td->sample_count <= 1) {
+            const uint32_t curSeed = IOSurfaceGetSeed(io);
+            for (unsigned i = 0; i < box->tiledCount; i++) {
+                RNRTTiledSlot *sl = &box->tiled[i];
+                if (sl->plane == plane && sl->pf == td->pixel_format &&
+                    sl->w == td->width && sl->h == td->height && sl->swizzleKey == swzKey && sl->texBox) {
+                    if (curSeed != sl->lastSeed) {
+                        char derr[128] = "";
+                        (void)api->texture_did_modify_data(sl->texBox->tex, derr, sizeof(derr));
+                        sl->lastSeed = curSeed;
+                    }
+                    *outTex = sl->texBox->tex;
+                    if (outTexOwner) *outTexOwner = sl->texBox;
+                    if (outBufOwner) *outBufOwner = box;
+                    if (outBorrowed) *outBorrowed = YES;
+                    if (outSeedTiled) *outSeedTiled = YES;
+                    if (outSeed) *outSeed = curSeed;
+                    return YES;
+                }
+            }
+            rn_m2v_rt_texture *tt = api->texture_create_tiled_over_buffer(rtdev, box->buf, td, poff, pbpr, err, errlen);
+            if (tt) {
+                RNRTTexBox *tb = [RNRTTexBox boxWithTexture:tt];
+                if (box->tiledCount >= RN_RT_TILED_SLOTS) {
+                    for (unsigned j = 0; j + 1 < box->tiledCount; j++) box->tiled[j] = box->tiled[j + 1];
+                    box->tiled[box->tiledCount - 1].texBox = nil;
+                    box->tiledCount--;
+                }
+                box->tiled[box->tiledCount++] = (RNRTTiledSlot){ plane, td->pixel_format, td->width, td->height, swzKey, tb, curSeed };
+                *outTex = tb->tex;
+                if (outTexOwner) *outTexOwner = tb;
+                if (outBufOwner) *outBufOwner = box;
+                if (outBorrowed) *outBorrowed = YES;
+                if (outSeedTiled) *outSeedTiled = YES;
+                if (outSeed) *outSeed = curSeed;
+                return YES;
+            }
+        }
+        rn_m2v_rt_texture *rt = api->texture_create_over_buffer(rtdev, box->buf, td, poff, pbpr, err, errlen);
+        if (!rt) return NO;
+        *outTex = rt;
+        if (outTexOwner) *outTexOwner = nil;
+        if (outBufOwner) *outBufOwner = box;
+        if (outBorrowed) *outBorrowed = NO;
+        if (outSeedTiled) *outSeedTiled = NO;
+        if (outSeed) *outSeed = IOSurfaceGetSeed(io);
+        return YES;
+    }
+}
+
+static void rn_rt_iosurf_check_seed(const rn_m2v_rt_api *api, RedNaviMTLTexture *root) {
+    if (!api || !root || !root->surf || !root->rtSeedTiled || !root->rtTex) return;
+    RNRTBufBox *box = (RNRTBufBox *)root->rtBufOwner;
+    if (!box) return;
+    const uint32_t curSeed = IOSurfaceGetSeed(root->surf);
+    @synchronized ([RNRTBufBox class]) {
+        if (box->localWrite) {
+            char derr[128] = "";
+            (void)api->texture_did_modify_data(root->rtTex, derr, sizeof(derr));
+            root->surfSeed = curSeed;
+            return;
+        }
+        for (unsigned i = 0; i < box->tiledCount; i++) {
+            RNRTTiledSlot *sl = &box->tiled[i];
+            if (sl->texBox && sl->texBox->tex == root->rtTex) {
+                if (curSeed != sl->lastSeed) {
+                    char derr[128] = "";
+                    (void)api->texture_did_modify_data(root->rtTex, derr, sizeof(derr));
+                    sl->lastSeed = curSeed;
+                }
+                root->surfSeed = curSeed;
+                return;
+            }
+        }
+        if (curSeed != root->surfSeed) {
+            char derr[128] = "";
+            (void)api->texture_did_modify_data(root->rtTex, derr, sizeof(derr));
+            root->surfSeed = curSeed;
+        }
+    }
+}
+
+typedef struct { uint32_t sid; uint64_t gen; } RNRTScanGenEntry;
+static RNRTScanGenEntry g_rt_scan_gens[64];
+static unsigned g_rt_scan_gen_count;
+static os_unfair_lock g_rt_scan_gen_mu = OS_UNFAIR_LOCK_INIT;
+
+static uint64_t rn_rt_scan_gen_bump(uint32_t sid) {
+    if (!sid) return 0;
+    os_unfair_lock_lock(&g_rt_scan_gen_mu);
+    for (unsigned i = 0; i < g_rt_scan_gen_count; i++) {
+        if (g_rt_scan_gens[i].sid == sid) {
+            uint64_t g = ++g_rt_scan_gens[i].gen;
+            os_unfair_lock_unlock(&g_rt_scan_gen_mu);
+            return g;
+        }
+    }
+    const unsigned idx = (g_rt_scan_gen_count < 64) ? g_rt_scan_gen_count++ : (sid & 63u);
+    g_rt_scan_gens[idx] = (RNRTScanGenEntry){ sid, 1u };
+    os_unfair_lock_unlock(&g_rt_scan_gen_mu);
+    return 1u;
+}
+
+static uint64_t rn_rt_scan_gen_cur(uint32_t sid) {
+    if (!sid) return 0;
+    os_unfair_lock_lock(&g_rt_scan_gen_mu);
+    uint64_t g = 0;
+    for (unsigned i = 0; i < g_rt_scan_gen_count; i++) {
+        if (g_rt_scan_gens[i].sid == sid) { g = g_rt_scan_gens[i].gen; break; }
+    }
+    os_unfair_lock_unlock(&g_rt_scan_gen_mu);
+    return g;
+}
+
+static dispatch_queue_t rn_rt_reap_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t a = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        q = dispatch_queue_create("rednavi.rt.reap", a);
+    });
+    return q;
+}
 
 #define RN_RT_DVRAM_CAP 64
 typedef struct {
@@ -1029,60 +1181,90 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     }
 
     // Collect caller-memory (bytesNoCopy) buffers and IOSurface/srcRaw textures touched by this CB.
-    NSMutableSet<RedNaviMTLBuffer *> *noCopyUsed = [NSMutableSet set];
-    NSMutableOrderedSet<RedNaviMTLTexture *> *surfUsed = [NSMutableOrderedSet orderedSet];
-    NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = [NSMutableOrderedSet orderedSet];
-    NSMutableOrderedSet<RedNaviMTLTexture *> *surfZeroWritten = [NSMutableOrderedSet orderedSet];
+    // Lazy-allocate collections so common WindowServer CBs do zero heap churn here.
+    __block NSMutableSet<RedNaviMTLBuffer *> *noCopyUsed = nil;
+    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfUsed = nil;
+    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = nil;
+    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfZeroWritten = nil;
+    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfSeedCheck = nil;
 
     void (^noteBuf)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) {
-        if (bf && bf->userPtr && bf->rtBuf && !bf->rtZeroCopy) [noCopyUsed addObject:bf];
+        if (bf->userPtr && bf->rtBuf && !bf->rtZeroCopy) {
+            if (!noCopyUsed) noCopyUsed = [NSMutableSet set];
+            [noCopyUsed addObject:bf];
+        }
     };
     void (^noteTex)(RedNaviMTLTexture *, BOOL) = ^(RedNaviMTLTexture *t, BOOL written) {
-        if (!t) return;
         RedNaviMTLTexture *root = t->parent ? t->parent : t;
         if (root->srcBuf) noteBuf(root->srcBuf);
         if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
+            if (!surfUsed) surfUsed = [NSMutableOrderedSet orderedSet];
             [surfUsed addObject:root];
-            if (written && root->surf && !root->zeroCopy) [surfWritten addObject:root];
+            if (written && root->surf && !root->zeroCopy) {
+                if (!surfWritten) surfWritten = [NSMutableOrderedSet orderedSet];
+                [surfWritten addObject:root];
+            }
         }
-        if (written && root->surf && root->zeroCopy && !root->displayScan) {
+        if (written && root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
+            (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) {
+            if (!surfZeroWritten) surfZeroWritten = [NSMutableOrderedSet orderedSet];
             [surfZeroWritten addObject:root];
+        }
+        if (root->surf && root->rtSeedTiled) {
+            if (!surfSeedCheck) surfSeedCheck = [NSMutableOrderedSet orderedSet];
+            [surfSeedCheck addObject:root];
         }
     };
 
     for (id rec in cb->records) {
-        if ([rec isKindOfClass:[RNDispatch class]]) {
-            RNDispatch *d = rec;
-            for (int i = 0; i < RN_MTL_SLOTS; i++) {
-                noteBuf(d->bufs[i]);
-                noteTex(d->texs[i], YES);
-            }
-        } else if ([rec isKindOfClass:[RNRenderPass class]]) {
+        if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
-            for (unsigned i = 0; i < rp->nt; i++) { noteTex(rp->tex[i], YES); noteTex(rp->resolve[i], YES); }
-            noteTex(rp->depthTex, YES);
-            noteTex(rp->rtStencilTex, YES);
+            for (unsigned i = 0; i < rp->nt; i++) {
+                if (rp->tex[i]) noteTex(rp->tex[i], YES);
+                if (rp->resolve[i]) noteTex(rp->resolve[i], YES);
+            }
+            if (rp->depthTex) noteTex(rp->depthTex, YES);
+            if (rp->rtStencilTex) noteTex(rp->rtStencilTex, YES);
             for (RNDraw *dw in rp->draws) {
                 if (dw->indexBuf) noteBuf(dw->indexBuf);
                 for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
-                    noteBuf(dw->bufs[st][i]);
-                    noteTex(dw->texs[st][i], NO);
+                    if (dw->bufs[st][i]) noteBuf(dw->bufs[st][i]);
+                    if (dw->texs[st][i]) noteTex(dw->texs[st][i], NO);
                 }
+            }
+        } else if ([rec isKindOfClass:[RNDispatch class]]) {
+            RNDispatch *d = rec;
+            for (int i = 0; i < RN_MTL_SLOTS; i++) {
+                if (d->bufs[i]) noteBuf(d->bufs[i]);
+                if (d->texs[i]) noteTex(d->texs[i], YES);
             }
         } else if ([rec isKindOfClass:[RNBlit class]]) {
             RNBlit *b = rec;
-            noteBuf(b->sb); noteBuf(b->db);
-            noteTex(b->st, NO); noteTex(b->dt, YES);
+            if (b->sb) noteBuf(b->sb);
+            if (b->db) noteBuf(b->db);
+            if (b->st) noteTex(b->st, NO);
+            if (b->dt) noteTex(b->dt, YES);
         }
     }
 
-    for (RedNaviMTLBuffer *bf in noCopyUsed) {
-        void *dst = api->buffer_contents(bf->rtBuf);
-        if (dst && bf->userPtr && bf->len) (void)rn_copy_from_caller(dst, bf->userPtr, bf->len);
+    if (noCopyUsed.count) {
+        const uint64_t tNc = mach_absolute_time();
+        for (RedNaviMTLBuffer *bf in noCopyUsed) {
+            void *dst = api->buffer_contents(bf->rtBuf);
+            if (dst && bf->userPtr && bf->len) (void)rn_copy_from_caller(dst, bf->userPtr, bf->len);
+        }
+        rn_ph(4, tNc);
     }
-    for (RedNaviMTLTexture *t in surfUsed) {
-        if (t->surf && !t->zeroCopy) rn_rt_sync_iosurface_in(t);
-        if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t);
+    if (surfUsed.count || surfSeedCheck.count) {
+        const uint64_t tSi = mach_absolute_time();
+        for (RedNaviMTLTexture *t in surfUsed) {
+            if (t->surf && !t->zeroCopy) rn_rt_sync_iosurface_in(t);
+            if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t);
+        }
+        for (RedNaviMTLTexture *t in surfSeedCheck) {
+            rn_rt_iosurf_check_seed(api, t);
+        }
+        rn_ph(3, tSi);
     }
     if (rn_is_ws()) [cb publishScheduled];
 
@@ -1096,7 +1278,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
 
     rn_m2v_rt_comp_enc *cenc = NULL;
     rn_m2v_rt_blit_enc *benc = NULL;
-    NSMutableArray<RNEventOp *> *postSignals = [NSMutableArray array];
+    NSMutableArray<RNEventOp *> *postSignals = nil;
     rn_m2v_rt_texture *scanSrc = NULL;
     RNRTTexBox *scanOwner = nil;
     MTLPixelFormat scanSrcPf = MTLPixelFormatBGRA8Unorm;
@@ -1104,6 +1286,8 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     uint32_t scanId = 0;
     BOOL scanStaged = NO, scanDirectCopy = NO;
     uint32_t scanSlot = 0, scanHead = 0;
+    uint64_t passCount = 0;
+    const uint64_t tEnc0 = mach_absolute_time();
 
     cb->hostStart = rn_media_time();
     cb->gpuStart = cb->hostStart;
@@ -1172,6 +1356,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (rc != 0) { [cb fail:[NSString stringWithFormat:@"m2v-rt dispatch: %s", err]]; break; }
 
         } else if ([rec isKindOfClass:[RNRenderPass class]]) {
+            passCount++;
             if (cenc) { api->comp_end(cenc); cenc = NULL; }
             if (benc) { api->blit_end(benc); benc = NULL; }
             RNRenderPass *rp = rec;
@@ -1381,12 +1566,22 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                     while (ev->event.signaledValue < ev->value && mach_absolute_time() - t0 < 5000000000ull) usleep(100);
                 }
             } else {
+                if (!postSignals) postSignals = [NSMutableArray array];
                 [postSignals addObject:ev];
             }
         }
     }
 
     if (cenc) { api->comp_end(cenc); cenc = NULL; }
+    if (passCount) atomic_fetch_add(&g_passes, passCount);
+
+    // Zero-latency split-frame scanout coalescing: if a newer scanout CB for the EXACT same
+    // IOSurfaceID is already queued right behind this CB on rn_commit_queue(), skip this
+    // half-frame scanout convert/flip (the final CB renders on top with Load and flips once).
+    if (scanSrc && cb->st != MTLCommandBufferStatusError && scanId &&
+        cb->rtScanGen && cb->rtScanGenId == scanId && cb->rtScanGen != rn_rt_scan_gen_cur(scanId)) {
+        scanSrc = NULL;
+    }
 
     // Direct scanout: copy rendered VRAM frame into the leased RedNaviAccel2 display slot
     // inside the same command buffer submission (zero extra submit / fence).
@@ -1434,20 +1629,52 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     }
 
     if (benc) { api->blit_end(benc); benc = NULL; }
+    rn_ph(0, tEnc0);
+
+    // Async pipelining for GPU-only intermediate CBs (e.g. Liquid Glass 47-68-pass blur CB #2
+    // or coalesced backdrop CB #1): submit without blocking rn_commit_queue() so CB #1/#2/#3
+    // pipeline back-to-back on RADV, and reap completion/queuedTex/handlers in FIFO order.
+    const BOOL canAsyncPipe = (cb->st != MTLCommandBufferStatusError &&
+                               cb->asyncIntermediate_ &&
+                               !noCopyUsed.count && !surfWritten.count &&
+                               !surfZeroWritten.count && !scanSrc &&
+                               !postSignals.count && !getenv("RN_M2V_SYNC_CB"));
+    if (canAsyncPipe) {
+        if (api->cb_commit(rcb, err, sizeof(err)) == 0) {
+            dispatch_async(rn_rt_reap_queue(), ^{
+                char werr[512] = "";
+                if (api->cb_wait(rcb, werr, sizeof(werr)) != 0) {
+                    [cb fail:[NSString stringWithFormat:@"m2v-rt cb_wait: %s", werr]];
+                }
+                api->cb_destroy(rcb);
+                cb->gpuEnd = rn_media_time();
+                cb->bodyEndT = cb->gpuEnd;
+                rn_rt_finish_cb(cb);
+            });
+            return;
+        }
+        [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit: %s", err]];
+    }
 
     if (cb->st != MTLCommandBufferStatusError) {
+        const uint64_t tWait0 = mach_absolute_time();
         if (api->cb_commit_and_wait(rcb, err, sizeof(err)) != 0) {
             [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_and_wait: %s", err]];
         }
+        __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tWait0, __ATOMIC_RELAXED);
     }
     api->cb_destroy(rcb);
     cb->gpuEnd = rn_media_time();
     cb->bodyEndT = cb->gpuEnd;
 
     if (cb->st != MTLCommandBufferStatusError) {
-        for (RedNaviMTLBuffer *bf in noCopyUsed) {
-            const void *src = api->buffer_contents(bf->rtBuf);
-            if (src && bf->userPtr && bf->len) (void)rn_copy_to_caller(bf->userPtr, src, bf->len);
+        if (noCopyUsed.count) {
+            const uint64_t tNcOut = mach_absolute_time();
+            for (RedNaviMTLBuffer *bf in noCopyUsed) {
+                const void *src = api->buffer_contents(bf->rtBuf);
+                if (src && bf->userPtr && bf->len) (void)rn_copy_to_caller(bf->userPtr, src, bf->len);
+            }
+            rn_ph(4, tNcOut);
         }
         for (RedNaviMTLTexture *t in surfWritten) {
             rn_rt_sync_iosurface_out(t);
@@ -1474,5 +1701,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         }
     }
 
+    const uint64_t tHand0 = mach_absolute_time();
     rn_rt_finish_cb(cb);
+    rn_ph(6, tHand0);
 }

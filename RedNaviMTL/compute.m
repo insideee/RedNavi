@@ -47,7 +47,8 @@ static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t);
 static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot, __strong id *outOwner, __strong id *outRootOwner);
-static id rn_rt_iosurf_buf_acquire(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, void *base, size_t allocSz, rn_m2v_rt_buffer **outBuf, char *err, size_t errlen);
+static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz, uint64_t poff, uint64_t pbpr, const rn_m2v_rt_tex_desc *td, rn_m2v_rt_texture **outTex, __strong id *outTexOwner, __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled, uint32_t *outSeed, char *err, size_t errlen);
+static uint64_t rn_rt_scan_gen_bump(uint32_t sid);
 static unsigned rn_rt_scan_head_for(uint32_t surfId, size_t w, size_t h, BOOL *outShouldPresent);
 static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error);
 static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, NSError **error);
@@ -866,7 +867,8 @@ static void rn_park_touch(void) {
     id rtTexOwner;                                           // retains RNRTTexBox for borrowed scanout textures
     id rtScanRootOwner;                                      // retains RNRTTexBox for scanout root texture
     id rtBufOwner;                                           // retains RNRTBufBox for pooled IOSurface host buffer
-    BOOL rtTexBorrowed;                                      // YES when rtTex is owned by the per-IOSurface scanout cache
+    BOOL rtTexBorrowed;                                      // YES when rtTex is owned by an RNRTTexBox cache
+    BOOL rtSeedTiled;                                        // YES when rtTex is a seed-gated Form::Tiled IOSurface texture
     BOOL rtFallbackBufCopy;                                  // YES when texture_create_over_buffer fell back to a copy texture
     id<MTLDevice> dev;
     MTLPixelFormat pf;
@@ -1081,14 +1083,9 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
             if (base && pbase && allocSz && pbpr && (uintptr_t)pbase >= (uintptr_t)base) {
                 const uint64_t poff = (uint64_t)((uintptr_t)pbase - (uintptr_t)base);
-                rn_m2v_rt_buffer *ioBuf = NULL;
-                id ioBox = rn_rt_iosurf_buf_acquire(api, rtdev, io, base, allocSz, &ioBuf, err, sizeof(err));
-                if (ioBox && ioBuf) {
-                    rtTex = api->texture_create_over_buffer(rtdev, ioBuf, &td, poff, (uint64_t)pbpr, err, sizeof(err));
-                    if (rtTex) {
-                        rtBufOwner = ioBox;
-                        zeroCopy = YES;
-                    }
+                if (rn_rt_iosurf_acquire_tex(api, rtdev, io, pl, base, allocSz, poff, (uint64_t)pbpr, &td,
+                                             &rtTex, &rtTexOwner, &rtBufOwner, &rtTexBorrowed, &rtSeedTiled, &surfSeed, err, sizeof(err))) {
+                    zeroCopy = YES;
                 }
                 if (!rtTex) {
                     rtTex = api->texture_import_host(rtdev, base, (uint64_t)allocSz, poff, (uint64_t)pbpr, &td, err, sizeof(err));
@@ -2264,6 +2261,8 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     BOOL handlersRun;                           // the completed handlers have been called
     BOOL useCounted;                            // rednavi-usecount: the surfaces of queuedTex had their use count raised at the commit
     BOOL asyncIntermediate_;                    // WindowServer intermediate render-only CB: skip QuartzCore's 128-pass finish() waitUntilCompleted
+    uint64_t rtScanGen;                         // per-scanId generation at rn_asyncFlush for split-frame coalescing
+    uint32_t rtScanGenId;
     NSArray *queuedTex;                       // the textures counted as in use from the commit until the body has run (rn_tex_wait_idle)
     NSError *err;
     NSString *label_;
@@ -4093,6 +4092,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         shouldPres = (!set || rn_surf_should_present(fvk, fsid, h));
     }
     if (scanTex && shouldPres) {
+        if (rn_m2v_rt_enabled() && fsid) { self->rtScanGenId = fsid; self->rtScanGen = rn_rt_scan_gen_bump(fsid); }
         [lk lock]; old = scanRing[h][scanN[h] & 1u]; scanRing[h][scanN[h] & 1u] = self; scanN[h]++; [lk unlock];
     } else {
         [lk lock]; old = cbRing[cbN & 15u]; cbRing[cbN & 15u] = self; cbN++; [lk unlock];

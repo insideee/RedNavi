@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 5u
+#define RN_M2V_RT_ABI_VERSION 6u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
 typedef struct rn_m2v_rt_heap         rn_m2v_rt_heap;
@@ -195,6 +195,8 @@ typedef struct {
     void (*ds_destroy)(rn_m2v_rt_ds *ds);
 
     rn_m2v_rt_cb *(*cb_create)(rn_m2v_rt_device *dev, char *err, size_t errlen);
+    int (*cb_commit)(rn_m2v_rt_cb *cb, char *err, size_t errlen);
+    int (*cb_wait)(rn_m2v_rt_cb *cb, char *err, size_t errlen);
     int (*cb_commit_and_wait)(rn_m2v_rt_cb *cb, char *err, size_t errlen);
     void (*cb_destroy)(rn_m2v_rt_cb *cb);
 
