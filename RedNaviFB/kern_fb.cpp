@@ -24,10 +24,14 @@
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+#include "../RedNavi/rn_boot_args.h"
 #include "../RedNavi/display_policy_io.h"
 #include "rn_fb_attr_policy.h"
 
 #define kRNFbMaxModes 64
+
+static bool gDefaults;       // the probe's kRNDefaultsKey, read at the top of start()
+static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
 
 // Experiments that can be switched without reinstalling the kext: boot-arg rednavi_fb_exp=<bit mask> (the boot-args line has a 1024 character limit, one mask is shorter than one name
 // each). Bit 0: getTimingInfoForDisplayMode, bit 1: connectFlags, bit 2: IOFBDependentID/Index (also rednavi_fb_dependent=1), bit 3: the attribute answers of the reference
@@ -35,7 +39,7 @@
 // whole aperture and setApertureEnable succeeds.
 static uint32_t fbExp() {
     static uint32_t v, read;
-    if (!read) { read = 1; PE_parse_boot_argn("rednavi_fb_exp", &v, sizeof(v)); }
+    if (!read) { read = 1; bootArg("rednavi_fb_exp", &v, sizeof(v)); }
     return v;
 }
 // The class name has to contain "AMD": CoreDisplay classifies the GPU of a framebuffer by substrings of its class name (Intel, AMD, AppleParavirt, NVDA); any other name counts as an unknown
@@ -207,7 +211,7 @@ class AMDRedNaviFB : public IOFramebuffer {
         // rednavi_kill_boot_fb=0 keeps the firmware framebuffer (it is then a second display); 2 = only its display connect (the second display stays), 3 = its
         // AppleUpstreamUserClientDriver first and then IOFramebuffer::terminate (panics too), 4 = IOService::terminate (the default), 5 = 3's first step and then 4, 6 = 4 synchronous.
         uint32_t kill = 4;
-        PE_parse_boot_argn("rednavi_kill_boot_fb", &kill, sizeof(kill));
+        bootArg("rednavi_kill_boot_fb", &kill, sizeof(kill));
         if (!kill) return 0;
         IOService *pci = probe ? probe->getProvider() : nullptr;
         if (!pci) return 0;
@@ -301,8 +305,7 @@ class AMDRedNaviFB : public IOFramebuffer {
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE {
-        uint32_t safe = 0;
-        if (PE_parse_boot_argn("rednavi_safe", &safe, sizeof(safe)) && safe != 0) return nullptr;
+        if (rn_boot_safe()) return nullptr;
         // Defer only when ordered inherited-display bring-up is explicitly enabled
         // and the provider reports a verified fixed-mode pipe and ready queue.
         const bool ordered = rn_display::orderedInheritStartFromBootArgs(provider);
@@ -323,6 +326,9 @@ public:
     }
 
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+        IOService *probeParent = provider ? OSDynamicCast(IOService, provider->getProvider()) : nullptr;
+        gDefaults = (provider && provider->getProperty(kRNDefaultsKey) == kOSBooleanTrue) ||
+                    (probeParent && probeParent->getProperty(kRNDefaultsKey) == kOSBooleanTrue);
         if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
             IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
             return false;
@@ -370,6 +376,8 @@ public:
             if (pd) { setProperty("AAPL,DisplayPipe", pd); pd->release(); }
         }
         {   // All heads share the controller's registry ID as IOFBDependentID, differentiated by IOFBDependentIndex = headIndex.
+            uint32_t dep = 0;
+            bootArg("rednavi_fb_dependent", &dep, sizeof(dep));
             if (provider) {
                 uint64_t depId = provider->getRegistryEntryID();
                 readNumber(provider, "controller-registry-id", &depId);
@@ -475,7 +483,7 @@ public:
     // what tells the accelerator's display machine the framebuffer is on. Boot-arg rednavi_fb_notify=1.
     // What the base class does about power (boot-arg rednavi_fb_pmtrace=1): the IOService power virtuals are redefined only to note each call, with arguments, in the property pm-trace (the
     // newest 24), and then call IOFramebuffer. docs 2026-11-07: IOPowerManagement of this node has no MaxPowerState, so registerPowerDriver is suspected never to be called.
-    static bool pmtraceOn() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; PE_parse_boot_argn("rednavi_fb_pmtrace", &v, sizeof(v)); } return v != 0; }
+    static bool pmtraceOn() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; bootArg("rednavi_fb_pmtrace", &v, sizeof(v)); } return v != 0; }
     char pmLines[24][72] {};
     uint32_t pmCount {0};
     void pmNote(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
@@ -504,7 +512,7 @@ public:
     IOReturn powerStateWillChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE { IOReturn r = 0; /* base derefs its controller (null here, CR2 0x120): panic */ pmNote("%u powerStateWillChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r); return r; }
     IOReturn powerStateDidChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE { IOReturn r = 0; /* same: base needs the controller */ pmNote("%u powerStateDidChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r); return r; }
 
-    static uint32_t pmregMode() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; PE_parse_boot_argn("rednavi_fb_pmreg", &v, sizeof(v)); } return v; }
+    static uint32_t pmregMode() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; bootArg("rednavi_fb_pmreg", &v, sizeof(v)); } return v; }
     static bool pmregOn() { return pmregMode() != 0; }
     volatile int32_t pmPending {-1};      // -1 nothing, else the power state setPowerState was asked for, to be announced from the timer (handleEvent from the power thread hung the boot: mode 1)
     IOReturn setPowerState(unsigned long ordinal, IOService *device) APPLE_KEXT_OVERRIDE {
@@ -520,7 +528,7 @@ public:
         if (on) { setProperty("pm-set-state", on); on->release(); }
         return kIOPMAckImplied;
     }
-    static bool notifyOn() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; PE_parse_boot_argn("rednavi_fb_notify", &v, sizeof(v)); } return v != 0; }
+    static bool notifyOn() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; bootArg("rednavi_fb_notify", &v, sizeof(v)); } return v != 0; }
     uint32_t notifySent {0};
     void notePower(const char *what, IOReturn r) {
         OSString *str = OSString::withCString(what);
@@ -554,7 +562,7 @@ public:
     bool hwCursor() {
         if (headIndex >= 2) return false;
         static uint32_t on = 1, read;
-        if (!read) { read = 1; uint32_t v; if (PE_parse_boot_argn("rednavi_hwcursor", &v, sizeof(v))) on = v != 0; }
+        if (!read) { read = 1; uint32_t v; if (bootArg("rednavi_hwcursor", &v, sizeof(v))) on = v != 0; }
         IOService *probe = getProvider();
         return on && probe && probe->getProperty("cursor-hw") == kOSBooleanTrue;
     }
@@ -707,7 +715,7 @@ public:
                 OSNumber *pn = OSNumber::withNumber(pm, 32);
                 if (pn) { self->setProperty("pm-state", pn); pn->release(); }
                 static uint32_t pmArg = 1, pmRead;
-                if (!pmRead) { pmRead = 1; PE_parse_boot_argn("rednavi_fb_pm", &pmArg, sizeof(pmArg)); }
+                if (!pmRead) { pmRead = 1; bootArg("rednavi_fb_pm", &pmArg, sizeof(pmArg)); }
                 if (pmArg && pm < 2 && self->pmTries < 30) {
                     self->pmTries++;
                     IOReturn pr = self->changePowerStateTo(2);
@@ -867,7 +875,7 @@ public:
         // Experiment (boot-arg rednavi_fb_accbacked=1): a mode the accelerator scans out carries kDisplayModeAcceleratorBackedFlag (IOGraphicsTypes.h); the accelerator's display machine
         // says "framebuffer active" (and its pipe accepts transactions) only for such a mode, if the guess of 2026-11-07 holds. Neither Intel's registry entry nor ours had it.
         static uint32_t accBacked = 0, accRead = 0;
-        if (!accRead) { accRead = 1; PE_parse_boot_argn("rednavi_fb_accbacked", &accBacked, sizeof(accBacked)); }
+        if (!accRead) { accRead = 1; bootArg("rednavi_fb_accbacked", &accBacked, sizeof(accBacked)); }
         if (accBacked) info->flags |= kDisplayModeAcceleratorBackedFlag;
         return kIOReturnSuccess;
     }

@@ -101,6 +101,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "gfx11.h"
 #include "rn_uapi.h"
+#include "rn_boot_args.h"
 #include "splash_1920x1080.h"
 #include "gc_regs.h"
 #include "asic.h"
@@ -465,6 +466,8 @@ class RedNaviProbe : public IOService {
     uint64_t vmPageAlloc(int space);                 // a zeroed pool page (VRAM offset) that belongs to the space, 0 when the pool is empty
     const struct rn_asic *asic {nullptr};            // the card's row of the ASIC table (RedNavi/asic.cpp); NULL: read-only
     const struct rn_asic_board *board {nullptr};
+    bool bootDefaults {false};                       // a boot-arg that is not given takes its value from kRNBootDefaults (set in probe(), rn_boot_args.h)
+    bool bootArg(const char *name, void *value, int size) const { return rn_boot_arg(bootDefaults, name, value, size); }
     uint32_t vramMbytes {16384};                     // RCC_CONFIG_MEMSIZE (the INFO queries answer with it)
     bool vmReady {false};
     int vmAlloc();                                   // an address space with an empty root table, or -1 when kVmSpaces are open
@@ -767,7 +770,7 @@ OSDefineMetaClassAndStructors(RedNaviDisplayHead, IOService)
 void RedNaviProbe::publishSecondaryHead(bool queuesReady) {
     if (!dcn321Pipe1Active || !pci || headNub1) return;
     uint32_t mpArg = 0;
-    if (!PE_parse_boot_argn("rednavi_multipipe", &mpArg, sizeof(mpArg)) || mpArg < 2u) return;
+    if (!bootArg("rednavi_multipipe", &mpArg, sizeof(mpArg)) || mpArg < 2u) return;
     IODeviceMemory *bar0 = bar0Mem ? bar0Mem : pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
     if (!bar0) return;
 
@@ -815,7 +818,7 @@ void RedNaviProbe::publishSecondaryHead(bool queuesReady) {
     }
     {
         uint32_t flipArg = 1u;
-        PE_parse_boot_argn("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
+        bootArg("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
         const uint64_t p1Bytes = (static_cast<uint64_t>(pitchBytes) * dcn321Pipe1Mode.vactive + 4095ull) & ~4095ull;
         const uint64_t p1Stride = (p1Bytes + 0xFFFFFull) & ~0xFFFFFull;
         if (flipArg != 0u && p1Stride > 0 && kRNPipe1FlipVramOff + 2ull * p1Stride <= kRNPipe1FlipVramEnd &&
@@ -855,8 +858,7 @@ static bool rnBootConsoleOn(IOPCIDevice *dev) {
 }
 
 IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
-    uint32_t safe = 0;
-    if (PE_parse_boot_argn("rednavi_safe", &safe, sizeof(safe)) && safe != 0) return nullptr;
+    if (rn_boot_safe()) return nullptr;
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || !IOService::probe(provider, score)) return nullptr;
     uint32_t vramMB = 0;
@@ -867,9 +869,20 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
         map->release();
     }
     const enum rn_display_path path = rn_board_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
-    uint32_t fbArg = 1;
-    const bool fbDisabled = PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg)) && fbArg == 0;
-    const bool display = path == RN_DISPLAY_OWN || (path == RN_DISPLAY_INHERIT && !fbDisabled && rnBootConsoleOn(dev));
+    const bool verified = path == RN_DISPLAY_OWN;
+#if defined(RN_HAVE_PSP_FW) && defined(RN_HAVE_SMU_FW) && defined(RN_HAVE_GC_FW) && defined(RN_HAVE_DMUB_FW)
+    const bool complete = !strcmp(RN_FW_ASIC, "Navi 32");      // verified single-head default set (Navi 33 uses explicit boot-args)
+#else
+    const bool complete = false;
+#endif
+    bootDefaults = verified && complete && !rn_boot_safe();
+    dev->setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("rednavi-defaults-why", bootDefaults ? "on" : rn_boot_safe() ? "off: rednavi_safe=1" : !verified ? "off: this board is not verified for writing" : "off: built without all the firmware headers");
+    uint32_t fbArg = 0;
+    const bool fbSet = bootArg("rednavi_fb", &fbArg, sizeof(fbArg));
+    const bool fbDisabled = fbSet && fbArg == 0;
+    const bool display = (verified && fbSet && fbArg == 1) || (path == RN_DISPLAY_INHERIT && !fbDisabled && rnBootConsoleOn(dev));
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
     const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
     return display == fbSlot ? this : nullptr;
@@ -1170,7 +1183,7 @@ bool RedNaviProbe::dmubSend(const uint8_t *cmd, uint32_t len, uint32_t reply[16]
 // (DisplayPort, UNIPHY2 enum 1 = transmitter E = phy id 4, HPD pin 5).
 void RedNaviProbe::dpInit() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_dp_init", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_dp_init", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: DP transmitter init not requested (boot-arg rednavi_dp_init=1)\n");
         return;
     }
@@ -1237,7 +1250,7 @@ bool RedNaviProbe::dpTx(uint8_t action, uint8_t modeOrLane, uint8_t lanes, uint3
 
 void RedNaviProbe::dpTrain(bool requested) {
     uint32_t arg = 0;
-    if (!requested && (!PE_parse_boot_argn("rednavi_dp_train", &arg, sizeof(arg)) || arg != 1)) {
+    if (!requested && (!bootArg("rednavi_dp_train", &arg, sizeof(arg)) || arg != 1)) {
         IOLog("RedNavi: DP link training not requested (boot-arg rednavi_dp_train=1)\n");
         return;
     }
@@ -1246,7 +1259,7 @@ void RedNaviProbe::dpTrain(bool requested) {
     // Link rate: RBR (0x06, 162000 kHz symbol clock) like Linux uses for 1080p60 8 bpc, which is also the state the replay table
     // was captured in (DP_DTO0, VID_M/N); rednavi_dp_rate=0x14 selects HBR2 as before.
     uint32_t rateArg = selRate;                                             // from the selected mode (RBR for 1080p60)
-    PE_parse_boot_argn("rednavi_dp_rate", &rateArg, sizeof(rateArg));
+    bootArg("rednavi_dp_rate", &rateArg, sizeof(rateArg));
     const uint32_t aux = dpNow().aux, lanes = dpNow().lanes, rateCode = rateArg, symclk10k = rateCode * 27000 / 10;
     uint32_t dmu = dmubDmu;
     // DP and DIG back end registers of the board's DIG instance (dcn_3_2_0_offset.h, base index 2; the literals are the DP4/DIG4 ones, rn_dig_off moves them)
@@ -1395,7 +1408,7 @@ void RedNaviProbe::fillScanout() {
     static const uint32_t bars[8] = {0xFFFFFF, 0xFFFF00, 0x00FFFF, 0x00FF00, 0xFF00FF, 0xFF0000, 0x0000FF, 0x000000};
     const uint32_t W = selMode.hactive, H = selMode.vactive;
     uint32_t testPattern = 0;
-    PE_parse_boot_argn("rednavi_testpattern", &testPattern, sizeof(testPattern));
+    bootArg("rednavi_testpattern", &testPattern, sizeof(testPattern));
     if (testPattern != 1 && W == kSplash1920x1080Width && H == kSplash1920x1080Height) {
         uint32_t x = 0, y = 0;
         for (uint32_t r = 0; r < kSplash1920x1080Runs; r++) {
@@ -1426,7 +1439,7 @@ void RedNaviProbe::fillScanout() {
 // test message, the firmware version and the driver interface version. Published as "smu-info".
 void RedNaviProbe::smuProbe(const char *property, bool send) {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_smu", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_smu", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: SMU messages not requested (boot-arg rednavi_smu=1)\n");
         return;
     }
@@ -1487,7 +1500,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
     // Experiment (boot-arg rednavi_smu_enable=1): Linux's smu_smc_hw_setup ends with EnableAllSmuFeatures; the RLC autoload may
     // wait for it. Allowed mask first (smu_feature_set_allowed_mask), then the enable, then the features that are running.
     uint32_t en = 0;
-    if (send && PE_parse_boot_argn("rednavi_smu_enable", &en, sizeof(en)) && en == 1) {
+    if (send && bootArg("rednavi_smu_enable", &en, sizeof(en)) && en == 1) {
         // smu_smc_hw_setup does these before it enables the features: tell the SMU where the driver and tool tables are (in VRAM, as
         // in Linux), then run the DC BTC. The power firmware stopped answering messages a few seconds after the enable without them.
         const uint64_t drvMc = kRNVramMcBase + RN_SMU_DRIVER_TABLE_OFF, toolMc = kRNVramMcBase + 0x0C320000ull;
@@ -1525,7 +1538,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         // (an empty submit and wait takes 34 us), and the DPM table of this card has GFX levels of 500 and 2675 MHz.
         uint32_t gfxclk = 0;
         // The kernel keeps only the first 1024 characters of the boot-args and the desktop's are at that limit, so the value can also be a property of the kext's personality.
-        if (!PE_parse_boot_argn("rednavi_gfxclk", &gfxclk, sizeof(gfxclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_gfxclk")); if (n) gfxclk = n->unsigned32BitValue(); }
+        if (!bootArg("rednavi_gfxclk", &gfxclk, sizeof(gfxclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_gfxclk")); if (n) gfxclk = n->unsigned32BitValue(); }
         if (gfxclk >= 500 && gfxclk <= 2800) {
             gfxPinRequested = true;
             uint32_t result = 0, resp = 0;
@@ -1540,7 +1553,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         // When a display is active (rednavi_fb=1) and no explicit rednavi_uclk is given, raise the UCLK soft minimum to the card's top UCLK DPM level so UCLK P-state switches do not
         // starve DCHUBBUB (static watermarks in dcn_replay.h). From then on the level follows the display mode (uclkApply); rednavi_uclk_lock=1 keeps it at the top, 0 never raises it.
         uint32_t uclk = 0;
-        if (!PE_parse_boot_argn("rednavi_uclk", &uclk, sizeof(uclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_uclk")); if (n) uclk = n->unsigned32BitValue(); }
+        if (!bootArg("rednavi_uclk", &uclk, sizeof(uclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_uclk")); if (n) uclk = n->unsigned32BitValue(); }
         if (uclk >= 96 && uclk <= 1300) {
             uint32_t result = 0, resp = 0;
             int rc1 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMaxByFreq, (2u << 16) | uclk, &result, &resp, 1000000);
@@ -1551,8 +1564,8 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             rnPublishOne(out, "uclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
         } else {
             uint32_t fbOn = 0, uclkLock = 2;
-            PE_parse_boot_argn("rednavi_fb", &fbOn, sizeof(fbOn));
-            PE_parse_boot_argn("rednavi_uclk_lock", &uclkLock, sizeof(uclkLock));
+            bootArg("rednavi_fb", &fbOn, sizeof(fbOn));
+            bootArg("rednavi_uclk_lock", &uclkLock, sizeof(uclkLock));
             if ((fbOn == 1 || inheritPipe || fbReady) && uclkLock != 0) {
                 uint32_t cnt = 0, resp = 0;
                 int crc = rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, (2u << 16) | 0xff, &cnt, &resp, 1000000);
@@ -1583,7 +1596,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         // are on and that we did not: the combo pptable transfer, the DPM tables (level count and frequency of every clock), the power
         // source. With SCPM the allowed mask is rejected by the firmware, as above, so Linux does not send it either.
         uint32_t setup = 0;
-        if (PE_parse_boot_argn("rednavi_smu_setup", &setup, sizeof(setup)) && setup == 1) {
+        if (bootArg("rednavi_smu_setup", &setup, sizeof(setup)) && setup == 1) {
             struct { const char *name; uint32_t msg; uint32_t arg; } tail[] = {
                 {"combo_pptable", PPSMC_MSG_TransferTableSmu2Dram, 1},   // TABLE_COMBO_PPTABLE, argument 0 in the upper half
             };
@@ -1889,7 +1902,7 @@ void RedNaviProbe::publishBootPipe() {
 // rednavi_hdmi_modes=0 keeps the one mode. Method from darrenintr's Navi 33 port.
 bool RedNaviProbe::hdmiPrepare(const rn_hdmi::Link &link) {
     uint32_t arg = 1, b2 = 0;
-    if (PE_parse_boot_argn("rednavi_hdmi_modes", &arg, sizeof(arg)) && !arg) return false;
+    if (bootArg("rednavi_hdmi_modes", &arg, sizeof(arg)) && !arg) return false;
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
     const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
     uint32_t step = 1;
@@ -2165,7 +2178,7 @@ void RedNaviProbe::dpProbe() {
     snprintf(note, sizeof(note), "aux %u status %x dpcd %02x %02x %02x", aux, auxStatus, caps[0], caps[1], caps[2]);
     setProperty("dp-note", note);
     int stage = 1;
-    PE_parse_boot_argn("rednavi_dp_switch", &stage, sizeof(stage));
+    bootArg("rednavi_dp_switch", &stage, sizeof(stage));
     // Stage 1 touches no DIG register: init, enable and off, with the symbol clock registers read after each (seen on
     // hardware: the enable sets bit 0 of SYMCLKE_CLOCK_ENABLE, the off clears it). Stage 2 trains the link (seen on hardware:
     // HBR2, four lanes, clock recovery and equalisation done); stage 3 then starts the stream (dpEnter).
@@ -2413,7 +2426,7 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     rn_hdmi::Link other {};
     bool move = false;
     int sw = 1;
-    PE_parse_boot_argn("rednavi_hdmi_switch", &sw, sizeof(sw));
+    bootArg("rednavi_hdmi_switch", &sw, sizeof(sw));
     if (sw && !here && pci->configRead16(kIOPCIConfigDeviceID) == 0x747e) {
         bool known = false;
         for (const auto &c : rn_hdmi::kNavi32Hdmi) known |= c.phy == hdmiLink.phy && c.fe == hdmiLink.fe && c.hpd == hdmiLink.hpd;
@@ -2421,7 +2434,7 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
             if (known && c.phy != hdmiLink.phy && (levels & (1u << c.hpd))) { other = c; move = true; }
     }
     int dpSwitch = 0;
-    PE_parse_boot_argn("rednavi_dp_switch", &dpSwitch, sizeof(dpSwitch));
+    bootArg("rednavi_dp_switch", &dpSwitch, sizeof(dpSwitch));
     if (dpActive) {                           // DisplayPort is the output until its monitor goes
         if (levels & (1u << (dpNow().hpd_sel - 1))) { dpGone = 0; return; }
         if (++dpGone < 3 || !modeLock) return;
@@ -2503,7 +2516,7 @@ bool RedNaviProbe::hdmiInherit() {
     }
     if (tmds) dp = nullptr;
     int dpSwitch = 0;
-    PE_parse_boot_argn("rednavi_dp_switch", &dpSwitch, sizeof(dpSwitch));
+    bootArg("rednavi_dp_switch", &dpSwitch, sizeof(dpSwitch));
     if (dp && dpSwitch != 3) dp = nullptr;
     if (!tmds && !dp) return finish(false);
     // 2. OTG0 running, HUBP0 scanning a linear 32-bit surface in VRAM.
@@ -2613,11 +2626,11 @@ struct RNFbMode { uint32_t w, h, refresh, probeIndex; };
 
 void RedNaviProbe::publishFramebuffer() {
     uint32_t arg = 0, replay = 0;
-    if (!PE_parse_boot_argn("rednavi_fb", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_fb", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: framebuffer not requested (boot-arg rednavi_fb=1)\n");
         return;
     }
-    if (!hdmiPipe && (!PE_parse_boot_argn("rednavi_dcn_replay", &replay, sizeof(replay)) || replay < 14)) {
+    if (!hdmiPipe && (!bootArg("rednavi_dcn_replay", &replay, sizeof(replay)) || replay < 14)) {
         IOLog("RedNavi: framebuffer needs rednavi_dcn_replay=14, skipping\n");
         return;
     }
@@ -2672,7 +2685,7 @@ bool RedNaviProbe::inheritGopPipe() {
     removeProperty("display-fixed-mode");
     const auto fail = [this](const char *why) { IOLog("RedNavi: GOP pipe: %s, the boot framebuffer stays\n", why); setProperty("fb-inherit", why); return false; };
     uint32_t b2 = 0, arg = 1;
-    if (PE_parse_boot_argn("rednavi_fb", &arg, sizeof(arg)) && arg == 0) return fail("turned off with rednavi_fb=0");
+    if (bootArg("rednavi_fb", &arg, sizeof(arg)) && arg == 0) return fail("turned off with rednavi_fb=0");
     if (!asic || !regs || !ipBase(kRNHwIdDmu, &b2, 2)) return fail("no DMU base 2 in the discovery table");
     dcn::Device dev;
     dev.dcnVersion = (static_cast<uint32_t>(asic->dcn.major) << 16) | (static_cast<uint32_t>(asic->dcn.minor) << 8) | asic->dcn.rev;
@@ -2767,7 +2780,7 @@ bool RedNaviProbe::inheritGopPipe() {
         s.hActive >= s.viewportWidth && s.vActive >= s.viewportHeight &&
         s.hActive <= rn_navi33::modeset::kMaxModeWidth && s.vActive <= rn_navi33::modeset::kMaxModeHeight) {
         uint32_t unscaleArg = 1u;
-        PE_parse_boot_argn("rednavi_unscale_gop", &unscaleArg, sizeof(unscaleArg));
+        bootArg("rednavi_unscale_gop", &unscaleArg, sizeof(unscaleArg));
         const uint32_t nativePitch = rn_navi33::modeset::pitchPixels(s.hActive);
         const uint64_t nativeBytes = (static_cast<uint64_t>(nativePitch) * 4ull * s.vActive + 4095ull) & ~4095ull;
         if (unscaleArg != 0u && nativePitch >= s.hActive &&
@@ -2918,7 +2931,7 @@ bool RedNaviProbe::inheritGopPipe() {
     gopFbHeight = s.viewportHeight;
     {
         uint32_t flipArg = 1u;
-        PE_parse_boot_argn("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
+        bootArg("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
         const uint64_t flipStride = (bytes + 0xFFFFFull) & ~0xFFFFFull;
         dcn321FlipEnabled = (flipArg != 0u && rn_dcn_is_321(asic) && !scaled && s.pitchPixels == s.hActive &&
                              bar0 && kRNScanoutVramOff + 2ull * flipStride <= kRNCursorVramOff &&
@@ -3113,7 +3126,7 @@ void RedNaviProbe::dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2) {
 
     if (linkCount == 1 && found.valid) dcn321Link = found;
     uint32_t edidArg = 0;
-    if (!PE_parse_boot_argn("rednavi_dcn321_edid", &edidArg, sizeof(edidArg)) || edidArg != 1u) return;
+    if (!bootArg("rednavi_dcn321_edid", &edidArg, sizeof(edidArg)) || edidArg != 1u) return;
     if (linkCount != 1 || !found.valid) return;
 
     uint8_t ddc = 0xffu;
@@ -3404,7 +3417,7 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
     constexpr uint32_t kDcn321SafeDispclkKhz = 373913u;
     static_assert(sizeof(Dcn321FbMode) == sizeof(RNFbMode), "fb mode entry layout mismatch");
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg == 0u) return;
+    if (!bootArg("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg == 0u) return;
     if (dcn321GuardArmed()) { dcn321PublishModeset(static_cast<uint32_t>(Reason::Guard)); return; }
     if (gopScaled) {
         dcn321Link = link;
@@ -4135,7 +4148,7 @@ bool RedNaviProbe::dcn321BringUpSecondaryHdmi(uint32_t b1, uint32_t b2, uint32_t
                                               const rn_edid_info &edid, const uint8_t *rawEdid, uint32_t rawEdidBytes) {
     using namespace rn_navi33::modeset;
     uint32_t mpArg = 0;
-    if (!PE_parse_boot_argn("rednavi_multipipe", &mpArg, sizeof(mpArg)) || mpArg == 0u) return false;
+    if (!bootArg("rednavi_multipipe", &mpArg, sizeof(mpArg)) || mpArg == 0u) return false;
     if (!regs || !asic || !dcn321Baseline.valid || edid.mode_count == 0) return false;
     if (dcn321Link.valid && dcn321Link.dig == dig) return false;
     if (!dcn321DmubUp && !dcn321AttachDmub(b2)) return false;
@@ -4597,7 +4610,7 @@ bool RedNaviProbe::dcn321BringUpSecondaryDp(uint32_t b1, uint32_t b2, uint32_t b
                                             const rn_edid_info &edid, const uint8_t *rawEdid, uint32_t rawEdidBytes) {
     using namespace rn_navi33::modeset;
     uint32_t mpArg = 0;
-    if (!PE_parse_boot_argn("rednavi_multipipe", &mpArg, sizeof(mpArg)) || mpArg == 0u) return false;
+    if (!bootArg("rednavi_multipipe", &mpArg, sizeof(mpArg)) || mpArg == 0u) return false;
     if (!regs || !asic || !dcn321Baseline.valid || edid.mode_count == 0) return false;
     if (dcn321Link.valid && dcn321Link.dig == dig) return false;
     if (!dcn321DmubUp && !dcn321AttachDmub(b2)) return false;
@@ -5116,7 +5129,7 @@ bool RedNaviProbe::dcn321BringUpSecondaryDp(uint32_t b1, uint32_t b2, uint32_t b
 
 void RedNaviProbe::dcn321ProbeDp() {
     uint32_t dpArg = 0;
-    if (!PE_parse_boot_argn("rednavi_dcn321_dp", &dpArg, sizeof(dpArg)) || dpArg == 0u) return;
+    if (!bootArg("rednavi_dcn321_dp", &dpArg, sizeof(dpArg)) || dpArg == 0u) return;
     uint32_t b1 = 0, b2 = 0;
     if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return;
     if (!vbiosCopy) dumpVbios();
@@ -5328,7 +5341,7 @@ void RedNaviProbe::dcn321ProbeDp() {
         uint32_t mpArg = 0;
         uint32_t b3 = 0;
         if (capsOk && edidOk && edidInfo.mode_count > 0 && !dcn321Pipe1Active &&
-            PE_parse_boot_argn("rednavi_multipipe", &mpArg, sizeof(mpArg)) && mpArg > 0u &&
+            bootArg("rednavi_multipipe", &mpArg, sizeof(mpArg)) && mpArg > 0u &&
             ipBase(kRNHwIdDmu, &b3, 3)) {
             if (dcn321BringUpSecondaryDp(b1, b2, b3, conn.dig, conn.phyId, conn.hpdSel, aux, caps, edidInfo, edidRaw, edidBytes)) {
                 setProperty("dcn321-dp-status", "secondary DP active on Pipe 1");
@@ -5449,7 +5462,7 @@ void RedNaviProbe::dcn321ProbeDp() {
 
 void RedNaviProbe::dcnReplay() {
     uint32_t maxGroup = 0;
-    if (!PE_parse_boot_argn("rednavi_dcn_replay", &maxGroup, sizeof(maxGroup)) || maxGroup == 0) return;
+    if (!bootArg("rednavi_dcn_replay", &maxGroup, sizeof(maxGroup)) || maxGroup == 0) return;
     if (maxGroup > 14) maxGroup = 14;
     if (!board || !board->replay) { IOLog("RedNavi: replay: no register table for this board\n"); return; }
     const RNReplayReg *const replay = board->replay;
@@ -5569,7 +5582,7 @@ void RedNaviProbe::dcnReplay() {
 
 void RedNaviProbe::dcnDump() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_dcn_dump_unsafe", &arg, sizeof(arg)) || arg != 1) return;
+    if (!bootArg("rednavi_dcn_dump_unsafe", &arg, sizeof(arg)) || arg != 1) return;
     uint32_t dmu = 0;
     if (!ipBase(kRNHwIdDmu, &dmu, 2)) return;
     uint32_t regLen = static_cast<uint32_t>(regs->getLength());
@@ -5592,7 +5605,7 @@ void RedNaviProbe::dcnDump() {
 
 void RedNaviProbe::probeAux() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_edid", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_edid", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: AUX/EDID read not requested (boot-arg rednavi_edid=1)\n");
         return;
     }
@@ -5656,7 +5669,7 @@ void RedNaviProbe::selectMode() {
     selMode = *rn_base_mode();
     uint32_t w = 0, h = 0, r = 0;
     char arg[32] = {};
-    if (PE_parse_boot_argn("rednavi_mode", arg, sizeof(arg))) {
+    if (bootArg("rednavi_mode", arg, sizeof(arg))) {
         const char *p = arg;
         auto num = [&](uint32_t *out) { *out = 0; while (*p >= '0' && *p <= '9') *out = *out * 10 + static_cast<uint32_t>(*p++ - '0'); };
         num(&w); if (*p == 'x') { p++; num(&h); } if (*p == '@') { p++; num(&r); }
@@ -6361,7 +6374,7 @@ bool RedNaviProbe::loadComponent(uint32_t mp0, const char *name, uint32_t cmd, c
 void RedNaviProbe::loadPspChain() {
 #ifdef RN_HAVE_PSP_FW
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_psp_load", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_psp_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: PSP load not requested (boot-arg rednavi_psp_load=1)\n");
         return;
     }
@@ -6387,7 +6400,7 @@ void RedNaviProbe::loadPspChain() {
 
 bool RedNaviProbe::createPspRing() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_psp_ring", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_psp_ring", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: PSP ring not requested (boot-arg rednavi_psp_ring=1)\n");
         return false;
     }
@@ -6456,7 +6469,7 @@ bool RedNaviProbe::pspSubmit(uint32_t cmdId, const uint32_t *args, uint32_t narg
 
 void RedNaviProbe::sendPspBootCfgGet() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_psp_cmd", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_psp_cmd", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: PSP command not requested (boot-arg rednavi_psp_cmd=1)\n");
         return;
     }
@@ -6472,7 +6485,7 @@ void RedNaviProbe::sendPspBootCfgGet() {
 
 void RedNaviProbe::sendPspSetupTmr() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_psp_tmr", &arg, sizeof(arg)) || (arg != 1 && arg != 2)) {
+    if (!bootArg("rednavi_psp_tmr", &arg, sizeof(arg)) || (arg != 1 && arg != 2)) {
         IOLog("RedNavi: PSP SETUP_TMR not requested (boot-arg rednavi_psp_tmr=1, or 2 for the top of VRAM as Linux does)\n");
         return;
     }
@@ -6485,7 +6498,7 @@ void RedNaviProbe::sendPspSetupTmr() {
         // board's row (psp_tmr_mb). A board without it (or a 7700 XT, which matches the 7800 XT row with less VRAM) needs the offset
         // from its own Linux log in rednavi_psp_tmr_off_mb.
         uint32_t offMb = 0;
-        if (PE_parse_boot_argn("rednavi_psp_tmr_off_mb", &offMb, sizeof(offMb)) && offMb) tmrOff = static_cast<uint64_t>(offMb) << 20;
+        if (bootArg("rednavi_psp_tmr_off_mb", &offMb, sizeof(offMb)) && offMb) tmrOff = static_cast<uint64_t>(offMb) << 20;
         else if (board && board->psp_tmr_mb && vramMbytes + 64 >= board->vram_mb && vramMbytes <= board->vram_mb + 64) tmrOff = static_cast<uint64_t>(board->psp_tmr_mb) << 20;
         else { IOLog("RedNavi: PSP SETUP_TMR: %u MB of VRAM, offset unknown: set rednavi_psp_tmr_off_mb from the Linux log\n", vramMbytes); return; }
         if (tmrOff + pspTmrSize > (static_cast<uint64_t>(vramMbytes) << 20)) { IOLog("RedNavi: PSP SETUP_TMR: TMR 0x%llx + 0x%x is past the end of VRAM, not sent\n", tmrOff, pspTmrSize); return; }
@@ -6506,7 +6519,7 @@ void RedNaviProbe::sendPspSetupTmr() {
 void RedNaviProbe::sendPspLoadToc() {
 #ifdef RN_HAVE_PSP_FW
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_psp_toc", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_psp_toc", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: PSP LOAD_TOC not requested (boot-arg rednavi_psp_toc=1)\n");
         return;
     }
@@ -6568,7 +6581,7 @@ void RedNaviProbe::dmcubSnapshot(const char *property) {
 void RedNaviProbe::loadSmuFw() {
 #ifdef RN_HAVE_SMU_FW
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_smu_load", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_smu_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: SMU firmware load not requested (boot-arg rednavi_smu_load=1)\n");
         return;
     }
@@ -6634,7 +6647,7 @@ void RedNaviProbe::gcStatus(OSDictionary *out, const char *prefix, uint32_t time
 void RedNaviProbe::loadGcFw() {
 #ifdef RN_HAVE_GC_FW
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_gc_load", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_gc_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: GC firmware load not requested (boot-arg rednavi_gc_load=1)\n");
         return;
     }
@@ -6685,13 +6698,13 @@ void RedNaviProbe::loadGcFw() {
 void RedNaviProbe::vcnInit() {
 #ifdef RN_HAVE_VCN_FW
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_vcn", &arg, sizeof(arg)) || arg == 0) return;
+    if (!bootArg("rednavi_vcn", &arg, sizeof(arg)) || arg == 0) return;
     if (!smuEnabled) { setProperty("vcn-skip", "the SMU features are not enabled (rednavi_smu_enable=1)"); return; }
     uint32_t vb = 0;
     if (!ipBase(kRNHwIdVcn, &vb, 1)) { setProperty("vcn-skip", "no VCN base in the discovery table"); return; }
     const bool hasSecondVcn = !(asic && strcmp(asic->name, "Navi 33") == 0);
     uint32_t vinst = 0;
-    PE_parse_boot_argn("rednavi_vcn_inst", &vinst, sizeof(vinst));
+    bootArg("rednavi_vcn_inst", &vinst, sizeof(vinst));
     if (vinst && !hasSecondVcn) vinst = 0;
     if (vinst) vb = 0x12000;
     OSDictionary *out = OSDictionary::withCapacity(48);
@@ -6754,7 +6767,7 @@ void RedNaviProbe::vcnInit() {
     const uint64_t memOff = 0x58000000ull, sharedOff = memOff + 0xA0000, ringOff = memOff + 0xA1000;
     const uint64_t kWin = 0xE0000, sramWin = memOff + 0xA2000;
     uint32_t hostArg = 1;
-    PE_parse_boot_argn("rednavi_vcn_host", &hostArg, sizeof(hostArg));
+    bootArg("rednavi_vcn_host", &hostArg, sizeof(hostArg));
     uint8_t *vhost = nullptr; uint64_t vhostVa = 0;
     if (hostArg) {
         const int bo = createHostBo(static_cast<uint32_t>(kWin), false, true, nullptr);
@@ -6771,7 +6784,7 @@ void RedNaviProbe::vcnInit() {
     const uint64_t mem = mcOf(memOff), shared = mcOf(sharedOff), ring = mcOf(ringOff);
     for (uint64_t off = 0; off < 0xA2000; off += 4) vramWrite(memOff + off, 0);
     uint32_t smuDpm = 1;
-    PE_parse_boot_argn("rednavi_vcn_smudpm", &smuDpm, sizeof(smuDpm));
+    bootArg("rednavi_vcn_smudpm", &smuDpm, sizeof(smuDpm));
     vramWrite(sharedOff + 0, (1u << 2) | (smuDpm ? (1u << 11) : 0u) | (1u << 10));
     rnPublishOne(out, "smu_dpm_flag", smuDpm != 0);
     vramWrite(sharedOff + 16, 1);
@@ -6801,7 +6814,7 @@ void RedNaviProbe::vcnInit() {
         P(POWER_STATUS, 1, ~0x3u);
         W(POWER_STATUS, R(POWER_STATUS) | 0x4u | 0x100u);
         uint32_t ungate = 0;
-        PE_parse_boot_argn("rednavi_vcn_ungate", &ungate, sizeof(ungate));
+        bootArg("rednavi_vcn_ungate", &ungate, sizeof(ungate));
         if (ungate) { D(0x00c2, (1u << 2) | (4u << 6)); D(0x00c1, 0); D(0x00c4, 1); D(0x00c6, 0); }
         rnPublishOne(out, "ungate", ungate);
         D(VCPU_CNTL, (0xFFu << 20) | 0x200u | 0x10000000u);
@@ -6961,7 +6974,7 @@ void RedNaviProbe::vcnInit() {
         }
         fenceCmd(1);
         uint32_t encIb = 0;
-        PE_parse_boot_argn("rednavi_vcn_enc_ib", &encIb, sizeof(encIb));
+        bootArg("rednavi_vcn_enc_ib", &encIb, sizeof(encIb));
         if (encIb) { const uint64_t ibva = va(encIbOff); put(0x2); put(0); put(static_cast<uint32_t>(ibva)); put(static_cast<uint32_t>(ibva >> 32)); put(21); }
         fenceCmd(10);
         for (uint32_t k = 0; k < 2; k++) {
@@ -7987,7 +8000,7 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
 IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
     if (!gpuLive || !doorbellKeep || !handler) return kIOReturnNotReady;
     uint32_t anyone = 0;
-    if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
+    if (!(bootArg("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
         IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
         return kIOReturnNotPrivileged;
     IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
@@ -8194,7 +8207,7 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     // (Linux does, pci_enable_atomic_ops_to_root): every atomic was dropped, and Geekbench's histograms, counters and min/max came out empty. Coherence: each job starts with
     // an ACQUIRE_MEM that invalidates the GL2 and ends with a RELEASE_MEM that writes it back (gfx11.cpp). The GART keeps MTYPE_UC.
     static int ucUserptr = -1;                             // boot-arg rednavi_userptr_uc=1: map a program's system pages uncached, the way before 2026-11-08 (userptr) and 2026-11-23 (the rest)
-    if (ucUserptr < 0) { uint32_t v = 0; ucUserptr = PE_parse_boot_argn("rednavi_userptr_uc", &v, sizeof(v)) && v == 1; }
+    if (ucUserptr < 0) { uint32_t v = 0; ucUserptr = bootArg("rednavi_userptr_uc", &v, sizeof(v)) && v == 1; }
     const bool ncData = !ucUserptr;
     bool ok = true;
     {
@@ -8572,7 +8585,7 @@ void RedNaviProbe::watchStep() {
 
 void RedNaviProbe::sdmaTest() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_sdma_test", &arg, sizeof(arg)) || arg != 1) { setProperty("sdma-skip", "rednavi_sdma_test is not 1"); return; }
+    if (!bootArg("rednavi_sdma_test", &arg, sizeof(arg)) || arg != 1) { setProperty("sdma-skip", "rednavi_sdma_test is not 1"); return; }
     uint32_t gc1 = 0;
     if (!ipBase(kRNHwIdGc, &gc1, 1)) { setProperty("sdma-skip", "no GC base in the discovery table"); return; }
     uint32_t boot = rd((gc1 + 0x4e82) * 4);
@@ -8651,7 +8664,7 @@ void RedNaviProbe::sdmaTest() {
     rn_gart_clear(&gpu, &gmc);
     // Opt-in (rednavi_gart_test=1): four pages of host memory, mapped into the GART before the hub is switched on.
     uint32_t gartArg = 0;
-    const bool gartTest = PE_parse_boot_argn("rednavi_gart_test", &gartArg, sizeof(gartArg)) && gartArg == 1;
+    const bool gartTest = bootArg("rednavi_gart_test", &gartArg, sizeof(gartArg)) && gartArg == 1;
     if (gartTest && !hostBuf) {
         hostBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4 * 4096, 4096);
         if (hostBuf) {
@@ -8678,8 +8691,8 @@ void RedNaviProbe::sdmaTest() {
     this->trace("sdma: mmhub");
     {   // mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does (opt-in via rednavi_mmhub=1, or automatically when rednavi_vcn > 0 since VCN reaches memory through MMHUB).
         uint32_t mm = 0, vcnArg = 0;
-        const bool wantMm = (PE_parse_boot_argn("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1)
-                         || (PE_parse_boot_argn("rednavi_vcn", &vcnArg, sizeof(vcnArg)) && vcnArg > 0);
+        const bool wantMm = (bootArg("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1)
+                         || (bootArg("rednavi_vcn", &vcnArg, sizeof(vcnArg)) && vcnArg > 0);
         if (wantMm) {
             uint32_t before[8], after[8], all[16];
             rn_mmhub_state(&gpu, before);
@@ -8816,8 +8829,8 @@ void RedNaviProbe::sdmaTest() {
 
 #ifdef RN_HAVE_GC_FW
     uint32_t gcInit = 0, gfx = 0;
-    const bool init = PE_parse_boot_argn("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1;
-    const bool test = PE_parse_boot_argn("rednavi_gfx_test", &gfx, sizeof(gfx)) && gfx == 1;
+    const bool init = bootArg("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1;
+    const bool test = bootArg("rednavi_gfx_test", &gfx, sizeof(gfx)) && gfx == 1;
     // Profiles opting into RN_CP_INIT_HALTED_RS64 keep CPs halted until RS64 entries and HQD verify.
     const bool init33 = rn_asic_uses_halted_rs64(asic) && init && test;
     this->trace("sdma: gc init");
@@ -8857,15 +8870,15 @@ void RedNaviProbe::sdmaTest() {
         this->trace("sdma: compute test");
         // Opt-in (rednavi_compute_test=1, after the gfx test, which sets the MEC entry points): a first command on a compute queue.
         uint32_t comp = 0;
-        if (PE_parse_boot_argn("rednavi_compute_test", &comp, sizeof(comp)) && comp == 1) {
+        if (bootArg("rednavi_compute_test", &comp, sizeof(comp)) && comp == 1) {
             // Opt-in (rednavi_doorbell_test=1): the queue is woken by a doorbell write to BAR2 instead of by registers.
             uint32_t dbArg = 0;
             IOMemoryMap *doorbellMap = nullptr;
-            if (PE_parse_boot_argn("rednavi_doorbell_test", &dbArg, sizeof(dbArg)) && dbArg == 1) {
+            if (bootArg("rednavi_doorbell_test", &dbArg, sizeof(dbArg)) && dbArg == 1) {
                 doorbellMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + 2 * 4);
                 if (doorbellMap) {
                     uint32_t s2a = 0, before[3] = {};
-                    PE_parse_boot_argn("rednavi_doorbell_s2a", &s2a, sizeof(s2a));   // 1: also write the two S2A doorbell entries
+                    bootArg("rednavi_doorbell_s2a", &s2a, sizeof(s2a));   // 1: also write the two S2A doorbell entries
                     rn_doorbell_aperture_enable(&gpu, s2a == 1, before);
                     rn_set_doorbell(reinterpret_cast<volatile void *>(doorbellMap->getVirtualAddress()), 6);   // mec_ring0 (3) << 1
                     const char *bn[5] = {"length_kb", "doorbell_dword", "aper_en_before", "s2a0_before", "s2a3_before"};
@@ -8877,10 +8890,10 @@ void RedNaviProbe::sdmaTest() {
             }
             static struct rn_compute_result cr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
             uint32_t gcAwake = 0;     // rednavi_gc_awake=1: hold the RLC safe mode (the GC cannot enter GFXOFF) for the rest of the session; queues set up by hand
-            PE_parse_boot_argn("rednavi_gc_awake", &gcAwake, sizeof(gcAwake));      // are lost when the GC powers down
+            bootArg("rednavi_gc_awake", &gcAwake, sizeof(gcAwake));      // are lost when the GC powers down
             if (gcAwake == 1) rn_gc_safe_mode(&gpu, 1);
             uint32_t mesClean = 0;    // rednavi_mes_clean=1: no hand-programmed queue at all, only the MEC running and the doorbells mapped; the MES maps the queue
-            PE_parse_boot_argn("rednavi_mes_clean", &mesClean, sizeof(mesClean));
+            bootArg("rednavi_mes_clean", &mesClean, sizeof(mesClean));
             if (mesClean == 1 || mesClean == 2) {
                 memset(&cr, 0, sizeof(cr));
                 if (!init33) rn_mec_enable(&gpu);
@@ -8903,15 +8916,15 @@ void RedNaviProbe::sdmaTest() {
             // Opt-in (rednavi_dispatch_test=1, after the compute test, whose queue it reuses): a first shader dispatch, an s_endpgm,
             // finished by a RELEASE_MEM fence. Written from the Linux headers, not yet run on hardware.
             uint32_t disp = 0;
-            if (cr.ok && PE_parse_boot_argn("rednavi_dispatch_test", &disp, sizeof(disp)) && disp == 1) {
+            if (cr.ok && bootArg("rednavi_dispatch_test", &disp, sizeof(disp)) && disp == 1) {
                 static struct rn_dispatch_result dr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
                 // Opt-in (rednavi_ih_test=1): an interrupt ring in VRAM, and the fence packet asks the CP for an interrupt.
                 uint32_t ihTest = 0;
-                const bool ih = PE_parse_boot_argn("rednavi_ih_test", &ihTest, sizeof(ihTest)) && ihTest == 1;
+                const bool ih = bootArg("rednavi_ih_test", &ihTest, sizeof(ihTest)) && ihTest == 1;
                 // Opt-in (rednavi_msi_test=1, with the IH test): the interrupt vector is delivered to the CPU as a message-signalled interrupt.
                 uint32_t msiArg = 0;
                 bool msi = false;
-                if (ih && PE_parse_boot_argn("rednavi_msi_test", &msiArg, sizeof(msiArg)) && msiArg == 1) {
+                if (ih && bootArg("rednavi_msi_test", &msiArg, sizeof(msiArg)) && msiArg == 1) {
                     int types[8], chosen = -1;
                     for (int i = 0; i < 8; i++) {
                         int type = -1;
@@ -8932,9 +8945,9 @@ void RedNaviProbe::sdmaTest() {
                 }
                 if (ih) rn_ih_enable(&gpu, kRNVramMcBase, 0x0C040000, 4096, 0x0C041000, msi);
                 uint32_t store = 0;
-                PE_parse_boot_argn("rednavi_dispatch_store", &store, sizeof(store));   // 1: the shader stores a dword, 0: s_endpgm only
+                bootArg("rednavi_dispatch_store", &store, sizeof(store));   // 1: the shader stores a dword, 0: s_endpgm only
                 uint32_t dispGart = 0;
-                const bool toHost = gartTest && hostBus && PE_parse_boot_argn("rednavi_dispatch_gart", &dispGart, sizeof(dispGart)) && dispGart == 1;
+                const bool toHost = gartTest && hostBus && bootArg("rednavi_dispatch_gart", &dispGart, sizeof(dispGart)) && dispGart == 1;
                 volatile uint32_t *hostWord = toHost ? static_cast<volatile uint32_t *>(hostBuf->getBytesNoCopy()) + 2 : nullptr;   // dword 2 of the host page
                 rn_compute_dispatch_test(&gpu, kRNVramMcBase, 0x0C020000, 0x0C030000, 0x0C031000, store == 1 ? 0x0C032000 : 0,
                                          toHost ? kGartVa + 8 : 0, hostWord, ih ? 2 : 0, msi ? &RedNaviProbe::waitMsi : nullptr, this, &dr);
@@ -8964,7 +8977,7 @@ void RedNaviProbe::sdmaTest() {
             }
             // Opt-in (rednavi_mes_probe=1): read-only state of the MES (is it running?). Published as "mes-state".
             uint32_t mesProbe = 0;
-            if (PE_parse_boot_argn("rednavi_mes_probe", &mesProbe, sizeof(mesProbe)) && mesProbe == 1) {
+            if (bootArg("rednavi_mes_probe", &mesProbe, sizeof(mesProbe)) && mesProbe == 1) {
                 uint32_t m[15];
                 rn_mes_state(&gpu, m);
                 const char *mn[15] = {"cntl", "p0_pc", "p0_pc_10ms", "p0_mepc", "p0_mcause", "p0_mbadaddr", "p0_gp0", "p0_gp3",
@@ -8973,14 +8986,14 @@ void RedNaviProbe::sdmaTest() {
             }
             // Opt-in (rednavi_mes_step=N, 1..5): bring up the MES in stages (docs/COMPAT.md); "mes-progress" names the stage about to run.
             uint32_t mesStep = 0;
-            if (PE_parse_boot_argn("rednavi_mes_step", &mesStep, sizeof(mesStep)) && mesStep >= 1) {
+            if (bootArg("rednavi_mes_step", &mesStep, sizeof(mesStep)) && mesStep >= 1) {
                 static struct rn_mes_result mr;      // static: the kernel stack of sdmaTest is nearly full
                 const uint32_t start[4] = {kRNMes0StartLo, kRNMes0StartHi, kRNMes1StartLo, kRNMes1StartHi};
                 uint64_t mesBase = 0x0C400000;   // VRAM mode: above the SMU tables (0x0C300000) and well clear of the GART page table at 0x0C100000
                 gMesHostMem = nullptr; gMesHostSize = 0; gMesHostLogBase = 0;
                 {   // The MES working memory lives in host memory behind the GART, as in Linux (see gfx11.cpp); rednavi_mes_host=0 puts it in VRAM instead.
                     uint32_t mh = 1;
-                    PE_parse_boot_argn("rednavi_mes_host", &mh, sizeof(mh));
+                    bootArg("rednavi_mes_host", &mh, sizeof(mh));
                     if (mh != 0) {
                         const int hb = createHostBo(0xB0000, true);   // write-combined: the CPU's stores go to memory without waiting in a cache line the GPU would have to snoop
                         if (hb >= 0) {
@@ -9005,7 +9018,7 @@ void RedNaviProbe::sdmaTest() {
                 publishMes(mr);
                 {   // Opt-in (rednavi_gfx_queue=1): the graphics queue through the MES, and a self test on it (docs/COMPAT.md, "Graphics queue")
                     uint32_t gq = 0;
-                    const bool wantGfx = PE_parse_boot_argn("rednavi_gfx_queue", &gq, sizeof(gq)) && gq == 1;
+                    const bool wantGfx = bootArg("rednavi_gfx_queue", &gq, sizeof(gq)) && gq == 1;
                     const bool mesReady = init33 ? mr.step >= 5 && mr.hw_res_ok && mr.add_ok && (mr.q_active & 1u) && !mr.fault_status
                                                  : (mr.q_active & 1u) || mr.add_ok;
                     if (init33 && wantGfx && !mesReady) setProperty("gfx-init-error", "MES startup failed");
@@ -9027,7 +9040,7 @@ void RedNaviProbe::sdmaTest() {
                     // Opt-in (rednavi_gfx_cg=1, on top of a working graphics queue): clock gating of the graphics block and the idle interrupts, as Linux sets them after init.
                     // Without them the SMU reads the block as 100 % busy and holds the top clock (180 W at an idle desktop, 2026-11-29).
                     uint32_t cg = 0;
-                    if (gfxQueueOk && PE_parse_boot_argn("rednavi_gfx_cg", &cg, sizeof(cg)) && cg == 1) {
+                    if (gfxQueueOk && bootArg("rednavi_gfx_cg", &cg, sizeof(cg)) && cg == 1) {
                         uint32_t cv[4] = {};
                         rn_gfx_clock_gating(&gpu, cv);
                         static const char *const cn[] = {"cgtt_override", "cgcg_cgls_ctrl", "cp_int_cntl", "cp_int_cntl_ring0"};
@@ -9043,15 +9056,15 @@ void RedNaviProbe::sdmaTest() {
             // Opt-in (rednavi_kiq_test=1): the way Linux runs compute queues. The queue programmed by hand above is reset by the
             // firmware on the next doorbell after the boot-time tests; a queue mapped through the KIQ is the firmware's own.
             uint32_t kiqArg = 0;
-            if (cr.ok && PE_parse_boot_argn("rednavi_kiq_test", &kiqArg, sizeof(kiqArg)) && kiqArg == 1) {
+            if (cr.ok && bootArg("rednavi_kiq_test", &kiqArg, sizeof(kiqArg)) && kiqArg == 1) {
                 static struct rn_kiq_result kr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
                 uint32_t kiqStep = 4;
-                PE_parse_boot_argn("rednavi_kiq_step", &kiqStep, sizeof(kiqStep));
+                bootArg("rednavi_kiq_step", &kiqStep, sizeof(kiqStep));
                 uint32_t kiqPipe = 3, kiqQueue = 0;
-                PE_parse_boot_argn("rednavi_kiq_pipe", &kiqPipe, sizeof(kiqPipe));
-                PE_parse_boot_argn("rednavi_kiq_queue", &kiqQueue, sizeof(kiqQueue));
+                bootArg("rednavi_kiq_pipe", &kiqPipe, sizeof(kiqPipe));
+                bootArg("rednavi_kiq_queue", &kiqQueue, sizeof(kiqQueue));
                 uint32_t kiqRlc = 0;
-                PE_parse_boot_argn("rednavi_kiq_rlc", &kiqRlc, sizeof(kiqRlc));   // 1: also write RLC_CP_SCHEDULERS (hung the machine)
+                bootArg("rednavi_kiq_rlc", &kiqRlc, sizeof(kiqRlc));   // 1: also write RLC_CP_SCHEDULERS (hung the machine)
                 rn_kiq_map_compute(&gpu, kRNVramMcBase, 0x0C080000, 0x0C090000, kiqStep,
                                    [](void *ctx, uint32_t step) {
                                        // the step about to run, published first: if the machine stops here, this is the last one that said so
@@ -9073,7 +9086,7 @@ void RedNaviProbe::sdmaTest() {
             // Opt-in (rednavi_bo_test=1): two buffers in host memory, a shader and its command buffer in the first, the result and the fence in
             // the second; the command buffer is submitted through an INDIRECT_BUFFER packet and the fence is read from host memory.
             uint32_t boArg = 0;
-            if (cr.ok && gartTest && hostBus && PE_parse_boot_argn("rednavi_bo_test", &boArg, sizeof(boArg)) && boArg == 1) {
+            if (cr.ok && gartTest && hostBus && bootArg("rednavi_bo_test", &boArg, sizeof(boArg)) && boArg == 1) {
                 const int a = createHostBo(4096), b = createHostBo(4096);
                 uint32_t r[8] = {static_cast<uint32_t>(a), static_cast<uint32_t>(b), 0, 0, 0, 0, 0, 0};
                 if (a >= 0 && b >= 0) {
@@ -9118,9 +9131,9 @@ void RedNaviProbe::sdmaTest() {
                 rnPublish(this, "bo-diag2", d2n, d2, 8);
             }
             uint32_t kaArg = 0;
-            keepAlive = PE_parse_boot_argn("rednavi_keepalive", &kaArg, sizeof(kaArg)) && kaArg == 1;
+            keepAlive = bootArg("rednavi_keepalive", &kaArg, sizeof(kaArg)) && kaArg == 1;
             uint32_t watchArg = 0;
-            if (cr.ok && PE_parse_boot_argn("rednavi_queue_watch", &watchArg, sizeof(watchArg)) && watchArg == 1) {
+            if (cr.ok && bootArg("rednavi_queue_watch", &watchArg, sizeof(watchArg)) && watchArg == 1) {
                 IOWorkLoop *wl = getWorkLoop();
                 if (wl) {
                     watchTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
@@ -9139,7 +9152,7 @@ void RedNaviProbe::sdmaTest() {
 
 void RedNaviProbe::hpdStart() {
     uint32_t arg = 0;
-    PE_parse_boot_argn("rednavi_hpd_watch", &arg, sizeof(arg));
+    bootArg("rednavi_hpd_watch", &arg, sizeof(arg));
     if (arg != 1 && !hdmiModeset) return;
     IOWorkLoop *wl = getWorkLoop();
     if (!wl) return;
@@ -9154,14 +9167,14 @@ void RedNaviProbe::powerStart() {
     if (powerTimer) return;
     const bool ladderMode = asic && asic->ladder_bringup != 0;
     uint32_t monArg = 0, thermalArg = 0, allowUnverified = 0, fanArg = 0;
-    PE_parse_boot_argn("rednavi_smu_monitor", &monArg, sizeof(monArg));
-    PE_parse_boot_argn("rednavi_thermal_mode", &thermalArg, sizeof(thermalArg));
-    PE_parse_boot_argn("rednavi_thermal_allow_unverified", &allowUnverified, sizeof(allowUnverified));
-    PE_parse_boot_argn("rednavi_fan_mode", &fanArg, sizeof(fanArg));
+    bootArg("rednavi_smu_monitor", &monArg, sizeof(monArg));
+    bootArg("rednavi_thermal_mode", &thermalArg, sizeof(thermalArg));
+    bootArg("rednavi_thermal_allow_unverified", &allowUnverified, sizeof(allowUnverified));
+    bootArg("rednavi_fan_mode", &fanArg, sizeof(fanArg));
     managedPower = ladderMode || monArg == 2 || thermalArg != 0 || fanArg != 0;
 
     uint32_t arg = ladderMode ? 0 : 1;  // ladder profiles opt in explicitly via rednavi_power_watch=1
-    PE_parse_boot_argn("rednavi_power_watch", &arg, sizeof(arg));
+    bootArg("rednavi_power_watch", &arg, sizeof(arg));
     if (!smuEnabled || (managedPower && !smuLock) || arg == 0 || (managedPower && arg != 1)) {
         if (managedPower) powerStatus(arg != 1 ? "disabled" : "SMU unavailable");
         return;
@@ -9513,14 +9526,14 @@ void RedNaviProbe::hpdStep() {
 void RedNaviProbe::loadDmcub() {
 #ifdef RN_HAVE_DMUB_FW
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_dmub_load", &arg, sizeof(arg)) || arg != 1) {
+    if (!bootArg("rednavi_dmub_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: DMUB load not requested (boot-arg rednavi_dmub_load=1)\n");
         return;
     }
     uint32_t mode = 0;
-    PE_parse_boot_argn("rednavi_dmub_mode", &mode, sizeof(mode));
+    bootArg("rednavi_dmub_mode", &mode, sizeof(mode));
     uint32_t viaPsp = 0;
-    PE_parse_boot_argn("rednavi_dmub_psp", &viaPsp, sizeof(viaPsp));
+    bootArg("rednavi_dmub_psp", &viaPsp, sizeof(viaPsp));
     if (viaPsp) {
         // psp_load_non_psp_fw: stage the signed image in the 1 MB buffer and ask the sOS to load it.
         for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
@@ -9563,7 +9576,7 @@ void RedNaviProbe::loadDmcub() {
     IOLog("RedNavi: DMUB: before: CNTL=0x%08x CNTL2=0x%08x SEC=0x%08x SCRATCH0=0x%08x\n", R(CNTL), R(CNTL2), R(SEC), R(S0));
 
     uint32_t minimal = 0;                       // rednavi_dmub_min=1: after the PSP load, only release the reset
-    PE_parse_boot_argn("rednavi_dmub_min", &minimal, sizeof(minimal));
+    bootArg("rednavi_dmub_min", &minimal, sizeof(minimal));
     if (viaPsp && minimal) {
         U(RST, 1u << 8, 0);
         U(CNTL, (1u << 16) | (1u << 19), (1u << 16) | (1u << 19));
@@ -9671,7 +9684,7 @@ void RedNaviProbe::loadDmcub() {
     if ((st & 3) == 3) {
         dmubUp = true; dmubDmu = dmu; dmubMailbox = blockOff + kRNDmubWin_MAILBOX_Off;
         uint32_t cmdArg = 0;
-        PE_parse_boot_argn("rednavi_dmub_cmd", &cmdArg, sizeof(cmdArg));
+        bootArg("rednavi_dmub_cmd", &cmdArg, sizeof(cmdArg));
         if (cmdArg == 1) {
             // dmub_srv_fb_cmd_queue + dmub_srv_fb_cmd_execute: copy the command into the ring at the
             // write pointer, then move the write pointer; the firmware advances the read pointer.
@@ -9740,11 +9753,11 @@ bool RedNaviProbe::start(IOService *provider) {
     memset(bos, 0, sizeof(RNBo) * kBoCap);
     {
         uint32_t mb = 0;
-        if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 16384) boBudget = static_cast<uint64_t>(mb) << 20;
+        if (bootArg("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 16384) boBudget = static_cast<uint64_t>(mb) << 20;
         IOLog("RedNavi: host BO budget %llu MB (512 MB reserved for compositor)\n", (unsigned long long)(boBudget >> 20));
     }
     queueLock = IOLockAlloc();
-    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_hang_ms", &v, sizeof(v)) && v >= 100 && v <= 9000) hangMs = v; }
+    { uint32_t v = 0; if (bootArg("rednavi_hang_ms", &v, sizeof(v)) && v >= 100 && v <= 9000) hangMs = v; }
     rn_compute_lock_init();
     pci->setMemoryEnable(true);
     dumpPci();
@@ -9770,6 +9783,11 @@ bool RedNaviProbe::start(IOService *provider) {
     // first and about 12272 MB on the second. A card whose size matches no board of its ID is not in the table.
     asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(), pciDevice, &board, vramMbytes) : nullptr;
     if (!asic) board = nullptr;
+    if (!board || !board->write_ok) {
+        bootDefaults = false;
+        pci->setProperty(kRNDefaultsKey, kOSBooleanFalse);
+        setProperty(kRNDefaultsKey, kOSBooleanFalse);
+    }
     if (asic) rn_gc_select(asic->gc);                 // the GC register offsets of this ASIC's GC version (gc_regs.h)
     publishAsic();
     {   // probe() put this instance in the IOFramebuffer slot when the board's row says the kext drives its display (rn_board_display). A board that does it by
@@ -9818,12 +9836,12 @@ bool RedNaviProbe::start(IOService *provider) {
         return true;
     }
     uint32_t ladder = 0;
-    if (!board->write_ok && asic->ladder_bringup && PE_parse_boot_argn("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
+    if (!board->write_ok && asic->ladder_bringup && bootArg("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
         if (inheritFbPending) dcn321ProbeDp();
         runLadder33(ladder);     // staged bring-up ladder for profiles without write_ok; no display block is read or written
         const bool queuesReady = gpuLive && doorbellKeep && gfxQueueOk;
         uint32_t noAccel = 0;
-        PE_parse_boot_argn("rednavi_gop_noaccel", &noAccel, sizeof(noAccel));
+        bootArg("rednavi_gop_noaccel", &noAccel, sizeof(noAccel));
         if (inheritFbPending) {
             if (queuesReady || noAccel == 1) {
                 setProperty("head-index", static_cast<uint64_t>(0u), 32);
@@ -9864,7 +9882,7 @@ bool RedNaviProbe::start(IOService *provider) {
     }
     if (!board->write_ok) {      // a board known from a Linux capture: named and published, but the constants below are those of another board
         uint32_t noAccel = 0;
-        PE_parse_boot_argn("rednavi_gop_noaccel", &noAccel, sizeof(noAccel));
+        bootArg("rednavi_gop_noaccel", &noAccel, sizeof(noAccel));
         if (inheritFbPending) {
             if (noAccel == 1) {
                 setProperty("rednavi-fb-ready", kOSBooleanTrue);
@@ -9896,7 +9914,7 @@ bool RedNaviProbe::start(IOService *provider) {
     smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
     dmcubSnapshot("dmcub-snap-boot");
     uint32_t survey = 0;
-    if (PE_parse_boot_argn("rednavi_hdmi_survey", &survey, sizeof(survey)) && survey == 1) {     // nothing below this point runs: the firmware's pipe stays as it is
+    if (bootArg("rednavi_hdmi_survey", &survey, sizeof(survey)) && survey == 1) {     // nothing below this point runs: the firmware's pipe stays as it is
         trace("start: hdmi survey");
         hdmiSurvey();
         registerService();
@@ -9915,7 +9933,7 @@ bool RedNaviProbe::start(IOService *provider) {
         loadGcFw();
     }
     uint32_t hdmi = 0;
-    if (PE_parse_boot_argn("rednavi_hdmi", &hdmi, sizeof(hdmi)) && hdmi == 1) {     // the display is the firmware's HDMI pipe: no DisplayPort boot stage runs
+    if (bootArg("rednavi_hdmi", &hdmi, sizeof(hdmi)) && hdmi == 1) {     // the display is the firmware's HDMI pipe: no DisplayPort boot stage runs
         trace("start: hdmi");
         dmubDumpBootRing();
         publishBootPipe();
@@ -10017,7 +10035,7 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
                     static const char *const an[] = {"sdma_test", "gc_init", "gfx_test", "compute_test", "gc_awake", "mes_clean", "mes_step", "mmhub", "mes_host"};
                     static const char *const bn[] = {"rednavi_sdma_test", "rednavi_gc_init", "rednavi_gfx_test", "rednavi_compute_test", "rednavi_gc_awake", "rednavi_mes_clean", "rednavi_mes_step", "rednavi_mmhub", "rednavi_mes_host"};
                     uint32_t av[9];
-                    for (int i = 0; i < 9; i++) { uint32_t x = 0; av[i] = PE_parse_boot_argn(bn[i], &x, sizeof(x)) ? x : 0xffffffffu; }   // 0xffffffff: not set
+                    for (int i = 0; i < 9; i++) { uint32_t x = 0; av[i] = bootArg(bn[i], &x, sizeof(x)) ? x : 0xffffffffu; }   // 0xffffffff: not set
                     rnPublish(this, "ladder33-args", an, av, 9);
                 }
                 // Rung 3 (rednavi_ladder33=3 and rednavi_sdma_test=1): sdmaTest() as on the 7800 XT, without the MMHUB stage (rednavi_mmhub must stay unset: its register table is that of MMHUB 3.0.0,

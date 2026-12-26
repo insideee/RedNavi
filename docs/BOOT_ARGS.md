@@ -191,6 +191,23 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 | `rednavi_accel2_stampslot` | Value for the first word of every stamp slot. |
 | `rednavi_accel2_stampreport` | Stamp size told to the family. |
 
+## Navi 33 and multi-monitor
+
+| Boot-arg | What it does |
+|---|---|
+| `rednavi_dcn321_dp` | Navi 33 DCN 3.2.1 DisplayPort 1.4 bring-up (`1`: probe/train DP link). |
+| `rednavi_dcn321_edid` | Navi 33 DCN 3.2.1 EDID probing on active connectors (`1`: enable). |
+| `rednavi_dcn321_modeset` | Navi 33 DCN 3.2.1 modeset (`1`: single-head native modeset, `2`: native modeset + high-refresh timing). |
+| `rednavi_multipipe` | Dual-head display bring-up (`1`: enable Pipe 0 + Pipe 1 with second `RedNaviDisplayHead` nub and Pipe 1 triple-buffered scanout). |
+| `rednavi_inherit_flip` | On inherited GOP displays, switch the primary pipe scanout to RedNavi's triple-buffered VRAM ring (`1`: enable). |
+| `rednavi_unscale_gop` | Disable GOP firmware display scaler when inheriting a scaled boot mode (`1`: enable). |
+| `rednavi_gop_noaccel` | Keep inherited GOP display without advertising accelerator-backed modes (`1`: diagnostic). |
+| `rednavi_accel2_stream` | Override AGDC stream configuration in `RedNaviAccel2`. |
+| `rednavi_smu_monitor` | Enable periodic SMU telemetry polling (temperatures, clocks, power, fan RPM) published in IORegistry (`1`: enable). |
+| `rednavi_thermal_mode` | SMU thermal/fan policy mode on Navi 33 (`0`: VBIOS default, `1`: cooler active fan curve). |
+| `rednavi_thermal_allow_unverified` | Allow SMU thermal policy writes on boards without `write_ok` (`1`: enable). |
+| `rednavi_fan_mode` | Override Navi 33 fan control mode (`0`: auto, `1`: active curve). |
+
 ## No longer used
 
 - `rednavi_keep_boot_fb`: no kext reads it. Remove it.
