@@ -113,7 +113,7 @@ static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t) {
 }
 
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
-    if (!t || !t->rtTex) return;
+    if (!t || !t->rtTex || t->zeroCopy) return;
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
     const uint8_t *src = (const uint8_t *)t->srcRaw;
@@ -124,8 +124,12 @@ static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
     if (!src) return;
     char err[256] = "";
     const uint64_t total = (t->h > 1 ? (t->h - 1) * t->srcBpr : 0) + t->w * (t->texel ? t->texel : 4);
-    api->texture_replace_region(t->rtTex, 0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1,
-                                0, 0, src, total, (uint64_t)t->srcBpr, 0, err, sizeof(err));
+    if (api->texture_replace_region(t->rtTex, 0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1,
+                                    0, 0, src, total, (uint64_t)t->srcBpr, 0, err, sizeof(err)) != 0) {
+        static atomic_int said;
+        if (atomic_fetch_add(&said, 1) < 12)
+            rn_log("m2v-rt sync_srcraw_in(%lux%lu pf=%lu) failed: %s", (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, err);
+    }
 }
 
 // ---------------- Direct Display Scanout Bridge (RedNaviAccel2, Pipe 0 + Pipe 1) ----------------
@@ -1084,11 +1088,22 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (rp->nt > 0 && rp->tex[0]) {
                 RedNaviMTLTexture *r0 = rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0];
                 if (r0->displayScan && r0->rtScanRoot) {
-                    scanSrc = r0->rtScanRoot;
-                    scanSrcPf = (r0->pf == MTLPixelFormatBGRA8Unorm_sRGB) ? MTLPixelFormatBGRA8Unorm : r0->pf;
-                    scanW = r0->w;
-                    scanH = r0->h;
-                    scanId = r0->surf ? (uint32_t)IOSurfaceGetID(r0->surf) : 0u;
+                    // Match legacy compute.m: a 0-draw Clear pass or a pass containing only ColorFill draws
+                    // is CoreDisplay clearing a surface before drawing into it, NOT a finished frame to flip.
+                    BOOL onlyFills = (rp->draws.count > 0 ? YES : (rp->rtLoad[0] == 2u));
+                    for (RNDraw *dk in rp->draws) {
+                        if (!dk->pso || !dk->pso->names[1] || ![dk->pso->names[1] hasPrefix:@"ColorFill"]) {
+                            onlyFills = NO;
+                            break;
+                        }
+                    }
+                    if (!onlyFills) {
+                        scanSrc = r0->rtScanRoot;
+                        scanSrcPf = (r0->pf == MTLPixelFormatBGRA8Unorm_sRGB) ? MTLPixelFormatBGRA8Unorm : r0->pf;
+                        scanW = r0->w;
+                        scanH = r0->h;
+                        scanId = r0->surf ? (uint32_t)IOSurfaceGetID(r0->surf) : 0u;
+                    }
                 }
             }
             api->rend_end(renc);

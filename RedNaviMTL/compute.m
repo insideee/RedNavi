@@ -4937,6 +4937,41 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
 static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDescriptor *desc, void *bytes, NSUInteger len, NSUInteger off, NSUInteger bpr, void (^dealloc)(void *, NSUInteger)) {
     static int said;
     if (said < 12) { said++; rn_log("texture over client memory: %lux%lu format %lu, %lu bytes, offset %lu, bytes per row %lu", (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (unsigned long)len, (unsigned long)off, (unsigned long)bpr); }
+    if (rn_m2v_rt_enabled()) {
+        const rn_m2v_rt_api *api = NULL; rn_m2v_rt_device *rtdev = NULL;
+        if (!rn_rt_ensure(&api, &rtdev, NULL)) return nil;
+        const int vf = rn_vk_format_of(desc.pixelFormat);
+        const unsigned tx = vf ? rn_vk_format_texel_bytes(vf) : 4;
+        const NSUInteger tw = MAX((NSUInteger)1, desc.width), th = MAX((NSUInteger)1, desc.height);
+        if (!bytes || bpr < tw * tx || off + (th ? (th - 1) * bpr : 0) + tw * tx > len) {
+            rn_log("texture over client memory: %lux%lu with %u bytes per texel does not fit %lu bytes at offset %lu, bytes per row %lu", (unsigned long)tw, (unsigned long)th, tx, (unsigned long)len, (unsigned long)off, (unsigned long)bpr);
+            return nil;
+        }
+        rn_m2v_rt_tex_desc td;
+        rn_rt_tex_desc_from_mtl(desc, &td, YES);
+        if (!td.usage) td.usage = MTLTextureUsageShaderRead;
+        char err[256] = "";
+        BOOL zc = NO;
+        rn_m2v_rt_texture *rt = NULL;
+        if (!getenv("RN_M2V_NO_ZC") && desc.textureType == MTLTextureType2D && desc.mipmapLevelCount <= 1) {
+            rt = api->texture_import_host(rtdev, bytes, (uint64_t)len, (uint64_t)off, (uint64_t)bpr, &td, err, sizeof(err));
+            if (rt) zc = YES;
+        }
+        if (!rt) {
+            rt = api->texture_create(rtdev, &td, err, sizeof(err));
+            if (!rt) { rn_log("m2v-rt texture over client memory failed: %s", err); return nil; }
+        }
+        RedNaviMTLTexture *t = [RedNaviMTLTexture new];
+        t->rtTex = rt; t->dev = dev; t->pf = desc.pixelFormat;
+        t->w = tw; t->h = th; t->d = MAX((NSUInteger)1, desc.depth);
+        t->ttype = desc.textureType; t->levels_ = MAX((NSUInteger)1, desc.mipmapLevelCount);
+        t->samples_ = MAX((NSUInteger)1, desc.sampleCount); t->alen = MAX((NSUInteger)1, desc.arrayLength);
+        t->usage_ = desc.usage; t->texel = tx; t->zeroCopy = zc;
+        t->srcRaw = (uint8_t *)bytes + off; t->srcBase = bytes; t->srcLen = len; t->srcBpr = bpr;
+        if (dealloc) t->srcDealloc = [dealloc copy];
+        if (!zc) rn_rt_sync_srcraw_in(t);
+        return t;
+    }
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] initWithDevice:dev descriptor:desc];
     if (!t) return nil;
     if (!bytes || bpr < t->w * t->texel || off + (t->h ? (t->h - 1) * bpr : 0) + t->w * t->texel > len) {
@@ -4945,8 +4980,7 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
     }
     t->srcRaw = (uint8_t *)bytes + off; t->srcBase = bytes; t->srcLen = len; t->srcBpr = bpr;
     if (dealloc) t->srcDealloc = [dealloc copy];
-    if (t->rtTex) rn_rt_sync_srcraw_in(t);
-    else [t syncFromBuffer];
+    [t syncFromBuffer];
     return t;
 }
 
