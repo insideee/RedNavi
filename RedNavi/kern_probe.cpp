@@ -549,8 +549,8 @@ private:
     volatile uint32_t govFastBoostable {0}, submitBurstHint {0};
     volatile uint32_t burstWakePending {0}, burstWakeOpen {0}, burstWakeRefs {0};
     uint32_t burstWakeCount {0};
-    volatile uint64_t lastAnySubmitNs {0}, prevBurstSubmitNs {0};
-    volatile uint32_t rapidGfxSubmits {0};
+    volatile uint64_t lastAnySubmitNs {0}, prevComputeSubmitNs {0}, prevGfxSubmitNs {0};
+    volatile uint32_t rapidComputeSubmits {0}, rapidGfxSubmits {0};
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
     uint32_t uclkTopMhz {0}, uclkLowMhz {0}, uclkReasserts {0};
     bool uclkAuto {false}, uclkLocked {false};
@@ -7086,14 +7086,15 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
 // created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
-// Adaptive GPU fence poll preserving 202ca6b's ~2.0 ms spin ceiling before 1 ms sleeps (`ms` counts only sleeps):
-//   0..15: 16 x 2 us (32 us), 16..47: 32 x 5 us (192 us), 48..107: 60 x 15 us (1092 us), 108..143: 36 x 25 us (1992 us).
+// Adaptive GPU fence poll (~1.0 ms = 992 us spin ceiling before 1 ms sleeps; `ms` counts only sleeps):
+//   0..15: 16 x 2 us (32 us), 16..47: 32 x 5 us (192 us), 48..87: 40 x 15 us (792 us), 88..95: 8 x 25 us (992 us).
+#define RN_WAIT_SPIN_LIMIT 96u
 #define RN_WAIT_STEP(spins, ms) do { \
-    if ((spins) < 16)       { IODelay(2);  (spins)++; } \
-    else if ((spins) < 48)  { IODelay(5);  (spins)++; } \
-    else if ((spins) < 108) { IODelay(15); (spins)++; } \
-    else if ((spins) < 144) { IODelay(25); (spins)++; } \
-    else                    { IOSleep(1);  (ms)++;    } \
+    if ((spins) < 16)                      { IODelay(2);  (spins)++; } \
+    else if ((spins) < 48)                 { IODelay(5);  (spins)++; } \
+    else if ((spins) < 88)                 { IODelay(15); (spins)++; } \
+    else if ((spins) < RN_WAIT_SPIN_LIMIT) { IODelay(25); (spins)++; } \
+    else                                   { IOSleep(1);  (ms)++;    } \
 } while (0)
 
 struct RNLockGuard {
@@ -7463,9 +7464,9 @@ class IOAccelRedNaviClient : public IOUserClient {
             : nullptr;
         waiters++;
         IOLockUnlock(lock);
-        if (fenceBase && spins < 144) {
+        if (fenceBase && spins < RN_WAIT_SPIN_LIMIT) {
             const volatile uint32_t *const fw = reinterpret_cast<const volatile uint32_t *>(fenceBase + ringOf(waitSeq) * 8);
-            for (uint32_t k = 0; k < 8 && spins < 144; ++k) {
+            for (uint32_t k = 0; k < 8 && spins < RN_WAIT_SPIN_LIMIT; ++k) {
                 RN_WAIT_STEP(spins, ms);
                 if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE) ||
                     !__atomic_load_n(&gpuOwner->gpuLive, __ATOMIC_ACQUIRE) ||
@@ -9576,6 +9577,10 @@ void RedNaviProbe::powerStart() {
         __atomic_store_n(&submitBurstHint, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&burstWakeOpen, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&prevComputeSubmitNs, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&prevGfxSubmitNs, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&rapidComputeSubmits, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&rapidGfxSubmits, 0u, __ATOMIC_RELAXED);
         burstWakeCount = 0;
         fanCtrl.configure(fanArg);
         smuRunningLow = read("smu-info", "running_lo_arg");
@@ -9674,18 +9679,25 @@ void RedNaviProbe::powerStatus(const char *status) {
 }
 
 void RedNaviProbe::notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t ibDwords, uint64_t nowNs) {
+    (void)ibDwords;
     __atomic_store_n(&lastAnySubmitNs, nowNs, __ATOMIC_RELAXED);
     if (isCompositorClient) return;
     bool isBurst = false;
-    const uint64_t prev = __atomic_exchange_n(&prevBurstSubmitNs, nowNs, __ATOMIC_RELAXED);
     if (!gfx) {
-        if (ibDwords >= 256u || (prev != 0 && nowNs >= prev && (nowNs - prev) <= 15000000ull)) {
-            isBurst = true;
+        // Require >= 4 consecutive non-GFX compute submits each within dt <= 8 ms.
+        const uint64_t prev = __atomic_exchange_n(&prevComputeSubmitNs, nowNs, __ATOMIC_RELAXED);
+        if (prev != 0 && nowNs >= prev && (nowNs - prev) <= 8000000ull) {
+            const uint32_t n = __atomic_add_fetch(&rapidComputeSubmits, 1u, __ATOMIC_RELAXED);
+            if (n >= 3u) isBurst = true;
+        } else {
+            __atomic_store_n(&rapidComputeSubmits, 0u, __ATOMIC_RELAXED);
         }
     } else {
-        if (prev != 0 && nowNs >= prev && (nowNs - prev) <= 10000000ull) {
+        // Require >= 10 consecutive non-compositor GFX submits each within dt <= 4 ms.
+        const uint64_t prev = __atomic_exchange_n(&prevGfxSubmitNs, nowNs, __ATOMIC_RELAXED);
+        if (prev != 0 && nowNs >= prev && (nowNs - prev) <= 4000000ull) {
             const uint32_t n = __atomic_add_fetch(&rapidGfxSubmits, 1u, __ATOMIC_RELAXED);
-            if (n >= 5u) isBurst = true;
+            if (n >= 9u) isBurst = true;
         } else {
             __atomic_store_n(&rapidGfxSubmits, 0u, __ATOMIC_RELAXED);
         }

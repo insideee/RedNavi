@@ -372,6 +372,53 @@ int main() {
         assert(cmdCount == 2 &&
                cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
                cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 0xFFFFu);
+
+        // 8b. Dynamic-Idle Wallpaper Regression Test:
+        // (a) burstHint enters Burst immediately from Idle or Desktop,
+        // (b) continuous burstHint=true at loadPct=23% (<= 25% Desktop ceiling) does NOT pin Burst:
+        //     expires cleanly after 1.6 s (kBurstHoldSamples=8) into Desktop (SoftMin=255, SoftMax=1250)
+        //     and stays in Desktop without bouncing even if burstHint remains true at 23%,
+        // (c) once burstHint clears (or load > 25%), burstHint re-arms and continuous loadPct=60% holds Burst cleanly.
+        gov2.burstHold = 0;
+        for (u32 i = 0; i < kIdleEntrySamples; ++i) {
+            assert(gov2.tick(idle, 1, false, rx7600Send, false, false));
+        }
+        assert(gov2.band == ThermalBand::Idle && lastMaxFreq == 650 && lastMinFreq == 255);
+
+        // (a) burstHint enters Burst immediately from Idle!
+        rn_smu13_metrics aerial23 = makeSample(10, 52, 60, 44, 1250, 1100, 38);
+        assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+
+        // (b) Continuous burstHint=true at loadPct=23% counts down 7 hold ticks and drops to Desktop on tick 8 (1.6 s)!
+        for (u32 i = 0; i < kBurstHoldSamples - 1; ++i) {
+            assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+            assert(gov2.band == ThermalBand::Burst);
+        }
+        clearLog();
+        assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Desktop && lastMinFreq == 255 && lastMaxFreq == 1250);
+        assert(cmdCount == 2 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 1250u);
+        // Stays in Desktop (no 1.6 s sawtooth bounce) if noisy 23% burstHint continues:
+        for (int i = 0; i < 5; ++i) {
+            assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+            assert(gov2.band == ThermalBand::Desktop && lastMinFreq == 255 && lastMaxFreq == 1250);
+        }
+
+        // One quiet tick (burstHint=false) re-arms instant burstHint entry from Desktop:
+        assert(gov2.tick(aerial23, 20, false, rx7600Send, true, false));
+        assert(gov2.band == ThermalBand::Desktop && gov2.canFastBoost());
+        assert(gov2.tick(aerial23, 20, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+
+        // (c) Continuous compute load at loadPct=60% holds Burst indefinitely even without burstHint!
+        rn_smu13_metrics heavy60 = makeSample(11, 68, 79, 145, 2890, 2100, 75);
+        for (int i = 0; i < 20; ++i) {
+            assert(gov2.tick(heavy60, 60, true, rx7600Send, true, false));
+            assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+        }
     }
 
     // 8. SMU 13.0.7 OverDriveTable_t hardware fan curve: validates readback, uploads, verifies, restores boot table.

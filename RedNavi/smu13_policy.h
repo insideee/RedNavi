@@ -316,9 +316,13 @@ struct ThermalGovernor {
     u32 appliedMhz = 0, appliedMinMhz = 0;
     u32 targetMhz = 0, targetMinMhz = 0;
     bool maxApplied = false, minApplied = false, forceReapply = false;
+    bool burstSuppressed = false;
     int error = 0;
 
-    void pause() { idleTicks = burstHold = cooling = good = 0; }
+    void pause() {
+        idleTicks = burstHold = cooling = good = 0;
+        burstSuppressed = false;
+    }
 
     void resetApplied() {
         appliedMhz = 0;
@@ -330,11 +334,18 @@ struct ThermalGovernor {
 
     bool canFastBoost() const {
         return mode == ControlMode::Apply && !error && good >= 3 && ceilingMhz != 0 &&
-               !isThermalBand(band) && band != ThermalBand::Burst;
+               !isThermalBand(band) && band != ThermalBand::Burst && !burstSuppressed;
     }
 
     void decideDynamic(u32 loadPct, bool pending, bool recentSubmit, bool burstHint) {
-        if (burstHint || loadPct > kMediumBusyCeilingPct) {
+        if (!burstHint || loadPct > kDesktopBusyCeilingPct) {
+            burstSuppressed = false;
+        }
+        // burstHint enters Burst instantly out of Idle/Desktop/Medium, but once already in Burst
+        // it only refreshes burstHold when measured load exceeds Desktop ceiling (> 25%).
+        const bool allowHint = burstHint && !burstSuppressed &&
+                               (band != ThermalBand::Burst || loadPct > kDesktopBusyCeilingPct);
+        if (loadPct > kMediumBusyCeilingPct || allowHint) {
             band = ThermalBand::Burst;
             burstHold = kBurstHoldSamples;
             idleTicks = 0;
@@ -346,6 +357,9 @@ struct ThermalGovernor {
                 band = ThermalBand::Burst;
                 idleTicks = 0;
                 return;
+            }
+            if (burstHint && loadPct <= kDesktopBusyCeilingPct) {
+                burstSuppressed = true;
             }
         }
         if (loadPct > kDesktopBusyCeilingPct) {
@@ -551,7 +565,7 @@ struct ThermalGovernor {
     template <class Send>
     bool boostNow(Send send) {
         if (mode != ControlMode::Apply || error || good < 3 || !ceilingMhz) return !error;
-        if (isThermalBand(band)) return true;
+        if (isThermalBand(band) || burstSuppressed) return true;
         band = ThermalBand::Burst;
         burstHold = kBurstHoldSamples;
         idleTicks = 0;
