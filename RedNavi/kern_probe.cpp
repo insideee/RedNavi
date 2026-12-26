@@ -92,6 +92,10 @@
 #include "hdmi_mode.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
 #include "smu13.h"
+#include "smu13_policy.h"
+#ifndef RN_HWID_THM
+#define RN_HWID_THM 3
+#endif
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOUserClient.h>
@@ -436,14 +440,24 @@ private:
     void hpdStart();
     // Power telemetry: once a second the SMU's metrics table, published as "smu-power" (needs the features of rednavi_smu_enable=1; boot-arg rednavi_power_watch=0 turns it off).
     // It is the only sender of SMU messages once the card is up.
+    IOWorkLoop *powerLoop {nullptr};
     IOTimerEventSource *powerTimer {nullptr};
-    bool smuEnabled {false};
+    rn_smu13::MetricsMonitor smuMonitor {};
+    rn_smu13::ThermalGovernor thermalGov {};
+    rn_smu13::LoadTracker jobLoad {};
+    rn_smu13::FanController fanCtrl {};
+    uint32_t smuRunningLow {~0u};
+    bool smuEnabled {false}, gfxPinRequested {false}, managedPower {false};
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
-    uint32_t uclkTopMhz {0}, uclkLowMhz {0};
+    uint32_t uclkTopMhz {0}, uclkLowMhz {0}, uclkReasserts {0};
     bool uclkAuto {false}, uclkLocked {false};
     void uclkApply(bool lock);
+    int uclkReassertLocked(const char *why);
     void powerStart();
+    void powerStop();
+    void powerStatus(const char *status);
     void powerStep();
+    void powerStepManaged();
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
     void publishUtilization();
@@ -5764,17 +5778,294 @@ void RedNaviProbe::hpdStart() {
     if (hpdTimer && wl->addEventSource(hpdTimer) == kIOReturnSuccess) { hpdStep(); IOLog("RedNavi: HPD watch running\n"); }
 }
 
+int RedNaviProbe::uclkReassertLocked(const char *why) {
+    if (!smuEnabled || !uclkLocked || !uclkTopMhz) return 0;
+    uint32_t result = 0, resp = 0;
+    const int rc = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | uclkTopMhz, &result, &resp, 100000);
+    uclkReasserts++;
+    if (uclkReasserts <= 8u || (uclkReasserts % 60u) == 0u)
+        IOLog("RedNavi: UCLK floor re-assert %u MHz (%s, #%u): rc %d resp 0x%x\n", uclkTopMhz, why ? why : "?", uclkReasserts, rc, resp);
+    return rc;
+}
+
+static uint64_t rn_smu_now_ns() { uint64_t t = 0, ns = 0; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
+
 void RedNaviProbe::powerStart() {
+    if (powerTimer) return;
+    const bool isNavi33 = asic && strcmp(asic->name, "Navi 33") == 0;
+    uint32_t monArg = 0, thermalArg = 0, allowUnverified = 0, fanArg = 0;
+    bootArg("rednavi_smu_monitor", &monArg, sizeof(monArg));
+    bootArg("rednavi_thermal_mode", &thermalArg, sizeof(thermalArg));
+    bootArg("rednavi_thermal_allow_unverified", &allowUnverified, sizeof(allowUnverified));
+    bootArg("rednavi_fan_mode", &fanArg, sizeof(fanArg));
+    managedPower = isNavi33 || monArg == 2 || thermalArg != 0 || fanArg != 0;
+
     uint32_t arg = 1;
     bootArg("rednavi_power_watch", &arg, sizeof(arg));
-    if (!smuEnabled || arg == 0 || powerTimer) return;
-    IOWorkLoop *wl = getWorkLoop();
-    if (!wl) return;
-    powerTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+    if (!smuEnabled || (managedPower && !smuLock) || arg == 0 || (managedPower && arg != 1)) {
+        if (managedPower) powerStatus(arg != 1 ? "disabled" : "SMU unavailable");
+        return;
+    }
+    if (managedPower) {
+        auto read = [this](const char *group, const char *key) -> uint32_t {
+            OSObject *gobj = copyProperty(group);
+            OSDictionary *dict = OSDynamicCast(OSDictionary, gobj);
+            OSNumber *value = dict ? OSDynamicCast(OSNumber, dict->getObject(key)) : nullptr;
+            const uint32_t out = value ? value->unsigned32BitValue() : ~0u;
+            if (gobj) gobj->release();
+            return out;
+        };
+        removeProperty("smu-power-diagnostic");
+        removeProperty("smu-power-errno");
+        removeProperty("smu-policy-status");
+        removeProperty("smu-fan-status");
+        removeProperty("smu-fan-errno");
+        ipBase(RN_HWID_THM, &gpu.reg_offset[RN_THM_HWIP][0][0]);
+        if (const char *reason = smuMonitor.start(gpu, kRNVramMcBase, isNavi33 ? 0x40u : 0u, read)) {
+            powerStatus(reason);
+            return;
+        }
+        jobLoad = {};
+        thermalGov = {};
+        fanCtrl.configure(fanArg);
+        smuRunningLow = read("smu-info", "running_lo_arg");
+        thermalGov.mode = rn_smu13::selectControlMode(
+            thermalArg, gfxPinRequested, smuRunningLow,
+            smuMonitor.provisional, allowUnverified == 1);
+        if (thermalArg && thermalGov.mode == rn_smu13::ControlMode::Off) {
+            setProperty("smu-policy-status",
+                        smuMonitor.provisional && !allowUnverified
+                            ? "blocked: unverified driver_if_version (pmfw auto stays active)"
+                            : "blocked: check mode, DPM, throttlers and static pin");
+        }
+        if (fanCtrl.enabled)
+            setProperty("smu-fan-status", "armed: thm-manual-curve");
+        setProperty("smu-telemetry-provisional", smuMonitor.provisional ? kOSBooleanTrue : kOSBooleanFalse);
+        powerStatus("priming");
+        powerLoop = IOWorkLoop::workLoop();
+    }
+    IOWorkLoop *wl = managedPower ? powerLoop : getWorkLoop();
+    if (wl) powerTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
         RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
-        if (self) self->powerStep();
+        if (!self || self->isInactive()) return;
+        if (self->managedPower) self->powerStepManaged();
+        else self->powerStep();
     });
-    if (powerTimer && wl->addEventSource(powerTimer) == kIOReturnSuccess) powerTimer->setTimeoutMS(1000);
+    if (powerTimer && wl->addEventSource(powerTimer) == kIOReturnSuccess) {
+        if (powerTimer->setTimeoutMS(rn_smu13::kSamplePeriodMs) == kIOReturnSuccess) return;
+        wl->removeEventSource(powerTimer);
+    }
+    OSSafeReleaseNULL(powerTimer);
+    OSSafeReleaseNULL(powerLoop);
+    if (managedPower) powerStatus("timer unavailable");
+}
+
+void RedNaviProbe::powerStop() {
+    if (powerTimer) {
+        IOWorkLoop *wl = powerLoop ? powerLoop : getWorkLoop();
+        powerTimer->disable();
+        powerTimer->cancelTimeout();
+        if (wl) wl->removeEventSource(powerTimer);  // drain before freeing smuLock
+        OSSafeReleaseNULL(powerTimer);
+    }
+    if (managedPower && pci && regs && gpuLive && smuLock) {
+        const uint16_t required = kIOPCICommandMemorySpace | kIOPCICommandBusMaster;
+        const uint16_t command = pci->configRead16(kIOPCIConfigCommand);
+        if (command != 0xffff && (command & required) == required) {
+            IOLockLock(smuLock);
+            auto send = [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+                return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
+            };
+            fanCtrl.restoreOdAuto([this](const rn_smu13_0_7_od_table *in) {
+                return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, in);
+            });
+            fanCtrl.restoreAuto(&gpu, send);
+            if (thermalGov.appliedMhz) {
+                (void)send(PPSMC_MSG_SetSoftMaxByFreq, 0xFFFFu, nullptr);
+                thermalGov.appliedMhz = 0;
+            }
+            IOLockUnlock(smuLock);
+        }
+    }
+    OSSafeReleaseNULL(powerLoop);
+}
+
+void RedNaviProbe::powerStatus(const char *status) {
+    removeProperty("smu-power");
+    setProperty("smu-power-status", status);
+}
+
+void RedNaviProbe::powerStepManaged() {
+    using namespace rn_smu13;
+    const uint16_t required = kIOPCICommandMemorySpace | kIOPCICommandBusMaster;
+    const uint16_t command = pci->configRead16(kIOPCIConfigCommand);
+    if (command == 0xffff || (command & required) != required || !regs || !gpuLive || !smuLock) {
+        powerStatus("device unavailable");
+        return;
+    }
+    rn_smu13_metrics m {};
+    IOLockLock(smuLock);
+    const SampleResult result = smuMonitor.sample(&gpu, m);
+    IOLockUnlock(smuLock);
+    if (result != SampleResult::Fresh && result != SampleResult::Priming) {
+        thermalGov.pause();
+        jobLoad = {};
+        if (result != SampleResult::Stale) {
+            IOLockLock(smuLock);
+            const bool wasOd = fanCtrl.odActive;
+            fanCtrl.restoreOdAuto([this](const rn_smu13_0_7_od_table *in) {
+                return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, in);
+            });
+            if (wasOd) (void)uclkReassertLocked("od-restore");
+            fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+                return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
+            });
+            IOLockUnlock(smuLock);
+        }
+        if (result == SampleResult::Failed)
+            setProperty("smu-power-errno", static_cast<uint64_t>(-smuMonitor.error), 32);
+        powerStatus(result == SampleResult::Failed ? "transfer failed" :
+                    result == SampleResult::Invalid ? "invalid metrics" :
+                    result == SampleResult::Stalled ? "counter stalled" : "waiting for new metrics");
+        if (OSDictionary *diag = OSDictionary::withCapacity(12)) {
+            smuMonitor.diagnostics(m, [diag](const char *key, uint32_t value) { rnPublishOne(diag, key, value); });
+            setProperty("smu-power-diagnostic", diag);
+            diag->release();
+        }
+        if (result != SampleResult::Stale) return;
+    }
+    if (result == SampleResult::Fresh) {
+        publishUtilization();
+        const uint64_t now = rn_smu_now_ns();
+        const auto busy = __atomic_load_n(&gpuBusyTotalNs, __ATOMIC_RELAXED);
+        const uint32_t load = jobLoad.update(now, static_cast<uint64_t>(busy));
+        auto sendFn = [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+            return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
+        };
+        if (thermalGov.mode != ControlMode::Off) {
+            bool pending = true;
+            if (queueLock && IOLockTryLock(queueLock)) {
+                pending = false;
+                for (uint32_t v = 1; v <= kVmSpaces; ++v) {
+                    if (vmClient[v] && !vmClient[v]->idle()) { pending = true; break; }
+                }
+                IOLockUnlock(queueLock);
+            }
+            IOLockLock(smuLock);
+            const bool ok = thermalGov.tick(m, load, pending, sendFn);
+            if (!ok && thermalGov.appliedMhz) {
+                (void)sendFn(PPSMC_MSG_SetSoftMaxByFreq, 0xFFFFu, nullptr);
+                thermalGov.appliedMhz = 0;
+            }
+            IOLockUnlock(smuLock);
+            if (!ok) {
+                setProperty("smu-power-errno", static_cast<uint64_t>(-thermalGov.error), 32);
+                setProperty("smu-policy-status", "policy failed (clock control disabled; fan/telemetry active)");
+                thermalGov.mode = ControlMode::Off;
+            }
+        }
+        auto readOdFn = [this](rn_smu13_0_7_od_table *outOd) {
+            return rn_smu13_read_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, outOd);
+        };
+        auto writeOdFn = [this](const rn_smu13_0_7_od_table *inOd) {
+            return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, inOd);
+        };
+        const bool isSmu1307 = asic && asic->mp1.major == 13 && asic->mp1.minor == 0 && asic->mp1.rev == 7;
+        bool fanOk = true;
+        bool publishOd = false;
+        IOLockLock(smuLock);
+        if (fanCtrl.odActive) {
+            fanOk = fanCtrl.applyOdCurve(smuRunningLow, false, readOdFn, writeOdFn);
+        } else {
+            fanOk = fanCtrl.apply(&gpu, smuRunningLow, m.temperature[1], false, sendFn);
+            if (!fanOk && fanCtrl.error == -ERANGE && isSmu1307) {
+                fanCtrl.failed = false;
+                fanCtrl.error = 0;
+                fanOk = fanCtrl.applyOdCurve(smuRunningLow, false, readOdFn, writeOdFn);
+                publishOd = true;
+                if (fanCtrl.odActive) {
+                    (void)uclkReassertLocked("od-fan-curve");
+                    thermalGov.appliedMhz = 0;  // re-apply GFXCLK soft-max cleanly on next tick if PMFW reset soft limits
+                }
+            }
+        }
+        if (uclkLocked && uclkTopMhz >= 200u && m.currClock[2] > 0u && m.currClock[2] + 100u < uclkTopMhz) {
+            (void)uclkReassertLocked("watchdog");
+        }
+        IOLockUnlock(smuLock);
+        if (publishOd && fanCtrl.odReadOk) {
+            auto pubOd = [this](const char *prop, const rn_smu13_0_7_od_table &od) {
+                if (OSDictionary *d = OSDictionary::withCapacity(20)) {
+                    rnPublishOne(d, "feature_mask", od.featureCtrlMask);
+                    rnPublishOne(d, "fan_mode", od.fanMode);
+                    rnPublishOne(d, "zero_rpm", od.fanZeroRpmEnable);
+                    rnPublishOne(d, "zero_rpm_stop_c", od.fanZeroRpmStopTemp);
+                    rnPublishOne(d, "min_pwm", od.fanMinimumPwm);
+                    rnPublishOne(d, "target_temp_c", od.fanTargetTemperature);
+                    static const char *const tk[6] = {"t0","t1","t2","t3","t4","t5"};
+                    static const char *const pk[6] = {"p0","p1","p2","p3","p4","p5"};
+                    for (unsigned i = 0; i < 6; i++) {
+                        rnPublishOne(d, tk[i], od.fanLinearTempPoints[i]);
+                        rnPublishOne(d, pk[i], od.fanLinearPwmPoints[i]);
+                    }
+                    setProperty(prop, d);
+                    d->release();
+                }
+            };
+            pubOd("smu-od-boot", fanCtrl.bootOd);
+            if (fanCtrl.odActive) pubOd("smu-od-active", fanCtrl.activeOd);
+        }
+        if (!fanOk) {
+            setProperty("smu-fan-status", isSmu1307 ? "fallback: pmfw-auto (od fan curve rejected)" : "fallback: pmfw-auto (thm fan control rejected)");
+            setProperty("smu-fan-errno", static_cast<uint64_t>(-fanCtrl.error), 32);
+        } else if (fanCtrl.odActive) {
+            setProperty("smu-fan-status", "active: od-fan-curve");
+            removeProperty("smu-fan-errno");
+        } else if (fanCtrl.manualActive) {
+            setProperty("smu-fan-status", "active: thm-manual-curve");
+        }
+        const bool fanOverrideAllowed = fanCtrl.enabled ? !fanCtrl.failed
+                                                        : canOverrideFan(smuMonitor.driverIf, smuMonitor.refDriverIf, smuRunningLow);
+
+        OSDictionary *out = OSDictionary::withCapacity(32);
+        bool complete = out != nullptr;
+        auto add = [&](const char *key, uint64_t v) {
+            if (!complete) return;
+            OSNumber *n = OSNumber::withNumber(v, 64);
+            complete = n && out->setObject(key, n);
+            OSSafeReleaseNULL(n);
+        };
+        publishFields(m, now, smuMonitor, add);
+        if (load <= 100) add("completed_jobs_pct", load);
+        add("policy_mode", static_cast<uint32_t>(thermalGov.mode));
+        add("policy_band", static_cast<uint32_t>(thermalGov.band));
+        if (thermalGov.floorMhz) add("gfxclk_dpm_min_mhz", thermalGov.floorMhz);
+        if (thermalGov.ceilingMhz) add("gfxclk_dpm_max_mhz", thermalGov.ceilingMhz);
+        if (thermalGov.appliedMhz) add("gfxclk_requested_max_mhz", thermalGov.appliedMhz);
+        add("fan_target_pwm_pct", fanCtrl.lastTargetPwm);
+        if (fanCtrl.appliedPwm != kFanAuto) add("fan_applied_pwm_pct", fanCtrl.appliedPwm);
+        if (fanCtrl.duty100) add("fan_duty100", fanCtrl.duty100);
+        add("uclk_locked", uclkLocked ? 1u : 0u);
+        if (uclkReasserts) add("uclk_reasserts", uclkReasserts);
+        add("fan_override_allowed", fanOverrideAllowed ? 1u : 0u);
+        if (complete) {
+            OSString *cm = OSString::withCString(counterModeName(smuMonitor.counterMode));
+            OSString *fm = OSString::withCString(fanModeName(fanCtrl.mode()));
+            complete = cm && fm && out->setObject("counter_mode", cm) && out->setObject("fan_mode", fm);
+            OSSafeReleaseNULL(cm);
+            OSSafeReleaseNULL(fm);
+        }
+        const bool published = complete && setProperty("smu-power", out);
+        OSSafeReleaseNULL(out);
+        if (!published) {
+            powerStatus("publication failed");
+            return;
+        }
+        removeProperty("smu-power-diagnostic");
+        setProperty("smu-power-status", "active");
+    }
+    if (!isInactive() && powerTimer->setTimeoutMS(kSamplePeriodMs) != kIOReturnSuccess)
+        powerStatus("timer unavailable");
 }
 
 // "% GPU" of a process in Activity Monitor is the "Device Utilization %" of the accelerator's PerformanceStatistics times the process's share of the GPU time (seen with the
@@ -6357,7 +6648,7 @@ void RedNaviProbe::stop(IOService *provider) {
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
-    if (powerTimer) { powerTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(powerTimer); powerTimer->release(); powerTimer = nullptr; }
+    powerStop();
     if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
