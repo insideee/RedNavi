@@ -403,6 +403,80 @@ static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
     return (r && r->n) ? r : NULL;
 }
 
+@interface RNRTBufBox : NSObject {
+@public
+    rn_m2v_rt_buffer *buf;
+    IOSurfaceRef surf;
+}
+@end
+@implementation RNRTBufBox
+- (void)dealloc {
+    if (buf && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->buffer_destroy(buf);
+    buf = NULL;
+    if (surf) { CFRelease(surf); surf = NULL; }
+}
+@end
+
+#define RN_RT_IOSURF_BUF_CAP 48
+typedef struct {
+    uint32_t sid;
+    void *base;
+    size_t allocSz;
+    __strong RNRTBufBox *box;
+} RNRTIoSurfBufEntry;
+
+static RNRTIoSurfBufEntry g_rt_iobufs[RN_RT_IOSURF_BUF_CAP];
+static unsigned g_rt_iobuf_count;
+
+// Cache host-imported rt::Buffer per IOSurface so multiple MTLTexture wrappers (e.g. usage 0x5
+// RenderTarget + usage 0x1 ShaderRead, or per-frame re-wraps of the same surface) share the
+// exact same BlockId in metal2vulkan-runtime's over.rs (ensuring write-back/read-in coherency
+// and avoiding repeated RN_UC_BO_USERPTR kernel page-wiring stalls).
+static id rn_rt_iosurf_buf_acquire(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
+                                   IOSurfaceRef io, void *base, size_t allocSz,
+                                   rn_m2v_rt_buffer **outBuf, char *err, size_t errlen) {
+    if (outBuf) *outBuf = NULL;
+    if (!api || !rtdev || !io || !base || !allocSz) return nil;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
+    if (!sid) return nil;
+    @synchronized ([RNRTBufBox class]) {
+        for (unsigned i = 0; i < g_rt_iobuf_count; i++) {
+            if (g_rt_iobufs[i].sid == sid && g_rt_iobufs[i].base == base && g_rt_iobufs[i].allocSz == allocSz) {
+                RNRTIoSurfBufEntry hit = g_rt_iobufs[i];
+                if (i + 1 < g_rt_iobuf_count) {
+                    for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
+                    g_rt_iobufs[g_rt_iobuf_count - 1] = hit;
+                }
+                if (outBuf) *outBuf = hit.box->buf;
+                return hit.box;
+            }
+        }
+        // Remove any stale entry with the same sid or overlapping base before importing fresh.
+        for (unsigned i = 0; i < g_rt_iobuf_count; ) {
+            if (g_rt_iobufs[i].sid == sid || g_rt_iobufs[i].base == base) {
+                for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
+                g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
+                g_rt_iobuf_count--;
+            } else {
+                i++;
+            }
+        }
+        rn_m2v_rt_buffer *rb = api->buffer_import_host(rtdev, base, (uint64_t)allocSz, err, errlen);
+        if (!rb) return nil;
+        RNRTBufBox *box = [RNRTBufBox new];
+        box->buf = rb;
+        box->surf = (IOSurfaceRef)CFRetain(io);
+        if (g_rt_iobuf_count >= RN_RT_IOSURF_BUF_CAP) {
+            for (unsigned j = 0; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
+            g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
+            g_rt_iobuf_count--;
+        }
+        g_rt_iobufs[g_rt_iobuf_count++] = (RNRTIoSurfBufEntry){ sid, base, allocSz, box };
+        if (outBuf) *outBuf = box->buf;
+        return box;
+    }
+}
+
 @interface RNRTTexBox : NSObject {
 @public
     rn_m2v_rt_texture *tex;
@@ -1134,6 +1208,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             rn_m2v_rt_rend_enc *renc = api->rend_begin(rcb, &pd, err, sizeof(err));
             if (!renc) { [cb fail:[NSString stringWithFormat:@"m2v-rt rend_begin: %s", err]]; break; }
 
+            uint32_t prevBufMask[2] = {0, 0}, prevTexMask[2] = {0, 0}, prevSampMask[2] = {0, 0};
             for (RNDraw *dw in rp->draws) {
                 if (!dw->pso || dw->pso->discard) continue;
                 if (!dw->pso->rtPso) { [cb fail:@"m2v-rt: draw without runtime render PSO"]; break; }
@@ -1159,28 +1234,37 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 api->rend_set_stencil_ref(renc, dw->ds.front.ref, dw->ds.back.ref);
 
                 for (unsigned st = 0; st < 2; st++) {
+                    uint32_t newBuf = 0, newTex = 0, newSamp = 0;
                     for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+                        const uint32_t bit = 1u << i;
                         if (dw->bufs[st][i] && dw->bufs[st][i]->rtBuf) {
                             api->rend_set_buffer(renc, st, dw->bufs[st][i]->rtBuf, dw->offs[st][i], i, err, sizeof(err));
+                            newBuf |= bit;
                         } else if (dw->bytesAt[st][i]) {
                             api->rend_set_bytes(renc, st, dw->bytesAt[st][i].bytes, dw->bytesAt[st][i].length, i, err, sizeof(err));
-                        } else {
+                            newBuf |= bit;
+                        } else if (prevBufMask[st] & bit) {
                             api->rend_set_buffer(renc, st, NULL, 0, i, err, sizeof(err));
                         }
                         if (dw->texs[st][i] && dw->texs[st][i]->rtTex) {
                             if (api->rend_set_texture(renc, st, dw->texs[st][i]->rtTex, i, err, sizeof(err)) != 0)
                                 rn_log("m2v-rt set_texture(%u,%u) failed: %s", st, i, err);
-                        } else {
+                            newTex |= bit;
+                        } else if (prevTexMask[st] & bit) {
                             api->rend_set_texture(renc, st, NULL, i, err, sizeof(err));
                         }
                         if (i < 16) {
                             if (dw->samps[st][i] && dw->samps[st][i]->rtSamp) {
                                 api->rend_set_sampler(renc, st, dw->samps[st][i]->rtSamp, i, err, sizeof(err));
-                            } else {
+                                newSamp |= bit;
+                            } else if (prevSampMask[st] & bit) {
                                 api->rend_set_sampler(renc, st, NULL, i, err, sizeof(err));
                             }
                         }
                     }
+                    prevBufMask[st] = newBuf;
+                    prevTexMask[st] = newTex;
+                    prevSampMask[st] = newSamp;
                 }
 
                 int rc;

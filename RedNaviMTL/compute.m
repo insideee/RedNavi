@@ -47,6 +47,7 @@ static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t);
 static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot, __strong id *outOwner, __strong id *outRootOwner);
+static id rn_rt_iosurf_buf_acquire(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, void *base, size_t allocSz, rn_m2v_rt_buffer **outBuf, char *err, size_t errlen);
 static unsigned rn_rt_scan_head_for(uint32_t surfId, size_t w, size_t h, BOOL *outShouldPresent);
 static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error);
 static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, NSError **error);
@@ -864,6 +865,7 @@ static void rn_park_touch(void) {
     rn_m2v_rt_texture *rtScanRoot;                           // RN_M2V_RT=1 direct scanout BGRA8 Private VRAM card copy root
     id rtTexOwner;                                           // retains RNRTTexBox for borrowed scanout textures
     id rtScanRootOwner;                                      // retains RNRTTexBox for scanout root texture
+    id rtBufOwner;                                           // retains RNRTBufBox for pooled IOSurface host buffer
     BOOL rtTexBorrowed;                                      // YES when rtTex is owned by the per-IOSurface scanout cache
     BOOL rtFallbackBufCopy;                                  // YES when texture_create_over_buffer fell back to a copy texture
     id<MTLDevice> dev;
@@ -1079,9 +1081,20 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
             if (base && pbase && allocSz && pbpr && (uintptr_t)pbase >= (uintptr_t)base) {
                 const uint64_t poff = (uint64_t)((uintptr_t)pbase - (uintptr_t)base);
-                rtTex = api->texture_import_host(rtdev, base, (uint64_t)allocSz, poff, (uint64_t)pbpr, &td, err, sizeof(err));
-                if (rtTex) zeroCopy = YES;
-                else if (getenv("RN_LOG_V2")) rn_log("m2v-rt iosurface zero-copy import fallback: %s", err);
+                rn_m2v_rt_buffer *ioBuf = NULL;
+                id ioBox = rn_rt_iosurf_buf_acquire(api, rtdev, io, base, allocSz, &ioBuf, err, sizeof(err));
+                if (ioBox && ioBuf) {
+                    rtTex = api->texture_create_over_buffer(rtdev, ioBuf, &td, poff, (uint64_t)pbpr, err, sizeof(err));
+                    if (rtTex) {
+                        rtBufOwner = ioBox;
+                        zeroCopy = YES;
+                    }
+                }
+                if (!rtTex) {
+                    rtTex = api->texture_import_host(rtdev, base, (uint64_t)allocSz, poff, (uint64_t)pbpr, &td, err, sizeof(err));
+                    if (rtTex) zeroCopy = YES;
+                    else if (getenv("RN_LOG_V2")) rn_log("m2v-rt iosurface zero-copy import fallback: %s", err);
+                }
             }
         }
         if (!rtTex) {
@@ -4986,14 +4999,9 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
         BOOL zc = NO;
         rn_m2v_rt_texture *rt = NULL;
         if (!getenv("RN_M2V_NO_ZC") && desc.textureType == MTLTextureType2D) {
-            if (desc.mipmapLevelCount > 1) {
-                rt = api->texture_import_host_tiled(rtdev, bytes, (uint64_t)len, (uint64_t)off, (uint64_t)bpr, &td, err, sizeof(err));
-                if (rt) zc = YES;
-                else rn_log("m2v-rt tiled client texture(%lux%lu mips=%lu pf=%lu) fallback: %s", (unsigned long)tw, (unsigned long)th, (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.pixelFormat, err);
-            } else {
-                rt = api->texture_import_host(rtdev, bytes, (uint64_t)len, (uint64_t)off, (uint64_t)bpr, &td, err, sizeof(err));
-                if (rt) zc = YES;
-            }
+            rt = api->texture_import_host_tiled(rtdev, bytes, (uint64_t)len, (uint64_t)off, (uint64_t)bpr, &td, err, sizeof(err));
+            if (rt) zc = YES;
+            else if (desc.mipmapLevelCount > 1) rn_log("m2v-rt tiled client texture(%lux%lu mips=%lu pf=%lu) fallback: %s", (unsigned long)tw, (unsigned long)th, (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.pixelFormat, err);
         }
         if (!rt) {
             rt = api->texture_create(rtdev, &td, err, sizeof(err));
