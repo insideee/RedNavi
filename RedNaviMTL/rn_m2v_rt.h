@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 8u
+#define RN_M2V_RT_ABI_VERSION 9u
 #define RN_M2V_OVER_HOST_IN_PLACE 1u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
@@ -144,6 +144,12 @@ typedef struct {
     uint32_t             clear_stencil;
     uint32_t             render_target_width;
     uint32_t             render_target_height;
+    uint32_t             depth_level;
+    uint32_t             depth_slice;
+    uint32_t             stencil_level;
+    uint32_t             stencil_slice;
+    uint8_t              open_gl_mode;
+    uint8_t              _pad_gl[3];
 } rn_m2v_rt_pass_desc;
 
 typedef void (*rn_m2v_rt_done_fn)(void *ctx, int status, const char *msg);

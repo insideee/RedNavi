@@ -229,8 +229,8 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
             if (!abi_fn) {
                 snprintf(g_rt_err, sizeof(g_rt_err), "missing symbol rn_m2v_rt_abi_version");
                 g_rt_state = -1;
-            } else if (abi < 6u || abi > RN_M2V_RT_ABI_VERSION) {
-                snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected 6..%u",
+            } else if (abi < 9u || abi > RN_M2V_RT_ABI_VERSION) {
+                snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected 9..%u",
                          abi, RN_M2V_RT_ABI_VERSION);
                 g_rt_state = -1;
             } else if (load_all_syms(h, abi) != 0) {

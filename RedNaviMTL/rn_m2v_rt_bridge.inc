@@ -1954,6 +1954,7 @@ static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *
     RedNaviMTLRenderPipelineState *p = [RedNaviMTLRenderPipelineState new];
     p->rtPso = rpso;
     p->dev = dev;
+    p->openglClip = (rd.opengl_depth_clip != 0);
     p->discard = !desc.rasterizationEnabled;
     p->names[0] = vfn->name;
     p->names[1] = ffn ? ffn->name : nil;
@@ -2140,7 +2141,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                         if (root->surf && !root->zeroCopy && !(root->rtVisitFlags & RN_RTV_WRITE)) { root->rtVisitFlags |= RN_RTV_WRITE; if (nSurfWritten < RN_RT_SCAN_CAP) s_surfWritten[nSurfWritten++] = root; }
                     }
                     if (root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
-                        (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
+                        (!root->usage_ || (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) &&
                         !(root->rtVisitFlags & RN_RTV_ZWRITE)) {
                         root->rtVisitFlags |= RN_RTV_ZWRITE;
                         if (nSurfZeroWritten < RN_RT_SCAN_CAP) s_surfZeroWritten[nSurfZeroWritten++] = root;
@@ -2241,7 +2242,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                     if (root->surf && !root->zeroCopy && !(root->rtVisitFlags & RN_RTV_WRITE)) { root->rtVisitFlags |= RN_RTV_WRITE; if (nSurfWritten < RN_RT_SCAN_CAP) s_surfWritten[nSurfWritten++] = root; }
                 }
                 if (root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
-                    (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
+                    (!root->usage_ || (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) &&
                     !(root->rtVisitFlags & RN_RTV_ZWRITE)) {
                     root->rtVisitFlags |= RN_RTV_ZWRITE;
                     if (nSurfZeroWritten < RN_RT_SCAN_CAP) s_surfZeroWritten[nSurfZeroWritten++] = root;
@@ -2287,7 +2288,6 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                     if (wr && root->surf && !root->zeroCopy && !(root->rtVisitFlags & RN_RTV_WRITE)) { root->rtVisitFlags |= RN_RTV_WRITE; if (nSurfWritten < RN_RT_SCAN_CAP) s_surfWritten[nSurfWritten++] = root; }
                 }
                 if (wr && root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
-                    (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
                     !(root->rtVisitFlags & RN_RTV_ZWRITE)) {
                     root->rtVisitFlags |= RN_RTV_ZWRITE;
                     if (nSurfZeroWritten < RN_RT_SCAN_CAP) s_surfZeroWritten[nSurfZeroWritten++] = root;
@@ -2570,16 +2570,27 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             }
             if (rp->depthTex && rp->depthTex->rtTex) {
                 pd.depth_texture = rp->depthTex->rtTex;
+                pd.depth_level = rp->rtDepthLevel;
+                pd.depth_slice = rp->rtDepthSlice;
                 pd.depth_load = rp->rtDepthLoad;
                 pd.depth_store = rp->rtDepthStore;
                 pd.clear_depth = rp->depthValue;
             }
             if (rp->rtStencilTex && rp->rtStencilTex->rtTex) {
                 pd.stencil_texture = rp->rtStencilTex->rtTex;
+                pd.stencil_level = rp->rtStencilLevel;
+                pd.stencil_slice = rp->rtStencilSlice;
                 pd.stencil_load = rp->rtStencilLoad;
                 pd.stencil_store = rp->rtStencilStore;
                 pd.clear_stencil = rp->stencilValue;
             }
+            BOOL useOpenGLMode = rp->rtOpenGLMode;
+            if (!useOpenGLMode) {
+                for (RNDraw *dk in rp->draws) {
+                    if (dk->pso && dk->pso->openglClip) { useOpenGLMode = YES; break; }
+                }
+            }
+            pd.open_gl_mode = useOpenGLMode ? 1u : 0u;
             if (rp->draws.count == 0) {
                 BOOL keepPass = (pd.depth_texture && pd.depth_load == 2u) ||
                                 (pd.stencil_texture && pd.stencil_load == 2u);
@@ -2614,8 +2625,22 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             rn_m2v_rt_texture *lastTex[2][RN_MTL_SLOTS];
             rn_m2v_rt_sampler *lastSamp[2][16];
 
-            const uint32_t defScW = (rp->nt > 0 && rp->tex[0]) ? (uint32_t)rp->tex[0]->w : 0u;
-            const uint32_t defScH = (rp->nt > 0 && rp->tex[0]) ? (uint32_t)rp->tex[0]->h : 0u;
+            uint32_t defScW = 0u, defScH = 0u;
+            for (unsigned i = 0; i < rp->nt && i < 8; i++) {
+                if (rp->tex[i]) {
+                    defScW = (uint32_t)MAX((NSUInteger)1, rp->tex[i]->w >> rp->rtLevel[i]);
+                    defScH = (uint32_t)MAX((NSUInteger)1, rp->tex[i]->h >> rp->rtLevel[i]);
+                    break;
+                }
+            }
+            if (!defScW && !defScH && rp->depthTex) {
+                defScW = (uint32_t)MAX((NSUInteger)1, rp->depthTex->w >> rp->rtDepthLevel);
+                defScH = (uint32_t)MAX((NSUInteger)1, rp->depthTex->h >> rp->rtDepthLevel);
+            }
+            if (!defScW && !defScH && rp->rtStencilTex) {
+                defScW = (uint32_t)MAX((NSUInteger)1, rp->rtStencilTex->w >> rp->rtStencilLevel);
+                defScH = (uint32_t)MAX((NSUInteger)1, rp->rtStencilTex->h >> rp->rtStencilLevel);
+            }
 
             for (RNDraw *dw in rp->draws) {
                 if (!dw->pso || dw->pso->discard) continue;
@@ -2642,8 +2667,14 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 }
                 if (dw->hasViewport) {
                     if (!lastHasVp || memcmp(dw->viewport, lastVp, sizeof(lastVp)) != 0) {
+                        // In OpenGL mode, AppleMetalOpenGLRenderer passes glDepthRange(n, f) verbatim as
+                        // (znear, zfar), whereas metal2vulkan computes min_depth = 2 * znear - zfar.
+                        // Remap znear to 0.5 * (n + f) so Vulkan receives [n, f] with negativeOneToOne.
+                        const double vpNear = useOpenGLMode
+                            ? 0.5 * (dw->viewport[4] + dw->viewport[5])
+                            : dw->viewport[4];
                         if (api->rend_set_viewport(renc, dw->viewport[0], dw->viewport[1], dw->viewport[2],
-                                                   dw->viewport[3], dw->viewport[4], dw->viewport[5], err, sizeof(err)) != 0)
+                                                   dw->viewport[3], vpNear, dw->viewport[5], err, sizeof(err)) != 0)
                             rn_log("m2v-rt set_viewport failed: %s", err);
                         lastHasVp = YES;
                         memcpy(lastVp, dw->viewport, sizeof(lastVp));

@@ -2170,6 +2170,13 @@ static inline RNDraw *rn_draw_acquire(void) {
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
+- (BOOL)readsDepth { return ds.depth_test && ds.depth_cmp != MTLCompareFunctionAlways; }
+- (BOOL)writesDepth { return ds.depth_write != 0; }
+- (BOOL)readsStencil { return ds.stencil_test != 0; }
+- (BOOL)writesStencil {
+    return (ds.front.write_mask && (ds.front.fail != 0 || ds.front.depth_fail != 0 || ds.front.pass != 0)) ||
+           (ds.back.write_mask && (ds.back.fail != 0 || ds.back.depth_fail != 0 || ds.back.pass != 0));
+}
 @end
 
 // Selectors that Metal and its clients send to the plug-in's objects and that the plug-in does not implement (private SPI of the Apple classes: -[MTLTexture protectionOptions] from
@@ -2221,6 +2228,8 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     uint32_t areaW, areaH;                           // renderTargetWidth/Height when smaller than the attachments (0: the whole attachment): the clear and the draws stay inside
     uint32_t rtLevel[8], rtSlice[8], rtLoad[8], rtStore[8];
     uint32_t rtDepthLoad, rtDepthStore, rtStencilLoad, rtStencilStore;
+    uint32_t rtDepthLevel, rtDepthSlice, rtStencilLevel, rtStencilSlice;
+    BOOL rtOpenGLMode;
     RedNaviMTLTexture *rtStencilTex;
     NSMutableArray<RNDraw *> *draws;
 }
@@ -4435,9 +4444,12 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     if ((rn_diag && rn_env_log_buffers())) rn_log("render pass encoder on command buffer %p, thread %p", self, (void *)pthread_self());
     RNRenderPass *rp = [RNRenderPass new];
     rp->draws = [NSMutableArray new];
+    if ([d respondsToSelector:@selector(openGLModeEnabled)]) {
+        rp->rtOpenGLMode = ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(openGLModeEnabled));
+    }
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
-        if (!ca.texture) break;
+        if (!ca.texture) continue;
         if (![ca.texture isKindOfClass:[RedNaviMTLTexture class]]) { rn_log("renderCommandEncoder: attachment %lu is not a RedNavi texture", (unsigned long)i); return nil; }
         rp->tex[i] = (RedNaviMTLTexture *)ca.texture;
         // A pass into a lower mipmap level: QuartzCore's glass on macOS 26 draws each level of its blur pyramid into level n of one texture, sampling level n - 1 with an explicit LOD.
@@ -4467,6 +4479,8 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     if (rn_m2v_rt_enabled()) {
         if (d.depthAttachment.texture && [d.depthAttachment.texture isKindOfClass:[RedNaviMTLTexture class]]) {
             rp->depthTex = (RedNaviMTLTexture *)d.depthAttachment.texture;
+            rp->rtDepthLevel = (uint32_t)d.depthAttachment.level;
+            rp->rtDepthSlice = (uint32_t)d.depthAttachment.slice;
             rp->rtDepthLoad = (uint32_t)d.depthAttachment.loadAction;
             rp->rtDepthStore = (uint32_t)d.depthAttachment.storeAction;
             rp->depthValue = (float)d.depthAttachment.clearDepth;
@@ -4474,6 +4488,8 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         }
         if (d.stencilAttachment.texture && [d.stencilAttachment.texture isKindOfClass:[RedNaviMTLTexture class]]) {
             rp->rtStencilTex = (RedNaviMTLTexture *)d.stencilAttachment.texture;
+            rp->rtStencilLevel = (uint32_t)d.stencilAttachment.level;
+            rp->rtStencilSlice = (uint32_t)d.stencilAttachment.slice;
             rp->rtStencilLoad = (uint32_t)d.stencilAttachment.loadAction;
             rp->rtStencilStore = (uint32_t)d.stencilAttachment.storeAction;
             rp->stencilValue = d.stencilAttachment.clearStencil;
@@ -4511,11 +4527,21 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (!sc) { rn_log("renderCommandEncoder: no scratch target for a depth-only pass %lux%lu", (unsigned long)rp->depthTex->w, (unsigned long)rp->depthTex->h); return nil; }
         rp->tex[0] = sc; rp->nt = 1;
     }
-    if (!rp->nt) { rn_log("renderCommandEncoder: no colour or depth attachment"); return nil; }
-    // The render area: QuartzCore's blur chains draw each level into the top left corner of one texture with loadAction Clear and the pass limited to that corner (macOS 26 glass).
-    if (d.renderTargetWidth && d.renderTargetHeight && (d.renderTargetWidth < rp->tex[0]->w || d.renderTargetHeight < rp->tex[0]->h)) {
-        rp->areaW = (uint32_t)d.renderTargetWidth; rp->areaH = (uint32_t)d.renderTargetHeight;
-        static int said; if (said++ < 12) rn_log("render pass with a render area of %lux%lu in a %lux%lu attachment (clear %d)", (unsigned long)d.renderTargetWidth, (unsigned long)d.renderTargetHeight, (unsigned long)rp->tex[0]->w, (unsigned long)rp->tex[0]->h, rp->clear[0]);
+    if (!rp->nt && !(rn_m2v_rt_enabled() && (rp->depthTex || rp->rtStencilTex))) { rn_log("renderCommandEncoder: no colour or depth attachment"); return nil; }
+    RedNaviMTLTexture *firstAtt = nil;
+    uint32_t firstLvl = 0;
+    for (unsigned i = 0; i < rp->nt && i < 8; i++) {
+        if (rp->tex[i]) { firstAtt = rp->tex[i]; firstLvl = rp->rtLevel[i]; break; }
+    }
+    if (!firstAtt && rp->depthTex) { firstAtt = rp->depthTex; firstLvl = rp->rtDepthLevel; }
+    if (!firstAtt && rp->rtStencilTex) { firstAtt = rp->rtStencilTex; firstLvl = rp->rtStencilLevel; }
+    if (firstAtt && d.renderTargetWidth && d.renderTargetHeight) {
+        const NSUInteger fw = MAX((NSUInteger)1, firstAtt->w >> firstLvl);
+        const NSUInteger fh = MAX((NSUInteger)1, firstAtt->h >> firstLvl);
+        if (d.renderTargetWidth < fw || d.renderTargetHeight < fh) {
+            rp->areaW = (uint32_t)d.renderTargetWidth; rp->areaH = (uint32_t)d.renderTargetHeight;
+            static int said; if (said++ < 12) rn_log("render pass with a render area of %lux%lu in a %lux%lu attachment (clear %d)", (unsigned long)d.renderTargetWidth, (unsigned long)d.renderTargetHeight, (unsigned long)fw, (unsigned long)fh, rp->clear[0]);
+        }
     }
     return (id)[[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:self pass:rp];
 }
@@ -4526,7 +4552,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     rn_vk_target tg[8];
     BOOL direct = NO;
     rn_vk_image *directRoot = NULL;
-    for (unsigned i = 0; i < rp->nt; i++) { tg[i] = (rn_vk_target){rp->tex[i]->img, rp->clear[i], {rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]}, !rp->store[i]}; tg[i].area_w = rp->areaW; tg[i].area_h = rp->areaH;
+    for (unsigned i = 0; i < rp->nt; i++) { if (!rp->tex[i]) { tg[i] = (rn_vk_target){0}; continue; } tg[i] = (rn_vk_target){rp->tex[i]->img, rp->clear[i], {rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]}, !rp->store[i]}; tg[i].area_w = rp->areaW; tg[i].area_h = rp->areaH;
         if (rp->resolve[i] && rp->resolve[i]->img && rp->tex[i]->img && rn_vk_image_samples(rp->tex[i]->img) > 1) tg[i].resolve = rp->resolve[i]->img;   // resolved on the card after the pass
         RedNaviMTLTexture *rt = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
         const uint32_t rtid = rt->surf ? (uint32_t)IOSurfaceGetID(rt->surf) : 0u;
@@ -4550,7 +4576,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         }
     }
     if ((rn_diag && rn_env_log_draws()))
-        for (unsigned i = 0; i < rp->nt; i++) rn_log("pass: target %u %lux%lu/%lu %s %s clear (%.2f %.2f %.2f %.2f), %lu draws", i, (unsigned long)rp->tex[i]->w, (unsigned long)rp->tex[i]->h, (unsigned long)rp->tex[i]->pf, rp->tex[i]->parent ? "view" : "texture", rp->clear[i] ? "with" : "no", rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3], (unsigned long)nd);
+        for (unsigned i = 0; i < rp->nt; i++) if (rp->tex[i]) rn_log("pass: target %u %lux%lu/%lu %s %s clear (%.2f %.2f %.2f %.2f), %lu draws", i, (unsigned long)rp->tex[i]->w, (unsigned long)rp->tex[i]->h, (unsigned long)rp->tex[i]->pf, rp->tex[i]->parent ? "view" : "texture", rp->clear[i] ? "with" : "no", rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3], (unsigned long)nd);
     {   // /Users/Shared/rednavi-probe-display: what the render passes into display-sized surfaces are (which one CoreDisplay's final pass is), the first few of each kind
         static unsigned said; struct stat pst;
         if (said < 14 && rp->tex[0] && rp->tex[0]->surf && rp->tex[0]->w == 1920 && rp->tex[0]->h == 1080 && rn_diag && stat("/Users/Shared/rednavi-probe-display", &pst) == 0) {
@@ -4668,11 +4694,11 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     { RedNaviMTLTexture *r0 = rp->nt ? (rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0]) : NULL; if (r0 && r0->displayScan) { atomic_fetch_add(&g_pscan, 1); if (!direct) atomic_fetch_add(&g_pnodirect, 1); } }
     rn_vk_snap_on = 0; rn_vk_snap_small = 0;
     rn_ph(1, phv);
-    if (!rc) rn_locator_note(rp, rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0]);
+    if (!rc && rp->nt && rp->tex[0]) rn_locator_note(rp, rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0]);
     if (!bad && !rc) for (unsigned i = 0; i < rp->nt; i++)
-        if (rp->resolve[i] && rp->resolve[i]->img && rp->tex[i]->img && !tg[i].resolve && rn_vk_batch_copy(vk, rp->tex[i]->img, rp->resolve[i]->img) != 0)   // a resolve from a texture of one sample is a copy
+        if (rp->tex[i] && rp->resolve[i] && rp->resolve[i]->img && rp->tex[i]->img && !tg[i].resolve && rn_vk_batch_copy(vk, rp->tex[i]->img, rp->resolve[i]->img) != 0)   // a resolve from a texture of one sample is a copy
             rn_log("pass: resolve of attachment %u into %lux%lu format %lu failed (size or format differs from %lux%lu format %lu)", i, (unsigned long)rp->resolve[i]->w, (unsigned long)rp->resolve[i]->h, (unsigned long)rp->resolve[i]->pf, (unsigned long)rp->tex[i]->w, (unsigned long)rp->tex[i]->h, (unsigned long)rp->tex[i]->pf);
-    if (!bad && !rc && rp->nt) {
+    if (!bad && !rc && rp->nt && rp->tex[0]) {
         BOOL dump = rn_passdump_on();
         const BOOL smallPass = rp->tex[0] && (size_t)rp->tex[0]->w * rp->tex[0]->h < 40000;      // icon, glyph and menu passes (64x64, 160x64, 352x64 ...) have a budget of their own: they used up the main one before a window was drawn, but a tab or hover layer can be one of them
         if (dump && smallPass && g_pd_small-- <= 0) dump = NO;
@@ -4690,7 +4716,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             directPasses++;
         }
     }
-    if (!bad && !rc && rn_diag && getenv("RN_DUMP_PASSES") && rp->nt && rp->tex[0]->texel == 4 && rp->store[0]) {   // debugging: every pass's first target as a PNG in the directory named by the variable
+    if (!bad && !rc && rn_diag && getenv("RN_DUMP_PASSES") && rp->nt && rp->tex[0] && rp->tex[0]->texel == 4 && rp->store[0]) {   // debugging: every pass's first target as a PNG in the directory named by the variable
         static unsigned seq;
         RedNaviMTLTexture *t = rp->tex[0];
         rn_vk_batch_sync(vk);                                           // the pass is only recorded; its pixels reach the host copy when the batch has run
@@ -4935,7 +4961,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 - (void)eachTextureOf:(id)rec draws:(BOOL)draws note:(void (^)(RedNaviMTLTexture *, BOOL))note {      // draws NO: without the textures the draws sample, for callers that look for written ones
         if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
-            for (unsigned i = 0; i < rp->nt; i++) { note(rp->tex[i], rp->store[i]); if (rp->resolve[i]) note(rp->resolve[i], YES); }
+            for (unsigned i = 0; i < rp->nt; i++) { if (rp->tex[i]) note(rp->tex[i], rp->store[i]); if (rp->resolve[i]) note(rp->resolve[i], YES); }
             if (!draws) return;
             __unsafe_unretained RNDraw *pv = nil;
             for (__unsafe_unretained RNDraw *dw in rp->draws) {
@@ -5009,6 +5035,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
                     RNRenderPass *rp = rec;
                     for (unsigned i = 0; i < rp->nt; i++) {
                         RedNaviMTLTexture *t = rp->tex[i];
+                        if (!t) continue;
                         rn_log("trace: pass target %u: %lux%lu format %lu%s, %lu draws, %s%s, clear %.2f %.2f %.2f %.2f", i, (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, t->surf ? " (IOSurface)" : "",
                                (unsigned long)rp->draws.count, rp->clear[i] ? "cleared" : "loaded", rp->store[i] ? ", stored" : "", rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]);
                     }
