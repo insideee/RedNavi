@@ -45,9 +45,9 @@ static inline BOOL rn_rt_ensure(const rn_m2v_rt_api **out_api, rn_m2v_rt_device 
 static inline uint32_t rn_rt_storage_mode_from_opts(MTLResourceOptions o);
 static inline void rn_rt_tex_desc_from_mtl(MTLTextureDescriptor *desc, rn_m2v_rt_tex_desc *out, BOOL forceShared);
 static uint64_t rn_rt_region_byte_span(MTLRegion r, NSUInteger bpr, NSUInteger bpi, unsigned texel);
-static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t);
+static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t, BOOL *drainedAsync, int selfQ);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
-static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t);
+static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t, BOOL *drainedAsync, int selfQ);
 static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot, __strong id *outOwner, __strong id *outRootOwner);
 static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz, uint64_t poff, uint64_t pbpr, uint32_t rawDescUsage, BOOL isDispScan, const rn_m2v_rt_tex_desc *td, rn_m2v_rt_texture **outTex, __strong id *outTexOwner, __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled, uint32_t *outSeed, char *err, size_t errlen);
 static uint64_t rn_rt_scan_gen_bump(unsigned head, uint32_t sid);
@@ -887,6 +887,8 @@ static void rn_park_touch(void) {
     MTLTextureType rtViewType;
     NSRange rtViewLevels, rtViewSlices;
     BOOL rtHasSwz;
+    uint64_t rtSrcRawHash;
+    BOOL rtSrcRawHasHash;
     id<MTLDevice> dev;
     MTLPixelFormat pf;
     NSUInteger w, h, d;                              // d: depth of a 3D texture, else 1
@@ -1123,7 +1125,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         const int vf = rn_vk_format_of(desc.pixelFormat);
         texel = vf ? rn_vk_format_texel_bytes(vf) : 4;
         surf = (IOSurfaceRef)CFRetain(io); surfPlane = pl;
-        if (!zeroCopy) rn_rt_sync_iosurface_in(self);
+        if (!zeroCopy) rn_rt_sync_iosurface_in(self, NULL, 0);
         return self;
     }
     const size_t planes = IOSurfaceGetPlaneCount(io);
@@ -1554,6 +1556,8 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
             rn_log("m2v-rt replaceRegion failed: %s", err);
         }
         RedNaviMTLTexture *root = parent ? parent : self;
+        self->rtSrcRawHasHash = NO;
+        root->rtSrcRawHasHash = NO;
         if (root->surf && root->zeroCopy) {
             if (IOSurfaceLock(root->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(root->surf, 0, NULL);
             if (root->rtBufOwner) rn_rt_note_local_write(root->rtBufOwner);
@@ -1595,7 +1599,7 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 - (void)getBytes:(void *)out bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
     if (rtTex && rn_m2v_rt_get_api()) {
         RedNaviMTLTexture *root = parent ? parent : self;
-        if (root->surf) rn_rt_sync_iosurface_in(root);
+        if (root->surf) rn_rt_sync_iosurface_in(root, NULL, 0);
         const uint64_t total = rn_rt_region_byte_span(region, bpr, bpi, texel);
         char err[256] = "";
         if (rn_m2v_rt_get_api()->texture_get_bytes(rtTex, out, total, (uint64_t)bpr, (uint64_t)bpi,
@@ -5306,7 +5310,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         t->texel = vf ? rn_vk_format_texel_bytes(vf) : 4;
         t->srcBuf = self; t->srcOff = offset; t->srcBpr = bytesPerRow;
         t->rtFallbackBufCopy = fellBack;
-        if (fellBack) rn_rt_sync_srcraw_in(t);
+        if (fellBack) rn_rt_sync_srcraw_in(t, NULL, 0);
         return (id<MTLTexture>)t;
     }
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] initWithDevice:dev descriptor:desc];
@@ -5362,7 +5366,7 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
         t->usage_ = desc.usage; t->texel = tx; t->zeroCopy = zc;
         t->srcRaw = (uint8_t *)bytes + off; t->srcBase = bytes; t->srcLen = len; t->srcBpr = bpr;
         if (dealloc) t->srcDealloc = [dealloc copy];
-        if (!zc) rn_rt_sync_srcraw_in(t);
+        if (!zc) rn_rt_sync_srcraw_in(t, NULL, 0);
         return t;
     }
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] initWithDevice:dev descriptor:desc];

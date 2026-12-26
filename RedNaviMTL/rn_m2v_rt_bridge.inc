@@ -70,12 +70,34 @@ static uint64_t rn_rt_region_byte_span(MTLRegion r, NSUInteger bpr, NSUInteger b
     return (d - 1) * eff_bpi + slice_span;
 }
 
-static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t) {
+static void rn_rt_async_drain(uint64_t timeout_ms);
+static _Atomic uint64_t g_rt_srcraw_skips, g_rt_drain_count;
+
+static inline uint64_t rn_rt_fnv1a_64(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static inline void rn_rt_drain_if_needed(BOOL *drainedAsync, RedNaviMTLTexture *t, int selfQ) {
+    if (drainedAsync && !*drainedAsync && atomic_load(&t->queued_) > selfQ) {
+        const uint64_t tDr0 = mach_absolute_time();
+        rn_rt_async_drain(0);
+        atomic_fetch_add(&g_rt_drain_count, 1);
+        __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tDr0, __ATOMIC_RELAXED);
+        *drainedAsync = YES;
+    }
+}
+
+static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t, BOOL *drainedAsync, int selfQ) {
     if (!t || !t->surf || !t->rtTex || t->zeroCopy) return;
     const uint32_t seed = IOSurfaceGetSeed(t->surf);
     if (t->cardValid && t->surfSeed == seed) return;
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
+    rn_rt_drain_if_needed(drainedAsync, t, selfQ);
     if (IOSurfaceLock(t->surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return;
     const size_t planes = IOSurfaceGetPlaneCount(t->surf);
     const void *base = planes ? IOSurfaceGetBaseAddressOfPlane(t->surf, t->surfPlane) : IOSurfaceGetBaseAddress(t->surf);
@@ -112,7 +134,7 @@ static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t) {
     t->cardValid = YES;
 }
 
-static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
+static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t, BOOL *drainedAsync, int selfQ) {
     if (!t || !t->rtTex || t->zeroCopy) return;
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
@@ -121,10 +143,13 @@ static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
     if (!row || !total) return;
 
     const void *uploadPtr = NULL;
+    uint8_t *heapCopy = NULL;
     static pthread_mutex_t scratchMu = PTHREAD_MUTEX_INITIALIZER;
     static uint8_t *scratchBuf = NULL;
     static size_t scratchCap = 0;
     BOOL lockedScratch = NO;
+    BOOL haveHash = NO;
+    uint64_t hash = 0;
 
     if (t->srcRaw) {
         if (total > (128ull << 20)) return;
@@ -150,13 +175,48 @@ static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
                 return;
             }
         }
-        uploadPtr = scratchBuf;
+        if (total <= 65536ull) {
+            uint64_t h = 14695981039346656037ull;
+            if ((uint64_t)t->srcBpr == row || t->h <= 1) {
+                h = rn_rt_fnv1a_64(h, scratchBuf, (size_t)total);
+            } else {
+                for (NSUInteger y = 0; y < t->h; y++) {
+                    h = rn_rt_fnv1a_64(h, scratchBuf + (size_t)y * (size_t)t->srcBpr, (size_t)row);
+                }
+            }
+            hash = h;
+            haveHash = YES;
+            if (t->cardValid && t->rtSrcRawHasHash && hash == t->rtSrcRawHash) {
+                pthread_mutex_unlock(&scratchMu);
+                atomic_fetch_add(&g_rt_srcraw_skips, 1);
+                return;
+            }
+        }
+        if (drainedAsync && !*drainedAsync && atomic_load(&t->queued_) > selfQ) {
+            heapCopy = (uint8_t *)malloc((size_t)total);
+            if (heapCopy) {
+                memcpy(heapCopy, scratchBuf, (size_t)total);
+                pthread_mutex_unlock(&scratchMu);
+                lockedScratch = NO;
+                rn_rt_drain_if_needed(drainedAsync, t, selfQ);
+                uploadPtr = heapCopy;
+            } else {
+                rn_rt_drain_if_needed(drainedAsync, t, selfQ);
+                uploadPtr = scratchBuf;
+            }
+        } else {
+            uploadPtr = scratchBuf;
+        }
     } else if (t->srcBuf && t->srcBuf->rtBuf) {
         const uint8_t *bp = (const uint8_t *)api->buffer_contents(t->srcBuf->rtBuf);
-        if (bp) uploadPtr = bp + t->srcOff;
+        if (bp) {
+            rn_rt_drain_if_needed(drainedAsync, t, selfQ);
+            uploadPtr = bp + t->srcOff;
+        }
     }
     if (!uploadPtr) {
         if (lockedScratch) pthread_mutex_unlock(&scratchMu);
+        if (heapCopy) free(heapCopy);
         return;
     }
 
@@ -164,6 +224,12 @@ static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
     const int rc = api->texture_replace_region(t->rtTex, 0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1,
                                                0, 0, uploadPtr, total, (uint64_t)t->srcBpr, 0, err, sizeof(err));
     if (lockedScratch) pthread_mutex_unlock(&scratchMu);
+    if (heapCopy) free(heapCopy);
+    if (rc == 0 && haveHash) {
+        t->rtSrcRawHash = hash;
+        t->rtSrcRawHasHash = YES;
+        t->cardValid = YES;
+    }
 
     if (rc != 0) {
         static atomic_int said;
@@ -1138,7 +1204,7 @@ static void rn_rt_metrics_report(void) {
         if (!ptb.denom) mach_timebase_info(&ptb);
         const uint64_t gticks = atomic_exchange(&g_rt_gate_wait_ticks, 0);
         const double gateMs = (double)gticks * ptb.numer / ptb.denom / 1e6;
-        rn_log("m2v-rt paths (5s): pipe=%llu scan=%llu sync=%llu (nc=%llu sw=%llu szw=%llu pres=%llu err=%llu noscan=%llu other=%llu) gateWaitMs=%.1f",
+        rn_log("m2v-rt paths (5s): pipe=%llu scan=%llu sync=%llu (nc=%llu sw=%llu szw=%llu pres=%llu err=%llu noscan=%llu other=%llu) gateWaitMs=%.1f drains=%llu srcSkip=%llu",
                (unsigned long long)atomic_exchange(&g_rt_path_pipe, 0),
                (unsigned long long)atomic_exchange(&g_rt_path_scan, 0),
                (unsigned long long)atomic_exchange(&g_rt_path_sync, 0),
@@ -1149,7 +1215,9 @@ static void rn_rt_metrics_report(void) {
                (unsigned long long)atomic_exchange(&g_rt_sync_err, 0),
                (unsigned long long)atomic_exchange(&g_rt_sync_noscan, 0),
                (unsigned long long)atomic_exchange(&g_rt_sync_other, 0),
-               gateMs);
+               gateMs,
+               (unsigned long long)atomic_exchange(&g_rt_drain_count, 0),
+               (unsigned long long)atomic_exchange(&g_rt_srcraw_skips, 0));
     }
 }
 
@@ -1995,10 +2063,13 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         }
     }
 
-    if (nSurfUsed || nNoCopy) {
+    BOOL drainedAsync = NO;
+    if (nNoCopy) {
         const uint64_t tDr0 = mach_absolute_time();
         rn_rt_async_drain(0);
+        atomic_fetch_add(&g_rt_drain_count, 1);
         __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tDr0, __ATOMIC_RELAXED);
+        drainedAsync = YES;
     }
 
     if (nNoCopy) {
@@ -2012,12 +2083,12 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     }
     if (nSurfUsed || nSurfSeedCheck) {
         const uint64_t tSi = mach_absolute_time();
+        const int selfQ = cb->queuedTex ? 1 : 0;
         for (unsigned i = 0; i < nSurfUsed; i++) {
             RedNaviMTLTexture *t = s_surfUsed[i];
-            if (t->surf && !t->zeroCopy) rn_rt_sync_iosurface_in(t);
-            if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t);
+            if (t->surf && !t->zeroCopy) rn_rt_sync_iosurface_in(t, &drainedAsync, selfQ);
+            if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t, &drainedAsync, selfQ);
         }
-        BOOL drainedForDemote = NO;
         for (unsigned i = 0; i < nSurfSeedCheck; i++) {
             RedNaviMTLTexture *t = s_surfSeedCheck[i];
             BOOL demote = (t->rtVisitEpoch == epoch && (t->rtVisitFlags & RN_RTV_DWRITE) != 0);
@@ -2028,11 +2099,12 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 }
             }
             if (demote) {
-                if (!drainedForDemote) {
+                if (!drainedAsync) {
                     const uint64_t tDr0 = mach_absolute_time();
                     rn_rt_async_drain(0);
+                    atomic_fetch_add(&g_rt_drain_count, 1);
                     __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tDr0, __ATOMIC_RELAXED);
-                    drainedForDemote = YES;
+                    drainedAsync = YES;
                 }
                 rn_rt_demote(api, rtdev, t);
             } else {
