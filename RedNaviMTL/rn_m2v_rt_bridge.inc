@@ -116,16 +116,56 @@ static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
     if (!t || !t->rtTex || t->zeroCopy) return;
     const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
     if (!api) return;
-    const uint8_t *src = (const uint8_t *)t->srcRaw;
-    if (!src && t->srcBuf && t->srcBuf->rtBuf) {
+    const uint64_t row = (uint64_t)t->w * (t->texel ? (uint64_t)t->texel : 4ull);
+    const uint64_t total = (t->h > 1 ? (uint64_t)(t->h - 1) * (uint64_t)t->srcBpr : 0ull) + row;
+    if (!row || !total) return;
+
+    const void *uploadPtr = NULL;
+    static pthread_mutex_t scratchMu = PTHREAD_MUTEX_INITIALIZER;
+    static uint8_t *scratchBuf = NULL;
+    static size_t scratchCap = 0;
+    BOOL lockedScratch = NO;
+
+    if (t->srcRaw) {
+        if (total > (128ull << 20)) return;
+        pthread_mutex_lock(&scratchMu);
+        lockedScratch = YES;
+        if ((size_t)total > scratchCap) {
+            uint8_t *nb = (uint8_t *)realloc(scratchBuf, (size_t)total);
+            if (!nb) { pthread_mutex_unlock(&scratchMu); return; }
+            scratchBuf = nb;
+            scratchCap = (size_t)total;
+        }
+        BOOL ok = rn_copy_from_caller(scratchBuf, t->srcRaw, (size_t)total);
+        if (!ok) {
+            // Caller memory may have shrunk or been unmapped on a trailing page: copy readable rows safely.
+            memset(scratchBuf, 0, (size_t)total);
+            NSUInteger copiedRows = 0;
+            for (NSUInteger y = 0; y < t->h; y++) {
+                if (!rn_copy_from_caller(scratchBuf + y * t->srcBpr, t->srcRaw + y * t->srcBpr, (size_t)row)) break;
+                copiedRows++;
+            }
+            if (copiedRows == 0) {
+                pthread_mutex_unlock(&scratchMu);
+                return;
+            }
+        }
+        uploadPtr = scratchBuf;
+    } else if (t->srcBuf && t->srcBuf->rtBuf) {
         const uint8_t *bp = (const uint8_t *)api->buffer_contents(t->srcBuf->rtBuf);
-        if (bp) src = bp + t->srcOff;
+        if (bp) uploadPtr = bp + t->srcOff;
     }
-    if (!src) return;
+    if (!uploadPtr) {
+        if (lockedScratch) pthread_mutex_unlock(&scratchMu);
+        return;
+    }
+
     char err[256] = "";
-    const uint64_t total = (t->h > 1 ? (t->h - 1) * t->srcBpr : 0) + t->w * (t->texel ? t->texel : 4);
-    if (api->texture_replace_region(t->rtTex, 0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1,
-                                    0, 0, src, total, (uint64_t)t->srcBpr, 0, err, sizeof(err)) != 0) {
+    const int rc = api->texture_replace_region(t->rtTex, 0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1,
+                                               0, 0, uploadPtr, total, (uint64_t)t->srcBpr, 0, err, sizeof(err));
+    if (lockedScratch) pthread_mutex_unlock(&scratchMu);
+
+    if (rc != 0) {
         static atomic_int said;
         if (atomic_fetch_add(&said, 1) < 12)
             rn_log("m2v-rt sync_srcraw_in(%lux%lu pf=%lu) failed: %s", (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pf, err);
@@ -1323,7 +1363,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     if (cb->st != MTLCommandBufferStatusError) {
         for (RedNaviMTLBuffer *bf in noCopyUsed) {
             const void *src = api->buffer_contents(bf->rtBuf);
-            if (src && bf->userPtr && bf->len) memcpy(bf->userPtr, src, bf->len);
+            if (src && bf->userPtr && bf->len) (void)rn_copy_to_caller(bf->userPtr, src, bf->len);
         }
         for (RedNaviMTLTexture *t in surfWritten) {
             rn_rt_sync_iosurface_out(t);
