@@ -2749,7 +2749,27 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     else if (cb->presents.count) atomic_fetch_add(&g_rt_sync_pres, 1);
     else if (cb->st == MTLCommandBufferStatusError) atomic_fetch_add(&g_rt_sync_err, 1);
     else if (scanSrc && (!scanStaged || scanDirectCopy || forceSyncScan || rn_rt_no_async_scan())) atomic_fetch_add(&g_rt_sync_noscan, 1);
-    else atomic_fetch_add(&g_rt_sync_other, 1);
+    else {
+        const uint64_t soN = atomic_fetch_add(&g_rt_sync_other, 1);
+        if (soN < 5) {
+            unsigned evW = 0, bKinds = 0, nRP = 0, nDP = 0;
+            char dname[64] = "-";
+            for (id rec in cb->records) {
+                if ([rec isKindOfClass:[RNRenderPass class]]) nRP++;
+                else if ([rec isKindOfClass:[RNEventOp class]]) { if (((RNEventOp *)rec)->wait) evW++; }
+                else if ([rec isKindOfClass:[RNBlit class]]) { const int bk = ((RNBlit *)rec)->kind; if (bk >= 0 && bk < 31) bKinds |= (1u << bk); }
+                else if ([rec isKindOfClass:[RNDispatch class]]) {
+                    nDP++;
+                    RNDispatch *dp = (RNDispatch *)rec;
+                    if (dname[0] == '-' && dp->pso && dp->pso->fname) snprintf(dname, sizeof(dname), "%s", dp->pso->fname.UTF8String);
+                }
+            }
+            rn_log("m2v-rt sync_other #%llu: recs=%lu rp=%u dp=%u(%s) evWait=%u bKinds=0x%x ai=%d po=%d noA=%d scan=%d nc=%u sw=%u szw=%u",
+                   (unsigned long long)soN, (unsigned long)cb->records.count, nRP, nDP, dname, evW, bKinds,
+                   (int)cb->asyncIntermediate_, (int)cb->rtAsyncPipeOnly, noAsyncRt, (int)(scanSrc != NULL),
+                   nNoCopy, nSurfWritten, nSurfZeroWritten);
+        }
+    }
 
     if (cb->st != MTLCommandBufferStatusError) {
         const uint64_t tWait0 = mach_absolute_time();

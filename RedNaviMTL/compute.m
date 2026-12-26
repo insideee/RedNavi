@@ -4247,6 +4247,81 @@ static double rn_media_time(void) { static mach_timebase_info_data_t tb; if (!tb
 static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++ & 63) == 0) v = rn_is_ws() && access("/Users/Shared/rednavi-noasyncflush", F_OK) != 0; return v; }
 // Not unbounded: the first try let WindowServer run ahead of the card until the animation played in slow motion (the display showed frames that were many frames old). Before each flush
 // the one from two flushes back has to be complete, so at most two are in flight (the one being drawn and the one being recorded).
+- (BOOL)rn_rtCanPipeOnlyForeign:(BOOL)foreign gpuOnlyOut:(BOOL *)gpuOnlyOut logDispatches:(BOOL)logDisp {
+    if (presents.count || !records.count) {
+        if (gpuOnlyOut) *gpuOnlyOut = NO;
+        return NO;
+    }
+    BOOL gpuOnly = !foreign;
+    BOOL pipeOk = (rn_m2v_rt_enabled() && rn_is_ws() && !foreign);
+    for (id rec in records) {
+        if ([rec isKindOfClass:[RNRenderPass class]]) continue;
+        if ([rec isKindOfClass:[RNEventOp class]]) {
+            gpuOnly = NO;
+            if (((RNEventOp *)rec)->wait) { pipeOk = NO; }
+            continue;
+        }
+        if ([rec isKindOfClass:[RNBlit class]]) {
+            const int bk = ((RNBlit *)rec)->kind;
+            if (bk == 1) { gpuOnly = NO; pipeOk = NO; break; }
+            if (bk == 6) { gpuOnly = NO; continue; }
+            continue;
+        }
+        if ([rec isKindOfClass:[RNDispatch class]]) {
+            RNDispatch *dp = (RNDispatch *)rec;
+            BOOL privOnly = YES;
+            BOOL managedOk = YES;
+            char bmodes[128] = "";
+            int bmLen = 0;
+            for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+                if (dp->vfts[i]) { privOnly = NO; managedOk = NO; }
+                if (dp->bufs[i]) {
+                    const NSUInteger sm = dp->bufs[i]->options & MTLResourceStorageModeMask;
+                    if (logDisp && bmLen < 100) bmLen += snprintf(bmodes + bmLen, sizeof(bmodes) - (size_t)bmLen, "%s0x%lx", bmLen ? "," : "", (unsigned long)sm);
+                    if (sm != MTLResourceStorageModePrivate || dp->bufs[i]->userPtr) privOnly = NO;
+                    if ((sm != MTLResourceStorageModePrivate && sm != MTLResourceStorageModeManaged) ||
+                        dp->bufs[i]->userPtr || !dp->bufs[i]->rtBuf) {
+                        managedOk = NO;
+                    }
+                }
+                if (dp->texs[i]) {
+                    RedNaviMTLTexture *rt = dp->texs[i]->parent ? dp->texs[i]->parent : dp->texs[i];
+                    if (rt->surf || rt->srcRaw || rt->srcBuf || rt->displayScan) { privOnly = NO; managedOk = NO; }
+                }
+            }
+            if (logDisp && rn_is_ws() && dp->pso && dp->pso->fname) {
+                static os_unfair_lock dlk = OS_UNFAIR_LOCK_INIT;
+                static char seen[16][64];
+                static unsigned seenN;
+                const char *kn = dp->pso->fname.UTF8String;
+                BOOL isNew = NO;
+                os_unfair_lock_lock(&dlk);
+                BOOL found = NO;
+                for (unsigned si = 0; si < seenN; si++) {
+                    if (strncmp(seen[si], kn, 63) == 0) { found = YES; break; }
+                }
+                if (!found && seenN < 16) {
+                    snprintf(seen[seenN++], 64, "%s", kn);
+                    isNew = YES;
+                }
+                os_unfair_lock_unlock(&dlk);
+                if (isNew) {
+                    NSUInteger chN = 0;
+                    @synchronized (completed) { chN = completed.count; }
+                    rn_log("m2v-rt ws-dispatch: %s privOnly=%d mngOk=%d ch=%lu bufModes=[%s]",
+                           kn, (int)privOnly, (int)managedOk, (unsigned long)chN, bmodes[0] ? bmodes : "-");
+                }
+            }
+            if (privOnly) continue;
+            gpuOnly = NO;
+            if (!managedOk) pipeOk = NO;
+            continue;
+        }
+        gpuOnly = NO; pipeOk = NO; break;
+    }
+    if (gpuOnlyOut) *gpuOnlyOut = gpuOnly;
+    return pipeOk;
+}
 - (void)rn_asyncFlush {
     // Pace scanout CBs independently per display head (2 deep per head) so Pipe 0 (144 Hz) never waits on Pipe 1 (60 Hz),
     // and use a 16-slot safety ring for non-scanout intermediate CBs (e.g. macOS 26 Liquid Glass variable-blur mips) so a
@@ -4271,72 +4346,8 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     static int syncFin = -1; static unsigned finN;
     if ((finN++ & 63u) == 0 || syncFin < 0) syncFin = access("/Users/Shared/rednavi-syncfinish", F_OK) == 0;
     if (!syncFin && !presents.count && records.count > 0) {
-        BOOL gpuOnly = !foreign;
-        BOOL pipeOk = (rn_m2v_rt_enabled() && rn_is_ws());
-        for (id rec in records) {
-            if ([rec isKindOfClass:[RNRenderPass class]]) continue;
-            if ([rec isKindOfClass:[RNEventOp class]]) {
-                gpuOnly = NO;
-                if (((RNEventOp *)rec)->wait) { pipeOk = NO; break; }
-                continue;
-            }
-            if ([rec isKindOfClass:[RNBlit class]]) {
-                const int bk = ((RNBlit *)rec)->kind;
-                if (bk != 1 && bk != 6) { continue; }
-                gpuOnly = NO; pipeOk = NO; break;
-            }
-            if ([rec isKindOfClass:[RNDispatch class]]) {
-                RNDispatch *dp = (RNDispatch *)rec;
-                BOOL privOnly = YES;
-                BOOL managedOk = YES;
-                char bmodes[128] = "";
-                int bmLen = 0;
-                for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
-                    if (dp->vfts[i]) { privOnly = NO; managedOk = NO; }
-                    if (dp->bufs[i]) {
-                        const NSUInteger sm = dp->bufs[i]->options & MTLResourceStorageModeMask;
-                        if (bmLen < 100) bmLen += snprintf(bmodes + bmLen, sizeof(bmodes) - (size_t)bmLen, "%s0x%lx", bmLen ? "," : "", (unsigned long)sm);
-                        if (sm != MTLResourceStorageModePrivate || dp->bufs[i]->userPtr) privOnly = NO;
-                        if ((sm != MTLResourceStorageModePrivate && sm != MTLResourceStorageModeManaged) ||
-                            dp->bufs[i]->userPtr || !dp->bufs[i]->rtBuf) {
-                            managedOk = NO;
-                        }
-                    }
-                    if (dp->texs[i]) {
-                        RedNaviMTLTexture *rt = dp->texs[i]->parent ? dp->texs[i]->parent : dp->texs[i];
-                        if (rt->surf || rt->srcRaw || rt->srcBuf || rt->displayScan) { privOnly = NO; managedOk = NO; }
-                    }
-                }
-                if (rn_is_ws() && dp->pso && dp->pso->fname) {
-                    static os_unfair_lock dlk = OS_UNFAIR_LOCK_INIT;
-                    static char seen[16][64];
-                    static unsigned seenN;
-                    const char *kn = dp->pso->fname.UTF8String;
-                    BOOL isNew = NO;
-                    os_unfair_lock_lock(&dlk);
-                    BOOL found = NO;
-                    for (unsigned si = 0; si < seenN; si++) {
-                        if (strncmp(seen[si], kn, 63) == 0) { found = YES; break; }
-                    }
-                    if (!found && seenN < 16) {
-                        snprintf(seen[seenN++], 64, "%s", kn);
-                        isNew = YES;
-                    }
-                    os_unfair_lock_unlock(&dlk);
-                    if (isNew) {
-                        NSUInteger chN = 0;
-                        @synchronized (completed) { chN = completed.count; }
-                        rn_log("m2v-rt ws-dispatch: %s privOnly=%d mngOk=%d ch=%lu bufModes=[%s]",
-                               kn, (int)privOnly, (int)managedOk, (unsigned long)chN, bmodes[0] ? bmodes : "-");
-                    }
-                }
-                if (privOnly) continue;
-                gpuOnly = NO;
-                if (managedOk) continue;
-                pipeOk = NO; break;
-            }
-            gpuOnly = NO; pipeOk = NO; break;
-        }
+        BOOL gpuOnly = NO;
+        const BOOL pipeOk = [self rn_rtCanPipeOnlyForeign:foreign gpuOnlyOut:&gpuOnly logDispatches:YES];
         if (gpuOnly) {
             self->asyncIntermediate_ = YES;
         } else if (pipeOk) {
@@ -4699,6 +4710,21 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.commit", getenv("RN_NO_COMMIT_QOS") ? DISPATCH_QUEUE_SERIAL : dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL); });
     if (st >= MTLCommandBufferStatusCommitted) return;
+    if (!wait && rn_m2v_rt_enabled() && rn_is_ws() && !self->asyncIntermediate_ && !self->rtAsyncPipeOnly) {
+        static int syncFinCA = -1; static unsigned finCAN;
+        if ((finCAN++ & 63u) == 0 || syncFinCA < 0) syncFinCA = access("/Users/Shared/rednavi-syncfinish", F_OK) == 0;
+        if (!syncFinCA) {
+            __block BOOL caForeign = NO;
+            [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) {
+                if (!written || !t) return;
+                RedNaviMTLTexture *rt = t->parent ? t->parent : t;
+                if (rt->surf && !rt->displayScan) caForeign = YES;
+            }];
+            if (!caForeign && [self rn_rtCanPipeOnlyForeign:NO gpuOnlyOut:NULL logDispatches:NO]) {
+                self->rtAsyncPipeOnly = YES;
+            }
+        }
+    }
     commitT = rn_media_time();      // RN_SPAN_EACH: how long the body waited on the queue
     const BOOL onQueue = dispatch_get_specific(g_commit_key) == g_commit_key;
     BOOL waits = NO;
