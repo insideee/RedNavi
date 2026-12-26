@@ -364,50 +364,58 @@ static unsigned g_rt_dvram_count;
 static rn_m2v_rt_texture *g_rt_last_shown[2];
 static size_t g_rt_last_shown_w[2], g_rt_last_shown_h[2];
 static MTLPixelFormat g_rt_last_shown_pf[2];
+static __unsafe_unretained id<MTLDevice> g_rt_scan_dev;
 
-static rn_m2v_rt_render_pso *rn_rt_scanout_convert_pso(id<MTLDevice> dev) {
-    static rn_m2v_rt_render_pso *pso;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+static rn_m2v_rt_render_pso *rn_rt_scanout_convert_pso_for(id<MTLDevice> dev, MTLPixelFormat dstPf) {
+    const int idx = (dstPf == MTLPixelFormatBGR10A2Unorm) ? 1 : 0;
+    static rn_m2v_rt_render_pso *psos[2];
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!psos[idx]) {
         const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
         rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
-        if (!api || !rtdev || !dev) return;
-        NSString *src = @"#include <metal_stdlib>\n"
-                        @"using namespace metal;\n"
-                        @"vertex float4 rn_scan_vs(uint vid [[vertex_id]]) {\n"
-                        @"  float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
-                        @"  return float4(p[vid], 0.0, 1.0);\n"
-                        @"}\n"
-                        @"fragment float4 rn_scan_fs(float4 pos [[position]], texture2d<float> src [[texture(0)]]) {\n"
-                        @"  return src.read(uint2(pos.xy));\n"
-                        @"}\n";
-        NSError *lerr = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&lerr];
-        if (!lib) { rn_log("m2v-rt scanout blit shader compile failed: %s", lerr.localizedDescription.UTF8String); return; }
-        RedNaviMTLFunction *vfn = rn_source_function([lib newFunctionWithName:@"rn_scan_vs"], dev);
-        RedNaviMTLFunction *ffn = rn_source_function([lib newFunctionWithName:@"rn_scan_fs"], dev);
-        if (!vfn || !ffn || !vfn->bitcode.length || !ffn->bitcode.length) return;
-        rn_m2v_rt_render_desc rd;
-        memset(&rd, 0, sizeof(rd));
-        rd.ncolor = 1;
-        rd.sample_count = 1;
-        rd.colors[0].pixel_format = MTLPixelFormatBGRA8Unorm;
-        rd.colors[0].write_mask = MTLColorWriteMaskAll;
-        uint64_t comp_us = 0;
-        char err[256] = "";
-        pso = api->render_pso_create(rtdev,
-                                     vfn->bitcode.bytes, vfn->bitcode.length, vfn->name.UTF8String, NULL, 0,
-                                     ffn->bitcode.bytes, ffn->bitcode.length, ffn->name.UTF8String, NULL, 0,
-                                     &rd, &comp_us, err, sizeof(err));
-        if (!pso) rn_log("m2v-rt scanout blit PSO failed: %s", err);
-    });
-    return pso;
+        if (api && rtdev && dev) {
+            NSString *src = @"#include <metal_stdlib>\n"
+                            @"using namespace metal;\n"
+                            @"vertex float4 rn_scan_vs(uint vid [[vertex_id]]) {\n"
+                            @"  float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+                            @"  return float4(p[vid], 0.0, 1.0);\n"
+                            @"}\n"
+                            @"fragment float4 rn_scan_fs(float4 pos [[position]], texture2d<float> src [[texture(0)]]) {\n"
+                            @"  return src.read(uint2(pos.xy));\n"
+                            @"}\n";
+            NSError *lerr = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&lerr];
+            if (lib) {
+                RedNaviMTLFunction *vfn = rn_source_function([lib newFunctionWithName:@"rn_scan_vs"], dev);
+                RedNaviMTLFunction *ffn = rn_source_function([lib newFunctionWithName:@"rn_scan_fs"], dev);
+                if (vfn && ffn && vfn->bitcode.length && ffn->bitcode.length) {
+                    rn_m2v_rt_render_desc rd;
+                    memset(&rd, 0, sizeof(rd));
+                    rd.ncolor = 1;
+                    rd.sample_count = 1;
+                    rd.colors[0].pixel_format = (uint32_t)dstPf;
+                    rd.colors[0].write_mask = MTLColorWriteMaskAll;
+                    uint64_t comp_us = 0;
+                    char err[256] = "";
+                    psos[idx] = api->render_pso_create(rtdev,
+                                                       vfn->bitcode.bytes, vfn->bitcode.length, vfn->name.UTF8String, NULL, 0,
+                                                       ffn->bitcode.bytes, ffn->bitcode.length, ffn->name.UTF8String, NULL, 0,
+                                                       &rd, &comp_us, err, sizeof(err));
+                    if (!psos[idx]) rn_log("m2v-rt scanout blit PSO (pf=%lu) failed: %s", (unsigned long)dstPf, err);
+                }
+            }
+        }
+    }
+    rn_m2v_rt_render_pso *r = psos[idx];
+    pthread_mutex_unlock(&mu);
+    return r;
 }
 
 static int rn_rt_encode_scanout_convert(const rn_m2v_rt_api *api, id<MTLDevice> dev, rn_m2v_rt_cb *rcb,
-                                        rn_m2v_rt_texture *src, rn_m2v_rt_texture *dst, uint32_t w, uint32_t h,
-                                        char *err, size_t errlen) {
-    rn_m2v_rt_render_pso *pso = rn_rt_scanout_convert_pso(dev);
+                                        rn_m2v_rt_texture *src, rn_m2v_rt_texture *dst, MTLPixelFormat dstPf,
+                                        uint32_t w, uint32_t h, char *err, size_t errlen) {
+    rn_m2v_rt_render_pso *pso = rn_rt_scanout_convert_pso_for(dev, dstPf);
     if (!pso) { snprintf(err, errlen, "scanout convert PSO unavailable"); return -1; }
     rn_m2v_rt_pass_desc pd;
     memset(&pd, 0, sizeof(pd));
@@ -508,10 +516,21 @@ static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, siz
             e = &g_rt_dvram[g_rt_dvram_count++];
             memset(e, 0, sizeof(*e));
             e->sid = sid; e->w = w; e->h = h; e->vramPf = wantPf; e->vramTex = vr;
-            rn_m2v_rt_texture *seed = (g_rt_last_shown[head] && g_rt_last_shown_w[head] == w && g_rt_last_shown_h[head] == h && g_rt_last_shown_pf[head] == wantPf)
-                ? g_rt_last_shown[head] : ((wantPf == MTLPixelFormatBGRA8Unorm) ? ss->tex[0] : NULL);
+            rn_m2v_rt_texture *seed = (g_rt_last_shown[head] && g_rt_last_shown_w[head] == w && g_rt_last_shown_h[head] == h)
+                ? g_rt_last_shown[head] : ss->tex[0];
+            const MTLPixelFormat seedPf = (seed == g_rt_last_shown[head]) ? g_rt_last_shown_pf[head] : MTLPixelFormatBGRA8Unorm;
             if (seed && !getenv("RN_M2V_SCANOUT_DRYRUN")) {
-                (void)rn_rt_oneshot_copy_tex(api, rtdev, seed, vr, (uint32_t)w, (uint32_t)h);
+                if (seedPf == wantPf) {
+                    (void)rn_rt_oneshot_copy_tex(api, rtdev, seed, vr, (uint32_t)w, (uint32_t)h);
+                } else if (g_rt_scan_dev) {
+                    char serr[256] = "";
+                    rn_m2v_rt_cb *scb = api->cb_create(rtdev, serr, sizeof(serr));
+                    if (scb) {
+                        if (rn_rt_encode_scanout_convert(api, g_rt_scan_dev, scb, seed, vr, wantPf, (uint32_t)w, (uint32_t)h, serr, sizeof(serr)) == 0)
+                            (void)api->cb_commit_and_wait(scb, serr, sizeof(serr));
+                        api->cb_destroy(scb);
+                    }
+                }
             }
             rn_log("m2v-rt direct scanout: VRAM card copy for IOSurface %u (%zux%zu pf=%lu, pipe %u)", (unsigned)sid, w, h, (unsigned long)wantPf, head);
         }
@@ -840,6 +859,7 @@ static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb) {
 static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     if (cb->ran) return;
     cb->ran = YES;
+    if (!g_rt_scan_dev && cb->dev) g_rt_scan_dev = cb->dev;
     cb->st = MTLCommandBufferStatusCommitted;
 
     const rn_m2v_rt_api *api = NULL;
@@ -1002,11 +1022,14 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             pd.render_target_height = rp->areaH;
             for (unsigned i = 0; i < rp->nt && i < 8; i++) {
                 if (!rp->tex[i] || !rp->tex[i]->rtTex) continue;
+                RedNaviMTLTexture *ri = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
                 pd.colors[i].texture = rp->tex[i]->rtTex;
                 pd.colors[i].resolve_texture = (rp->resolve[i] && rp->resolve[i]->rtTex) ? rp->resolve[i]->rtTex : NULL;
                 pd.colors[i].level = rp->rtLevel[i];
                 pd.colors[i].slice = rp->rtSlice[i];
-                pd.colors[i].load_action = rp->rtLoad[i];
+                // Preserve prior pixels on DontCare for displayScan (or WindowServer partial dirty-rect passes),
+                // matching legacy rn_vk.c which always uses VK_ATTACHMENT_LOAD_OP_LOAD when not clearing.
+                pd.colors[i].load_action = (rp->rtLoad[i] == 0u && (ri->displayScan || rn_is_ws())) ? 1u : rp->rtLoad[i];
                 pd.colors[i].store_action = rp->rtStore[i];
                 for (int c = 0; c < 4; c++) pd.colors[i].clear_rgba[c] = rp->clearColor[i][c];
             }
@@ -1041,6 +1064,8 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 }
                 if (dw->hasScissor) {
                     api->rend_set_scissor(renc, dw->scissor[0], dw->scissor[1], dw->scissor[2], dw->scissor[3]);
+                } else if (rp->nt > 0 && rp->tex[0]) {
+                    api->rend_set_scissor(renc, 0, 0, (uint32_t)rp->tex[0]->w, (uint32_t)rp->tex[0]->h);
                 }
                 if (dw->hasBlendColor) {
                     api->rend_set_blend_color(renc, dw->blendColor[0], dw->blendColor[1], dw->blendColor[2], dw->blendColor[3]);
@@ -1103,6 +1128,14 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                         scanW = r0->w;
                         scanH = r0->h;
                         scanId = r0->surf ? (uint32_t)IOSurfaceGetID(r0->surf) : 0u;
+                    }
+                    static atomic_int scanTrace;
+                    if (rn_is_ws() && atomic_fetch_add(&scanTrace, 1) < 25) {
+                        RNDraw *d0 = rp->draws.count ? rp->draws[0] : nil;
+                        rn_log("m2v-rt scanpass: sid=%u %lux%lu pf=%lu load=%u area=%ux%u draws=%lu first=%s onlyFills=%d",
+                               r0->surf ? (unsigned)IOSurfaceGetID(r0->surf) : 0u, (unsigned long)r0->w, (unsigned long)r0->h,
+                               (unsigned long)r0->pf, rp->rtLoad[0], rp->areaW, rp->areaH, (unsigned long)rp->draws.count,
+                               (d0 && d0->pso && d0->pso->names[1]) ? d0->pso->names[1].UTF8String : "-", (int)onlyFills);
                     }
                 }
             }
@@ -1202,7 +1235,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         if (copyDst) {
             if (scanSrcPf != MTLPixelFormatBGRA8Unorm) {
                 if (benc) { api->blit_end(benc); benc = NULL; }
-                if (rn_rt_encode_scanout_convert(api, cb->dev, rcb, scanSrc, copyDst, (uint32_t)scanW, (uint32_t)scanH, err, sizeof(err)) != 0) {
+                if (rn_rt_encode_scanout_convert(api, cb->dev, rcb, scanSrc, copyDst, MTLPixelFormatBGRA8Unorm, (uint32_t)scanW, (uint32_t)scanH, err, sizeof(err)) != 0) {
                     rn_log("m2v-rt direct scanout: format convert (%lu -> BGRA8, %zux%zu) failed: %s", (unsigned long)scanSrcPf, scanW, scanH, err);
                     scanStaged = NO;
                     scanDirectCopy = NO;
