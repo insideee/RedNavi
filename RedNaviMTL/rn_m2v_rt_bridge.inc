@@ -593,14 +593,13 @@ static rn_m2v_rt_texture *rn_rt_stage_lease(uint32_t id, size_t w, size_t h, uin
     if (nostage || !id) return NULL;
     rn_rt_present_fn present = rn_rt_present_sym();
     RNRTScanSet *set = present ? rn_rt_scan_set(id, w, h) : NULL;
-    if (!set || set->n < 2) return NULL;
-    if (!rn_rt_surf_should_present(id, set->head)) return NULL;
-    const uint32_t leaseCmd = set->head == 1u ? 0xFFFF0010u : 0xFFFF0000u;
+    if (!set || (set->head != 0u && set->head != 1u) || set->n != 3u) return NULL;
+    const uint32_t leaseCmd = set->head == 1u ? 0xFFFF0210u : 0xFFFF0200u;
     pthread_mutex_lock(&g_rt_stage_mu);
     rn_rt_stage_id_locked(present, id);
     int r = present(leaseCmd, 0);
     pthread_mutex_unlock(&g_rt_stage_mu);
-    if (r < 0 || (unsigned)r >= set->n) return NULL;
+    if (r < 0 || r > 2) return NULL;
     *slot = (uint32_t)r;
     if (headOut) *headOut = set->head;
     return set->tex[r];
@@ -619,7 +618,7 @@ static int rn_rt_stage_commit(uint32_t head, uint32_t id, uint32_t slot) {
 
 static void rn_rt_frame_done(void) {
     rn_rt_present_fn present = rn_rt_present_sym();
-    if (present) present(0xFFFFFFFFu, 0);
+    if (present) present(0xFFFF0001u, 0);
 }
 
 static unsigned rn_rt_scan_head_for(uint32_t surfId, size_t w, size_t h, BOOL *outShouldPresent) {
