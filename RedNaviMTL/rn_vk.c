@@ -4115,5 +4115,22 @@ int rn_vk_image_readback_to_host(rn_vk *vk, rn_vk_image *im) {
 void rn_vk_image_mark_gpu_dirty(rn_vk_image *im) {
     if (!im) return;
     rn_vk_image *r = im->base ? im->base : im;
+    if (r->vk) g_readback_vk = r->vk;
     if (!r->hostmem && !RN_IMG_MS(r)) r->gpudirty = 1;
+}
+
+int rn_vk_depth_get_raw(const rn_vk_depth *d, void **out_image, void **out_view, uint32_t *out_vk_fmt, uint32_t *out_w, uint32_t *out_h, int *out_has_stencil, int *out_init) {
+    if (!d || !d->img || !d->view) return 0;
+    if (out_image) *out_image = d->img;
+    if (out_view) *out_view = d->view;
+    if (out_vk_fmt) *out_vk_fmt = (uint32_t)d->fmt;
+    if (out_w) *out_w = d->w;
+    if (out_h) *out_h = d->h;
+    if (out_has_stencil) *out_has_stencil = d->stencil;
+    if (out_init) *out_init = d->init;
+    return 1;
+}
+
+void rn_vk_depth_mark_init(rn_vk_depth *d) {
+    if (d) d->init = 1;
 }

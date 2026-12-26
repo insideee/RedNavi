@@ -256,6 +256,8 @@ int rn_vk_buffer_get_raw(const rn_vk_buffer *b, void **out_buf, size_t *out_size
 int rn_vk_image_ensure_uploaded(rn_vk *vk, rn_vk_image *im);
 int rn_vk_image_readback_to_host(rn_vk *vk, rn_vk_image *im);
 void rn_vk_image_mark_gpu_dirty(rn_vk_image *im);
+int rn_vk_depth_get_raw(const rn_vk_depth *d, void **out_image, void **out_view, uint32_t *out_vk_fmt, uint32_t *out_w, uint32_t *out_h, int *out_has_stencil, int *out_init);
+void rn_vk_depth_mark_init(rn_vk_depth *d);
 
 int rn_vk_selftest(const char *dir);
 
