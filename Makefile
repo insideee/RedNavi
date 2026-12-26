@@ -112,7 +112,7 @@ $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/
 	@echo "built $(KEXT)"
 
 # The framebuffer is its own kext: IOGraphicsFamily is not in the boot kernel collection OpenCore injects into.
-$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/rn_boot_args.h
+$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/rn_boot_args.h RedNavi/display_policy.h RedNavi/display_policy_io.h RedNavi/navi33_fb.h RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -144,7 +144,7 @@ $(ACCELKEXT): $(OUT)/accel_kern_accel.o $(OUT)/accel_kern_info.o RedNaviAccel/In
 	@echo "built $(ACCELKEXT)"
 
 # RedNaviAccel2 (M6): the same family dependency, but the family's own start() runs (docs/M6_ACCELERATOR_STUDY.md).
-$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc RedNavi/rn_boot_args.h $(wildcard RedNaviAccel2/*.h)
+$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel2/accel_abi.h RedNavi/display_policy.h RedNavi/display_policy_io.h RedNavi/navi33_fb.h RedNavi/edid.h RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc RedNavi/rn_boot_args.h $(wildcard RedNaviAccel2/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -210,8 +210,24 @@ test:
 	./build/hdmi_mode_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/display_policy_test.cpp -o build/display_policy_test
+	./build/display_policy_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -DRN_HOST_TEST -Icompat/include -IRedNavi \
+		tests/host/smu13_policy_test.cpp RedNavi/smu13.cpp -o build/smu13_policy_test
+	./build/smu13_policy_test
+	clang++ -std=c++17 -Wall -Werror -DRN_HOST_TEST -Itests/host/mock -Icompat/include -IRedNavi \
+		tests/host/navi33_gfx_test.cpp RedNavi/gfx11.cpp -o build/navi33_gfx_test
+	./build/navi33_gfx_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_modeset_test.cpp RedNavi/edid.cpp -o build/navi33_modeset_test
+	./build/navi33_modeset_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_vbios_display_test.cpp RedNavi/edid.cpp -o build/navi33_vbios_display_test
+	./build/navi33_vbios_display_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_dcn_display_features_test.cpp RedNavi/edid.cpp -o build/navi33_dcn_display_features_test
+	./build/navi33_dcn_display_features_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
+	./build/navi33_dcn_scanout_queue_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
 	./build/boot_args_test
 	python3 -I tests/host/boot_args_doc_test.py
