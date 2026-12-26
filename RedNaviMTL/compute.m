@@ -2378,6 +2378,7 @@ static inline void rn_draw_recycle_records(NSArray *recs) {
     uint32_t rtScanGenId;
     uint32_t rtScanGenHead;
     BOOL rtAsync;                               // YES when rn_rt_async_tail owns records/keepAlive cleanup
+    BOOL rtPipeEvaluated;
     BOOL rtAsyncPipeOnly;                       // Managed-buffer RNDispatch CB: async commit without skipping waitUntilCompleted
     NSMutableArray *keepAlive;                  // retains objects referenced by __unsafe_unretained RNDraw slots
     uint8_t *inlineBuf;                         // bump buffer for m2v-rt setVertexBytes/setFragmentBytes
@@ -2950,6 +2951,7 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 - (void)setStencilReferenceValue:(uint32_t)v { stencilRef[0] = stencilRef[1] = v; }
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { stencilRef[0] = f; stencilRef[1] = b; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
+    if (ended) return;
     if (!pso) { rn_log("draw without a render pipeline state"); return; }
     if (pso->discard) return;
     RNDraw *d = rn_draw_acquire();
@@ -3021,6 +3023,7 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)base {
+    if (ended) return;
     if (!pso) { rn_log("indexed draw without a render pipeline state"); return; }
     if (pso->discard) return;
     [self drawPrimitives:type vertexStart:0 vertexCount:count instanceCount:instances baseInstance:base];
@@ -4381,6 +4384,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     if (!syncFin && !presents.count && records.count > 0) {
         BOOL gpuOnly = NO;
         const BOOL pipeOk = [self rn_rtCanPipeOnlyForeign:foreign gpuOnlyOut:&gpuOnly logDispatches:YES];
+        self->rtPipeEvaluated = YES;
         if (gpuOnly) {
             self->asyncIntermediate_ = YES;
         } else if (pipeOk) {
@@ -4743,7 +4747,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.commit", getenv("RN_NO_COMMIT_QOS") ? DISPATCH_QUEUE_SERIAL : dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL); });
     if (st >= MTLCommandBufferStatusCommitted) return;
-    if (!wait && rn_m2v_rt_enabled() && rn_is_ws() && !self->asyncIntermediate_ && !self->rtAsyncPipeOnly) {
+    if (!wait && rn_m2v_rt_enabled() && rn_is_ws() && !self->asyncIntermediate_ && !self->rtAsyncPipeOnly && !self->rtPipeEvaluated && !presents.count && records.count > 0) {
         static int syncFinCA = -1; static unsigned finCAN;
         if ((finCAN++ & 63u) == 0 || syncFinCA < 0) syncFinCA = access("/Users/Shared/rednavi-syncfinish", F_OK) == 0;
         if (!syncFinCA) {

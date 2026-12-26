@@ -619,7 +619,8 @@ static void rn_rt_note_local_write(id bufOwner) {
     bx->localWrite = YES;
 }
 
-#define RN_RT_IOSURF_BUF_CAP 128
+#define RN_RT_IOSURF_BUF_CAP 192u
+static _Atomic uint32_t g_rt_pass_noop;
 static _Atomic uint64_t g_rt_io_hit, g_rt_io_miss, g_rt_io_evict;
 static uint32_t g_rt_disp_sids[32];
 static unsigned g_rt_disp_sid_n;
@@ -654,6 +655,7 @@ typedef struct {
     uint32_t sid;
     void *base;
     size_t allocSz;
+    uint64_t lastUse;
     __strong RNRTBufBox *box;
 } RNRTIoSurfBufEntry;
 
@@ -661,33 +663,39 @@ static RNRTIoSurfBufEntry g_rt_iobufs[RN_RT_IOSURF_BUF_CAP];
 static unsigned g_rt_iobuf_count;
 static size_t g_rt_iobuf_bytes;
 static unsigned g_rt_iobuf_acq_n;
+static uint64_t g_rt_iobuf_clock;
 
 static void rn_rt_iobuf_remove_at_locked(unsigned i) {
     if (i >= g_rt_iobuf_count) return;
     const size_t sz = g_rt_iobufs[i].allocSz;
     if (g_rt_iobuf_bytes >= sz) g_rt_iobuf_bytes -= sz;
     else g_rt_iobuf_bytes = 0;
-    for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
-    g_rt_iobufs[g_rt_iobuf_count - 1].box = nil;
-    g_rt_iobufs[g_rt_iobuf_count - 1].allocSz = 0;
-    g_rt_iobufs[g_rt_iobuf_count - 1].sid = 0;
-    g_rt_iobufs[g_rt_iobuf_count - 1].base = NULL;
-    g_rt_iobuf_count--;
+    const unsigned last = g_rt_iobuf_count - 1u;
+    if (i < last) {
+        g_rt_iobufs[i] = g_rt_iobufs[last];
+    }
+    g_rt_iobufs[last].box = nil;
+    g_rt_iobufs[last].allocSz = 0;
+    g_rt_iobufs[last].lastUse = 0;
+    g_rt_iobufs[last].sid = 0;
+    g_rt_iobufs[last].base = NULL;
+    g_rt_iobuf_count = last;
     atomic_fetch_add(&g_rt_io_evict, 1);
 }
 
-static void rn_rt_iobuf_sweep_locked(size_t reserveBytes, unsigned reserveSlots) {
+static void rn_rt_iobuf_sweep_locked(size_t reserveBytes, unsigned reserveSlots, BOOL deadOnly) {
     const BOOL isWs = rn_is_ws();
-    const unsigned capLimit = isWs ? 128u : 64u;
-    const size_t budget = isWs ? (768ull << 20) : (256ull << 20);
-    const unsigned baseGoalCnt = isWs ? 80u : 40u;
-    const size_t baseGoalBytes = isWs ? (512ull << 20) : (160ull << 20);
-    const unsigned maxCnt = (reserveSlots < capLimit) ? (capLimit - reserveSlots) : 0u;
-    const size_t maxBytes = (reserveBytes < budget) ? (budget - reserveBytes) : 0u;
-    const unsigned goalCnt = (baseGoalCnt < maxCnt) ? baseGoalCnt : maxCnt;
-    const size_t goalBytes = (baseGoalBytes < maxBytes) ? baseGoalBytes : maxBytes;
+    const unsigned hardCnt = isWs ? 192u : 64u;
+    const size_t hardBytes = isWs ? (768ull << 20) : (256ull << 20);
+    const unsigned softCnt = isWs ? 160u : 48u;
+    const size_t softBytes = isWs ? (512ull << 20) : (192ull << 20);
+    const unsigned maxCnt = (reserveSlots < hardCnt) ? (hardCnt - reserveSlots) : 0u;
+    const size_t maxBytes = (reserveBytes < hardBytes) ? (hardBytes - reserveBytes) : 0u;
+    const unsigned goalCnt = (reserveSlots < softCnt) ? (softCnt - reserveSlots) : 0u;
+    const size_t goalBytes = (reserveBytes < softBytes) ? (softBytes - reserveBytes) : 0u;
+
+    // Pass A: drop completely dead entries (only this cache holds both box and surf).
     for (unsigned i = 0; i < g_rt_iobuf_count; ) {
-        if (g_rt_iobuf_count <= goalCnt && g_rt_iobuf_bytes <= goalBytes) break;
         if (g_rt_iobufs[i].box &&
             g_rt_iobufs[i].box->surf &&
             CFGetRetainCount(g_rt_iobufs[i].box->surf) == 1 &&
@@ -697,9 +705,36 @@ static void rn_rt_iobuf_sweep_locked(size_t reserveBytes, unsigned reserveSlots)
             i++;
         }
     }
+    if (deadOnly) return;
+
+    // Pass B: above soft target, evict least-recently-used idle entries (box rc == 1).
+    while (g_rt_iobuf_count > goalCnt || g_rt_iobuf_bytes > goalBytes) {
+        unsigned best = g_rt_iobuf_count;
+        uint64_t bestUse = UINT64_MAX;
+        for (unsigned i = 0; i < g_rt_iobuf_count; i++) {
+            if (g_rt_iobufs[i].box &&
+                CFGetRetainCount((__bridge CFTypeRef)g_rt_iobufs[i].box) == 1 &&
+                g_rt_iobufs[i].lastUse < bestUse) {
+                best = i;
+                bestUse = g_rt_iobufs[i].lastUse;
+            }
+        }
+        if (best == g_rt_iobuf_count) break;
+        rn_rt_iobuf_remove_at_locked(best);
+    }
+
+    // Pass C: only above hard ceiling, evict least-recently-used entry unconditionally.
     while (g_rt_iobuf_count > 0 &&
            (g_rt_iobuf_count > maxCnt || g_rt_iobuf_bytes > maxBytes)) {
-        rn_rt_iobuf_remove_at_locked(0);
+        unsigned best = 0;
+        uint64_t bestUse = g_rt_iobufs[0].lastUse;
+        for (unsigned i = 1; i < g_rt_iobuf_count; i++) {
+            if (g_rt_iobufs[i].lastUse < bestUse) {
+                best = i;
+                bestUse = g_rt_iobufs[i].lastUse;
+            }
+        }
+        rn_rt_iobuf_remove_at_locked(best);
     }
 }
 
@@ -782,24 +817,22 @@ static RNRTBufBox *rn_rt_iosurf_buf_locked(const rn_m2v_rt_api *api, rn_m2v_rt_d
                                            char *err, size_t errlen) {
     const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
     if (!sid) return nil;
-    (void)g_rt_iobuf_acq_n;
     const BOOL isWs = rn_is_ws();
-    const unsigned capLimit = isWs ? 128u : 64u;
-    const size_t budget = isWs ? (768ull << 20) : (256ull << 20);
-    const unsigned trigCnt = isWs ? 96u : 48u;
-    const size_t trigBytes = isWs ? (640ull << 20) : (192ull << 20);
-    if (g_rt_iobuf_count >= trigCnt || g_rt_iobuf_bytes >= trigBytes) {
-        rn_rt_iobuf_sweep_locked(0, 0);
+    const unsigned hardCnt = isWs ? 192u : 64u;
+    const size_t hardBytes = isWs ? (768ull << 20) : (256ull << 20);
+    const unsigned softCnt = isWs ? 160u : 48u;
+    const size_t softBytes = isWs ? (512ull << 20) : (192ull << 20);
+    const BOOL periodic = ((++g_rt_iobuf_acq_n) & 31u) == 0u;
+    if (g_rt_iobuf_count >= softCnt || g_rt_iobuf_bytes >= softBytes) {
+        rn_rt_iobuf_sweep_locked(0, 0, NO);
+    } else if (periodic) {
+        rn_rt_iobuf_sweep_locked(0, 0, YES);
     }
     for (unsigned i = 0; i < g_rt_iobuf_count; i++) {
         if (g_rt_iobufs[i].sid == sid && g_rt_iobufs[i].base == base && g_rt_iobufs[i].allocSz == allocSz) {
-            RNRTIoSurfBufEntry hit = g_rt_iobufs[i];
-            if (i + 1 < g_rt_iobuf_count) {
-                for (unsigned j = i; j + 1 < g_rt_iobuf_count; j++) g_rt_iobufs[j] = g_rt_iobufs[j + 1];
-                g_rt_iobufs[g_rt_iobuf_count - 1] = hit;
-            }
+            g_rt_iobufs[i].lastUse = ++g_rt_iobuf_clock;
             atomic_fetch_add(&g_rt_io_hit, 1);
-            return hit.box;
+            return g_rt_iobufs[i].box;
         }
     }
     atomic_fetch_add(&g_rt_io_miss, 1);
@@ -810,16 +843,20 @@ static RNRTBufBox *rn_rt_iosurf_buf_locked(const rn_m2v_rt_api *api, rn_m2v_rt_d
             i++;
         }
     }
-    if (g_rt_iobuf_count >= capLimit ||
-        g_rt_iobuf_bytes + allocSz > budget) {
-        rn_rt_iobuf_sweep_locked(allocSz, 1);
+    if (g_rt_iobuf_count >= hardCnt ||
+        g_rt_iobuf_bytes + allocSz > hardBytes) {
+        rn_rt_iobuf_sweep_locked(allocSz, 1, NO);
     }
     rn_m2v_rt_buffer *rb = api->buffer_import_host(rtdev, base, (uint64_t)allocSz, err, errlen);
-    if (!rb) return nil;
+    if (!rb) {
+        rn_rt_iobuf_sweep_locked(softBytes / 2u, softCnt / 2u, NO);
+        rb = api->buffer_import_host(rtdev, base, (uint64_t)allocSz, err, errlen);
+        if (!rb) return nil;
+    }
     RNRTBufBox *box = [RNRTBufBox new];
     box->buf = rb;
     box->surf = (IOSurfaceRef)CFRetain(io);
-    g_rt_iobufs[g_rt_iobuf_count++] = (RNRTIoSurfBufEntry){ sid, base, allocSz, box };
+    g_rt_iobufs[g_rt_iobuf_count++] = (RNRTIoSurfBufEntry){ sid, base, allocSz, ++g_rt_iobuf_clock, box };
     g_rt_iobuf_bytes += allocSz;
     return box;
 }
@@ -1281,7 +1318,7 @@ static void rn_rt_metrics_report(void) {
         if (!ptb.denom) mach_timebase_info(&ptb);
         const uint64_t gticks = atomic_exchange(&g_rt_gate_wait_ticks, 0);
         const double gateMs = (double)gticks * ptb.numer / ptb.denom / 1e6;
-        rn_log("m2v-rt paths (5s): pipe=%llu scan=%llu sync=%llu (nc=%llu sw=%llu szw=%llu pres=%llu err=%llu noscan=%llu other=%llu) gateWaitMs=%.1f drains=%llu srcSkip=%llu ioHit=%llu ioMiss=%llu ioEvict=%llu",
+        rn_log("m2v-rt paths (5s): pipe=%llu scan=%llu sync=%llu (nc=%llu sw=%llu szw=%llu pres=%llu err=%llu noscan=%llu other=%llu) gateWaitMs=%.1f drains=%llu srcSkip=%llu ioHit=%llu ioMiss=%llu ioEvict=%llu cache=%u/%.1fMB noopRP=%u",
                (unsigned long long)atomic_exchange(&g_rt_path_pipe, 0),
                (unsigned long long)atomic_exchange(&g_rt_path_scan, 0),
                (unsigned long long)atomic_exchange(&g_rt_path_sync, 0),
@@ -1297,7 +1334,9 @@ static void rn_rt_metrics_report(void) {
                (unsigned long long)atomic_exchange(&g_rt_srcraw_skips, 0),
                (unsigned long long)atomic_exchange(&g_rt_io_hit, 0),
                (unsigned long long)atomic_exchange(&g_rt_io_miss, 0),
-               (unsigned long long)atomic_exchange(&g_rt_io_evict, 0));
+               (unsigned long long)atomic_exchange(&g_rt_io_evict, 0),
+               g_rt_iobuf_count, (double)g_rt_iobuf_bytes / 1048576.0,
+               (unsigned)atomic_exchange(&g_rt_pass_noop, 0));
     }
 }
 
@@ -1954,8 +1993,17 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     unsigned nNoCopy = 0, nSurfUsed = 0, nSurfWritten = 0, nSurfZeroWritten = 0;
     unsigned nSurfSeedCheck = 0, nRtViews = 0, writtenBoxCount = 0;
 
+    static Class s_clsRP, s_clsBlit, s_clsDisp, s_clsEv;
+    static dispatch_once_t clsOnce;
+    dispatch_once(&clsOnce, ^{
+        s_clsRP = [RNRenderPass class];
+        s_clsBlit = [RNBlit class];
+        s_clsDisp = [RNDispatch class];
+        s_clsEv = [RNEventOp class];
+    });
     for (id rec in cb->records) {
-        if ([rec isKindOfClass:[RNRenderPass class]]) {
+        const Class rcls = object_getClass(rec);
+        if (rcls == s_clsRP) {
             RNRenderPass *rp = rec;
             for (unsigned i = 0; i < rp->nt; i++) {
                 RedNaviMTLTexture *atts[2] = { rp->tex[i], rp->resolve[i] };
@@ -2053,7 +2101,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                     }
                 }
             }
-        } else if ([rec isKindOfClass:[RNDispatch class]]) {
+        } else if (rcls == s_clsDisp) {
             RNDispatch *d = rec;
             for (int i = 0; i < RN_MTL_SLOTS; i++) {
                 RedNaviMTLBuffer *bf = d->bufs[i];
@@ -2094,7 +2142,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                     if (!dup && writtenBoxCount < 64) s_writtenBoxes[writtenBoxCount++] = bx;
                 }
             }
-        } else if ([rec isKindOfClass:[RNBlit class]]) {
+        } else if (rcls == s_clsBlit) {
             RNBlit *b = rec;
             if (b->sb && b->sb->userPtr && b->sb->rtBuf && !b->sb->rtZeroCopy && b->sb->rtBufEpoch != epoch) {
                 b->sb->rtBufEpoch = epoch;
@@ -2240,7 +2288,8 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     for (id rec in cb->records) {
         if (cb->st == MTLCommandBufferStatusError) break;
 
-        if ([rec isKindOfClass:[RNDispatch class]]) {
+        const Class ecls = object_getClass(rec);
+        if (ecls == s_clsDisp) {
             if (benc) { api->blit_end(benc); benc = NULL; }
             RNDispatch *d = rec;
             if (!d->pso || !d->pso->rtPso) { [cb fail:@"m2v-rt: dispatch without runtime compute PSO"]; break; }
@@ -2361,7 +2410,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             }
             if (rc != 0) { [cb fail:[NSString stringWithFormat:@"m2v-rt dispatch: %s", err]]; break; }
 
-        } else if ([rec isKindOfClass:[RNRenderPass class]]) {
+        } else if (ecls == s_clsRP) {
             passCount++;
             if (cenc) { api->comp_end(cenc); cenc = NULL; }
             if (benc) { api->blit_end(benc); benc = NULL; }
@@ -2415,6 +2464,19 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 pd.stencil_load = rp->rtStencilLoad;
                 pd.stencil_store = rp->rtStencilStore;
                 pd.clear_stencil = rp->stencilValue;
+            }
+            if (rp->draws.count == 0) {
+                BOOL keepPass = (pd.depth_texture && pd.depth_load == 2u) ||
+                                (pd.stencil_texture && pd.stencil_load == 2u);
+                for (unsigned i = 0; !keepPass && i < rp->nt && i < 8; i++) {
+                    if (!pd.colors[i].texture) continue;
+                    RedNaviMTLTexture *ri = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
+                    if (pd.colors[i].load_action == 2u || pd.colors[i].resolve_texture || ri->displayScan) keepPass = YES;
+                }
+                if (!keepPass) {
+                    atomic_fetch_add(&g_rt_pass_noop, 1);
+                    continue;
+                }
             }
             rn_m2v_rt_rend_enc *renc = api->rend_begin(rcb, &pd, err, sizeof(err));
             if (!renc) { [cb fail:[NSString stringWithFormat:@"m2v-rt rend_begin: %s", err]]; break; }
@@ -2621,7 +2683,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             }
             api->rend_end(renc);
 
-        } else if ([rec isKindOfClass:[RNBlit class]]) {
+        } else if (ecls == s_clsBlit) {
             if (cenc) { api->comp_end(cenc); cenc = NULL; }
             RNBlit *b = rec;
             if (!benc) {
@@ -2681,7 +2743,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             }
             if (rc != 0) { [cb fail:[NSString stringWithFormat:@"m2v-rt blit(%d): %s", b->kind, err]]; break; }
 
-        } else if ([rec isKindOfClass:[RNEventOp class]]) {
+        } else if (ecls == s_clsEv) {
             RNEventOp *ev = rec;
             if (ev->wait) {
                 // Wait before submitting subsequent commands if needed.
