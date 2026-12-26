@@ -22,12 +22,15 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <unistd.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #define RN_HANG_RESET_MS 7000u                                /* no progress of a queue for this long inside one wait: reset it (the kext's own hang time is 8 s) */
@@ -834,20 +837,81 @@ int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
    return errno_of(kr);
 }
 
+#define RN_PIPE_TOK_SLOTS 64u
+
+struct rn_pipe_token_entry {
+   ino_t ino;
+   off_t tag_len;
+   uint64_t seq;
+   struct rn_bo_token_blob blob;
+};
+
+static pthread_mutex_t g_pipe_tok_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct rn_pipe_token_entry g_pipe_toks[RN_PIPE_TOK_SLOTS];
+static uint64_t g_pipe_tok_clock;
+static int g_pipe_tok_hi_fd;
+
+static void rn_pipe_tok_reclaim_closed_locked(int skip_fd)
+{
+   uint64_t live = 0;
+   int listed = 0;
+   int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+   if (bytes > 0) {
+      size_t alloc = (size_t)bytes + 64u * sizeof(struct proc_fdinfo);
+      struct proc_fdinfo *fds = malloc(alloc);
+      if (fds) {
+         int got = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)alloc);
+         if (got > 0) {
+            listed = 1;
+            int nfds = got / (int)sizeof(struct proc_fdinfo);
+            for (int k = 0; k < nfds; k++) {
+               if (fds[k].proc_fd == skip_fd || fds[k].proc_fdtype != PROX_FDTYPE_PIPE)
+                  continue;
+               struct stat st;
+               if (fstat(fds[k].proc_fd, &st) == 0 && st.st_ino != 0) {
+                  for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+                     if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
+                        live |= ((uint64_t)1u << i);
+                        break;
+                     }
+                  }
+               }
+            }
+         }
+         free(fds);
+      }
+   }
+   if (!listed) {
+      int limit = g_pipe_tok_hi_fd + 256;
+      if (limit < 1024)
+         limit = 1024;
+      struct rlimit rl;
+      if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (rlim_t)limit > rl.rlim_cur)
+         limit = (int)rl.rlim_cur;
+      if (limit > 8192)
+         limit = 8192;
+      for (int fd = 0; fd < limit; fd++) {
+         if (fd == skip_fd)
+            continue;
+         struct stat st;
+         if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino != 0) {
+            for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+               if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
+                  live |= ((uint64_t)1u << i);
+                  break;
+               }
+            }
+         }
+      }
+   }
+   for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+      if ((live & ((uint64_t)1u << i)) == 0)
+         memset(&g_pipe_toks[i], 0, sizeof(g_pipe_toks[i]));
+   }
+}
+
 static int rn_token_fd_make(uint64_t hi, uint64_t lo, uint64_t size, uint32_t flags)
 {
-   const char *dir = getenv("TMPDIR");
-   if (!dir || !dir[0])
-      dir = "/tmp";
-   char path[1024];
-   int n = snprintf(path, sizeof(path), "%s/rnbt.XXXXXX", dir);
-   if (n <= 0 || (size_t)n >= sizeof(path))
-      return -ENAMETOOLONG;
-   int fd = mkstemp(path);
-   if (fd < 0)
-      return -errno;
-   unlink(path);
-   fcntl(fd, F_SETFD, FD_CLOEXEC);
    struct rn_bo_token_blob blob;
    memset(&blob, 0, sizeof(blob));
    blob.magic = RN_BO_TOKEN_MAGIC;
@@ -856,13 +920,112 @@ static int rn_token_fd_make(uint64_t hi, uint64_t lo, uint64_t size, uint32_t fl
    blob.token_lo = lo;
    blob.size = size;
    blob.flags = flags;
-   ssize_t w = pwrite(fd, &blob, sizeof(blob), 0);
-   if (w != (ssize_t)sizeof(blob)) {
-      int err = w < 0 ? -errno : -EIO;
-      close(fd);
-      return err;
+
+   const char *force_pipe = getenv("RN_TOKEN_FORCE_PIPE");
+   if (!force_pipe || force_pipe[0] != '1') {
+      char cdir[1024];
+      cdir[0] = 0;
+#ifdef _CS_DARWIN_USER_TEMP_DIR
+      if (confstr(_CS_DARWIN_USER_TEMP_DIR, cdir, sizeof(cdir)) == 0)
+         cdir[0] = 0;
+#endif
+      const char *dirs[3] = { cdir, getenv("TMPDIR"), "/private/tmp" };
+      for (int i = 0; i < 3; i++) {
+         const char *d = dirs[i];
+         if (!d || !d[0])
+            continue;
+         size_t dlen = strlen(d);
+         while (dlen > 1 && d[dlen - 1] == '/')
+            dlen--;
+         char path[1024];
+         int n = snprintf(path, sizeof(path), "%.*s/rnbt.XXXXXX", (int)dlen, d);
+         if (n <= 0 || (size_t)n >= sizeof(path))
+            continue;
+         int fd = mkstemp(path);
+         if (fd >= 0) {
+            unlink(path);
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            if (pwrite(fd, &blob, sizeof(blob), 0) == (ssize_t)sizeof(blob))
+               return fd;
+            close(fd);
+         }
+      }
    }
-   return fd;
+
+   /* Strict Seatbelt GPU sandbox fallback (Firefox/Chrome/WebKit GPU helpers):
+    * pipe() requires zero filesystem permissions. XNU sets st_ino to the obfuscated
+    * kernel pipe pointer (which XNU recycles from pipe_garbage after close) and
+    * st_size to the unread buffered byte count; tagging pfd[1] with 41..167 bytes
+    * distinguishes live token pipes from recycled raw pipes across dup()/close(). */
+   int pfd[2] = {-1, -1};
+   if (pipe(pfd) != 0)
+      return -errno;
+   fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+
+   pthread_mutex_lock(&g_pipe_tok_mu);
+   uint64_t seq = ++g_pipe_tok_clock;
+   size_t tag_bytes = 41u + (size_t)(seq % 127u);
+   uint8_t tag_buf[168];
+   memset(tag_buf, 0, sizeof(tag_buf));
+   memcpy(tag_buf, &blob, sizeof(blob));
+   ssize_t tw = write(pfd[1], tag_buf, tag_bytes);
+   int werr = errno;
+   close(pfd[1]);
+   if (tw != (ssize_t)tag_bytes) {
+      pthread_mutex_unlock(&g_pipe_tok_mu);
+      close(pfd[0]);
+      return tw < 0 && werr ? -werr : -EIO;
+   }
+   struct stat st;
+   if (fstat(pfd[0], &st) != 0 || st.st_ino == 0 || st.st_size != (off_t)tag_bytes) {
+      int ferr = errno ? -errno : -EIO;
+      pthread_mutex_unlock(&g_pipe_tok_mu);
+      close(pfd[0]);
+      return ferr;
+   }
+
+   int slot = -1;
+   for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+      if (g_pipe_toks[i].ino == st.st_ino) {
+         if (slot < 0)
+            slot = (int)i;
+         else
+            memset(&g_pipe_toks[i], 0, sizeof(g_pipe_toks[i]));
+      }
+   }
+   if (slot < 0) {
+      for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+         if (g_pipe_toks[i].ino == 0) {
+            slot = (int)i;
+            break;
+         }
+      }
+   }
+   if (slot < 0) {
+      rn_pipe_tok_reclaim_closed_locked(pfd[0]);
+      for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+         if (g_pipe_toks[i].ino == 0) {
+            slot = (int)i;
+            break;
+         }
+      }
+   }
+   if (slot < 0) {
+      unsigned oldest = 0;
+      for (unsigned i = 1; i < RN_PIPE_TOK_SLOTS; i++) {
+         if (g_pipe_toks[i].seq < g_pipe_toks[oldest].seq)
+            oldest = i;
+      }
+      slot = (int)oldest;
+   }
+   g_pipe_toks[slot].ino = st.st_ino;
+   g_pipe_toks[slot].tag_len = st.st_size;
+   g_pipe_toks[slot].seq = seq;
+   g_pipe_toks[slot].blob = blob;
+   if (pfd[0] > g_pipe_tok_hi_fd)
+      g_pipe_tok_hi_fd = pfd[0];
+   pthread_mutex_unlock(&g_pipe_tok_mu);
+   return pfd[0];
 }
 
 static int rn_token_fd_read(int fd, struct rn_bo_token_blob *out)
@@ -871,6 +1034,28 @@ static int rn_token_fd_read(int fd, struct rn_bo_token_blob *out)
       return -EINVAL;
    memset(out, 0, sizeof(*out));
    ssize_t r = pread(fd, out, sizeof(*out), 0);
+   if (r < 0 && errno == ESPIPE) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino != 0) {
+         int found = 0;
+         pthread_mutex_lock(&g_pipe_tok_mu);
+         if (fd > g_pipe_tok_hi_fd)
+            g_pipe_tok_hi_fd = fd;
+         for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+            if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
+               *out = g_pipe_toks[i].blob;
+               g_pipe_toks[i].seq = ++g_pipe_tok_clock;
+               found = 1;
+               break;
+            }
+         }
+         pthread_mutex_unlock(&g_pipe_tok_mu);
+         if (found)
+            r = (ssize_t)sizeof(*out);
+         else
+            errno = ENOENT;
+      }
+   }
    if (r != (ssize_t)sizeof(*out))
       return r < 0 ? -errno : -EINVAL;
    if (out->magic != RN_BO_TOKEN_MAGIC || out->version != 1)
