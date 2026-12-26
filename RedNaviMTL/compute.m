@@ -2085,6 +2085,43 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 @implementation RNDraw
 @end
 
+#define RN_DRAW_POOL_CAP 512
+static __strong RNDraw *g_rn_draw_pool[RN_DRAW_POOL_CAP];
+static unsigned g_rn_draw_pool_n;
+static os_unfair_lock g_rn_draw_pool_mu = OS_UNFAIR_LOCK_INIT;
+
+static inline RNDraw *rn_draw_acquire(void) {
+    if (!rn_m2v_rt_enabled()) return [RNDraw new];
+    RNDraw *d = nil;
+    os_unfair_lock_lock(&g_rn_draw_pool_mu);
+    if (g_rn_draw_pool_n > 0) {
+        d = g_rn_draw_pool[--g_rn_draw_pool_n];
+        g_rn_draw_pool[g_rn_draw_pool_n] = nil;
+    }
+    os_unfair_lock_unlock(&g_rn_draw_pool_mu);
+    if (!d) return [RNDraw new];
+    // Zero only scalar/flag/mask fields; readers always check masks before reading slot arrays.
+    d->pso = nil;
+    d->dsObj = nil;
+    d->indexBuf = nil;
+    d->bufMask[0] = d->bufMask[1] = 0;
+    d->texMask[0] = d->texMask[1] = 0;
+    d->sampMask[0] = d->sampMask[1] = 0;
+    d->bytesMask[0] = d->bytesMask[1] = 0;
+    d->hasViewport = NO;
+    d->hasScissor = NO;
+    d->hasBlendColor = NO;
+    d->clockwise = NO;
+    d->index32 = NO;
+    d->cull = 0;
+    d->prim = 0;
+    d->vertexStart = d->vertexCount = d->instanceCount = d->baseInstance = 0;
+    d->baseVertex = 0;
+    d->indexOffset = 0;
+    memset(&d->ds, 0, sizeof(d->ds));
+    return d;
+}
+
 // A depth stencil state: the compare functions and stencil operations in Vulkan's numbers (they are Metal's). The stencil reference values are the encoder's, put in when a draw is recorded.
 @interface RedNaviMTLDepthStencilState : NSObject {
 @public
@@ -2157,6 +2194,24 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 @end
 @implementation RNRenderPass
 @end
+
+static inline void rn_draw_recycle_records(NSArray *recs) {
+    if (!rn_m2v_rt_enabled() || !recs.count) return;
+    os_unfair_lock_lock(&g_rn_draw_pool_mu);
+    for (id rec in recs) {
+        if (![rec isKindOfClass:[RNRenderPass class]]) continue;
+        RNRenderPass *rp = rec;
+        for (RNDraw *dw in rp->draws) {
+            if (g_rn_draw_pool_n >= RN_DRAW_POOL_CAP) {
+                os_unfair_lock_unlock(&g_rn_draw_pool_mu);
+                return;
+            }
+            g_rn_draw_pool[g_rn_draw_pool_n++] = dw;
+        }
+    }
+    os_unfair_lock_unlock(&g_rn_draw_pool_mu);
+}
+
 
 @class RedNaviMTLCommandBuffer;
 
@@ -2864,7 +2919,7 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
     if (!pso) { rn_log("draw without a render pipeline state"); return; }
     if (pso->discard) return;
-    RNDraw *d = [RNDraw new];
+    RNDraw *d = rn_draw_acquire();
     d->pso = pso;
     for (int s = 0; s < 2; s++) {
         uint32_t bm = curBufMask[s];
@@ -4213,19 +4268,22 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (rt->surf && !rt->displayScan) foreign = YES;
         else if (rt->displayScan && rt->surf) scanTex = rt;
     }];
-    if (foreign) { [self commitAsync:YES]; return; }
     static int syncFin = -1; static unsigned finN;
     if ((finN++ & 63u) == 0 || syncFin < 0) syncFin = access("/Users/Shared/rednavi-syncfinish", F_OK) == 0;
     if (!syncFin && !presents.count && records.count > 0) {
-        BOOL gpuOnly = YES;
-        BOOL managedPipeOk = (rn_m2v_rt_enabled() && rn_is_ws());
-        BOOL sawManagedDisp = NO;
+        BOOL gpuOnly = !foreign;
+        BOOL pipeOk = (rn_m2v_rt_enabled() && rn_is_ws());
         for (id rec in records) {
             if ([rec isKindOfClass:[RNRenderPass class]]) continue;
+            if ([rec isKindOfClass:[RNEventOp class]]) {
+                gpuOnly = NO;
+                if (((RNEventOp *)rec)->wait) { pipeOk = NO; break; }
+                continue;
+            }
             if ([rec isKindOfClass:[RNBlit class]]) {
                 const int bk = ((RNBlit *)rec)->kind;
-                if (bk != 1 && bk != 6) { managedPipeOk = NO; continue; }
-                gpuOnly = NO; managedPipeOk = NO; break;
+                if (bk != 1 && bk != 6) { continue; }
+                gpuOnly = NO; pipeOk = NO; break;
             }
             if ([rec isKindOfClass:[RNDispatch class]]) {
                 RNDispatch *dp = (RNDispatch *)rec;
@@ -4274,19 +4332,18 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
                 }
                 if (privOnly) continue;
                 gpuOnly = NO;
-                if (managedOk) { sawManagedDisp = YES; continue; }
-                managedPipeOk = NO; break;
+                if (managedOk) continue;
+                pipeOk = NO; break;
             }
-            gpuOnly = NO; managedPipeOk = NO; break;
+            gpuOnly = NO; pipeOk = NO; break;
         }
         if (gpuOnly) {
             self->asyncIntermediate_ = YES;
-        } else if (managedPipeOk && sawManagedDisp) {
-            NSUInteger chN = 0;
-            @synchronized (completed) { chN = completed.count; }
-            if (chN > 0) self->rtAsyncPipeOnly = YES;
+        } else if (pipeOk) {
+            self->rtAsyncPipeOnly = YES;
         }
     }
+    if (foreign) { [self commitAsync:YES]; return; }
     RedNaviMTLCommandBuffer *old = nil;
     const uint32_t fsid = (scanTex && scanTex->surf) ? (uint32_t)IOSurfaceGetID(scanTex->surf) : 0u;
     unsigned h = 0u;
@@ -4687,7 +4744,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
                 keepAlive = nil;
                 inlineBuf = NULL;
                 inlineUsed = inlineCap = 0;
-                dispatch_async(fq, ^{ [dead removeAllObjects]; [deadKeep removeAllObjects]; if (deadInline) free(deadInline); });
+                dispatch_async(fq, ^{ rn_draw_recycle_records(dead); [dead removeAllObjects]; [deadKeep removeAllObjects]; if (deadInline) free(deadInline); });
             }
         }
         rn_commit_stats(mach_absolute_time() - t0);
@@ -4792,8 +4849,9 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
                     while (tm) {
                         const unsigned i = (unsigned)__builtin_ctz(tm);
                         tm &= tm - 1u;
+                        const uint32_t bit = 1u << i;
                         __unsafe_unretained RedNaviMTLTexture *t = dw->texs[s2][i];
-                        if (t && !(pv && pv->texs[s2][i] == t)) note(t, NO);
+                        if (t && !(pv && (pv->texMask[s2] & bit) && pv->texs[s2][i] == t)) note(t, NO);
                     }
                 }
                 pv = dw;

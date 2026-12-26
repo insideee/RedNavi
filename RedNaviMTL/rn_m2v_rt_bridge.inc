@@ -1055,6 +1055,11 @@ static dispatch_queue_t rn_rt_tail_queue(void) {
     return q;
 }
 
+static _Atomic uint64_t g_rt_path_pipe, g_rt_path_scan, g_rt_path_sync;
+static _Atomic uint64_t g_rt_sync_nc, g_rt_sync_sw, g_rt_sync_szw, g_rt_sync_pres;
+static _Atomic uint64_t g_rt_sync_err, g_rt_sync_noscan, g_rt_sync_other;
+static _Atomic uint64_t g_rt_gate_wait_ticks;
+
 typedef struct {
     void *cbRef;
     rn_m2v_rt_cb *rcb;
@@ -1066,6 +1071,9 @@ typedef struct {
     CFTypeRef scanOwnerRef;
     size_t scanW, scanH;
     MTLPixelFormat scanSrcPf;
+    CFTypeRef postSignalsRef;
+    IOSurfaceRef zeroSurfs[16];
+    unsigned nZeroSurfs;
 } RNRTAsyncDone;
 
 static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb);
@@ -1125,6 +1133,24 @@ static void rn_rt_metrics_report(void) {
            (unsigned long long)dFills, (double)dFillB / 1048576.0,
            (double)dCopied / 1048576.0, (unsigned long long)dOver,
            (unsigned long long)dSubs);
+    {
+        static mach_timebase_info_data_t ptb;
+        if (!ptb.denom) mach_timebase_info(&ptb);
+        const uint64_t gticks = atomic_exchange(&g_rt_gate_wait_ticks, 0);
+        const double gateMs = (double)gticks * ptb.numer / ptb.denom / 1e6;
+        rn_log("m2v-rt paths (5s): pipe=%llu scan=%llu sync=%llu (nc=%llu sw=%llu szw=%llu pres=%llu err=%llu noscan=%llu other=%llu) gateWaitMs=%.1f",
+               (unsigned long long)atomic_exchange(&g_rt_path_pipe, 0),
+               (unsigned long long)atomic_exchange(&g_rt_path_scan, 0),
+               (unsigned long long)atomic_exchange(&g_rt_path_sync, 0),
+               (unsigned long long)atomic_exchange(&g_rt_sync_nc, 0),
+               (unsigned long long)atomic_exchange(&g_rt_sync_sw, 0),
+               (unsigned long long)atomic_exchange(&g_rt_sync_szw, 0),
+               (unsigned long long)atomic_exchange(&g_rt_sync_pres, 0),
+               (unsigned long long)atomic_exchange(&g_rt_sync_err, 0),
+               (unsigned long long)atomic_exchange(&g_rt_sync_noscan, 0),
+               (unsigned long long)atomic_exchange(&g_rt_sync_other, 0),
+               gateMs);
+    }
 }
 
 #define RN_RT_DVRAM_CAP 64
@@ -1682,30 +1708,49 @@ static void rn_rt_async_tail(void *arg) {
     if (m->status != 0) {
         [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async: %s", m->msg[0] ? m->msg : "error"]];
     }
-    if (m->isScanout && m->status == 0) {
-        BOOL presented = (rn_rt_stage_commit(m->scanHead, m->scanId, m->scanSlot) == 0);
-        if (presented) {
-            if (m->scanSetRef) {
-                pthread_mutex_lock(&g_rt_stage_mu);
-                m->scanSetRef->front = (int)m->scanSlot;
-                pthread_mutex_unlock(&g_rt_stage_mu);
+    if (m->status == 0) {
+        for (unsigned zi = 0; zi < m->nZeroSurfs; zi++) {
+            if (m->zeroSurfs[zi] && IOSurfaceLock(m->zeroSurfs[zi], 0, NULL) == kIOReturnSuccess) {
+                IOSurfaceUnlock(m->zeroSurfs[zi], 0, NULL);
             }
-            rn_rt_frame_done();
-            rn_frame_note((void *)(uintptr_t)(((uint64_t)m->scanHead << 32) | (uint64_t)m->scanId));
-            if (m->scanOwnerRef && m->scanHead < 2u) {
-                RNRTTexBox *own = (__bridge RNRTTexBox *)m->scanOwnerRef;
-                @synchronized ([RedNaviMTLTexture class]) {
-                    g_rt_last_shown[m->scanHead] = own;
-                    g_rt_last_shown_w[m->scanHead] = m->scanW;
-                    g_rt_last_shown_h[m->scanHead] = m->scanH;
-                    g_rt_last_shown_pf[m->scanHead] = m->scanSrcPf;
+        }
+        if (m->isScanout) {
+            BOOL presented = (rn_rt_stage_commit(m->scanHead, m->scanId, m->scanSlot) == 0);
+            if (presented) {
+                if (m->scanSetRef) {
+                    pthread_mutex_lock(&g_rt_stage_mu);
+                    m->scanSetRef->front = (int)m->scanSlot;
+                    pthread_mutex_unlock(&g_rt_stage_mu);
+                }
+                rn_rt_frame_done();
+                rn_frame_note((void *)(uintptr_t)(((uint64_t)m->scanHead << 32) | (uint64_t)m->scanId));
+                if (m->scanOwnerRef && m->scanHead < 2u) {
+                    RNRTTexBox *own = (__bridge RNRTTexBox *)m->scanOwnerRef;
+                    @synchronized ([RedNaviMTLTexture class]) {
+                        g_rt_last_shown[m->scanHead] = own;
+                        g_rt_last_shown_w[m->scanHead] = m->scanW;
+                        g_rt_last_shown_h[m->scanHead] = m->scanH;
+                        g_rt_last_shown_pf[m->scanHead] = m->scanSrcPf;
+                    }
                 }
             }
         }
+        if (m->postSignalsRef) {
+            NSArray<RNEventOp *> *sigs = CFBridgingRelease(m->postSignalsRef);
+            m->postSignalsRef = NULL;
+            for (RNEventOp *ev in sigs) {
+                if (ev->event) ev->event.signaledValue = ev->value;
+            }
+        }
     }
+    for (unsigned zi = 0; zi < m->nZeroSurfs; zi++) {
+        if (m->zeroSurfs[zi]) { CFRelease(m->zeroSurfs[zi]); m->zeroSurfs[zi] = NULL; }
+    }
+    if (m->postSignalsRef) { CFRelease(m->postSignalsRef); m->postSignalsRef = NULL; }
     cb->gpuEnd = rn_media_time();
     cb->bodyEndT = cb->gpuEnd;
     rn_rt_finish_cb(cb);
+    rn_draw_recycle_records(cb->records);
     cb->records = nil;
     cb->keepAlive = nil;
     if (cb->inlineBuf) { free(cb->inlineBuf); cb->inlineBuf = NULL; cb->inlineUsed = cb->inlineCap = 0; }
@@ -2309,7 +2354,19 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                         const unsigned i = (unsigned)__builtin_ctz(btodo);
                         btodo &= btodo - 1u;
                         const uint32_t bit = 1u << i;
-                        if (dw->bufs[st][i] && dw->bufs[st][i]->rtBuf) {
+                        const BOOL inBufMask = (dw->bufMask[st] & bit) != 0;
+                        if (inBufMask && (dw->bytesMask[st] & bit)) {
+                            const void *bp = cb->inlineBuf + dw->bytesOff[st][i];
+                            const size_t bl = (size_t)dw->bytesLen[st][i];
+                            const BOOL same = (lastBytesPtr[st][i] && bl == lastBytesLen[st][i] &&
+                                               (bp == lastBytesPtr[st][i] || (bl <= 256 && memcmp(bp, lastBytesPtr[st][i], bl) == 0)));
+                            if (!same || lastBuf[st][i]) {
+                                api->rend_set_bytes(renc, st, bp, bl, i, err, sizeof(err));
+                                lastBytesPtr[st][i] = bp; lastBytesLen[st][i] = bl;
+                                lastBuf[st][i] = NULL; lastOff[st][i] = 0;
+                            }
+                            newBuf |= bit;
+                        } else if (inBufMask && dw->bufs[st][i] && dw->bufs[st][i]->rtBuf) {
                             rn_m2v_rt_buffer *bf = dw->bufs[st][i]->rtBuf;
                             const uint64_t off = dw->offs[st][i];
                             if (bf != lastBuf[st][i] || off != lastOff[st][i] || lastBytesPtr[st][i]) {
@@ -2318,9 +2375,9 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                                 lastBytesPtr[st][i] = NULL; lastBytesLen[st][i] = 0;
                             }
                             newBuf |= bit;
-                        } else if ((dw->bytesMask[st] & bit) || dw->bytesAt[st][i]) {
-                            const void *bp = (dw->bytesMask[st] & bit) ? (cb->inlineBuf + dw->bytesOff[st][i]) : dw->bytesAt[st][i].bytes;
-                            const size_t bl = (dw->bytesMask[st] & bit) ? (size_t)dw->bytesLen[st][i] : dw->bytesAt[st][i].length;
+                        } else if (inBufMask && dw->bytesAt[st][i]) {
+                            const void *bp = dw->bytesAt[st][i].bytes;
+                            const size_t bl = dw->bytesAt[st][i].length;
                             const BOOL same = (lastBytesPtr[st][i] && bl == lastBytesLen[st][i] &&
                                                (bp == lastBytesPtr[st][i] || (bl <= 256 && memcmp(bp, lastBytesPtr[st][i], bl) == 0)));
                             if (!same || lastBuf[st][i]) {
@@ -2340,7 +2397,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                         const unsigned i = (unsigned)__builtin_ctz(ttodo);
                         ttodo &= ttodo - 1u;
                         const uint32_t bit = 1u << i;
-                        rn_m2v_rt_texture *tx = (dw->texs[st][i] && dw->texs[st][i]->rtTex) ? dw->texs[st][i]->rtTex : NULL;
+                        rn_m2v_rt_texture *tx = ((dw->texMask[st] & bit) && dw->texs[st][i] && dw->texs[st][i]->rtTex) ? dw->texs[st][i]->rtTex : NULL;
                         if (tx) newTex |= bit;
                         if (tx != lastTex[st][i]) {
                             if (api->rend_set_texture(renc, st, tx, i, err, sizeof(err)) != 0 && tx)
@@ -2353,7 +2410,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                         const unsigned i = (unsigned)__builtin_ctz(stodo);
                         stodo &= stodo - 1u;
                         const uint32_t bit = 1u << i;
-                        rn_m2v_rt_sampler *sp = (i < 16 && dw->samps[st][i] && dw->samps[st][i]->rtSamp) ? dw->samps[st][i]->rtSamp : NULL;
+                        rn_m2v_rt_sampler *sp = (i < 16 && (dw->sampMask[st] & bit) && dw->samps[st][i] && dw->samps[st][i]->rtSamp) ? dw->samps[st][i]->rtSamp : NULL;
                         if (sp) newSamp |= bit;
                         if (i < 16 && sp != lastSamp[st][i]) {
                             api->rend_set_sampler(renc, st, sp, i, err, sizeof(err));
@@ -2523,7 +2580,9 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 }
             }
             pthread_mutex_unlock(&g_rt_async_mu);
-            __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tGate0, __ATOMIC_RELAXED);
+            const uint64_t gWait = mach_absolute_time() - tGate0;
+            atomic_fetch_add(&g_rt_gate_wait_ticks, gWait);
+            __atomic_fetch_add(&rn_vk_fence_ticks, gWait, __ATOMIC_RELAXED);
         }
         RNRTScanSet *leased = rn_rt_stage_lease(scanId, scanW, scanH, &scanSlot, &scanHead);
         rn_m2v_rt_buffer *dstBuf = NULL;
@@ -2586,27 +2645,50 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     if (noAsyncRt < 0 || (asyncChkN++ & 63u) == 0) {
         noAsyncRt = (access("/Users/Shared/rednavi-noasyncrt", F_OK) == 0 || getenv("RN_M2V_SYNC_CB") != NULL) ? 1 : 0;
     }
+    const BOOL zeroOk = (nSurfZeroWritten <= 16u);
     const BOOL canAsyncPipe = (cb->st != MTLCommandBufferStatusError &&
                                (cb->asyncIntermediate_ || cb->rtAsyncPipeOnly) &&
                                api->cb_commit_async != NULL &&
                                !noAsyncRt &&
                                !nNoCopy && !nSurfWritten &&
-                               !nSurfZeroWritten && !scanSrc &&
-                               !postSignals.count && !cb->presents.count);
+                               zeroOk && !scanSrc &&
+                               !cb->presents.count);
     const BOOL canAsyncScan = (!forceSyncScan && !noAsyncRt && !rn_rt_no_async_scan() &&
                                scanSrc && scanStaged && !scanDirectCopy && scanHead < 2u &&
                                cb->st != MTLCommandBufferStatusError &&
                                api->cb_commit_async != NULL &&
-                               !nNoCopy && !nSurfWritten && !nSurfZeroWritten &&
-                               !postSignals.count && !cb->presents.count);
+                               !nNoCopy && !nSurfWritten && zeroOk &&
+                               !cb->presents.count);
     if (canAsyncPipe) {
+        if (atomic_load(&g_rt_async_out) >= 16) {
+            const uint64_t tBp0 = mach_absolute_time();
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000L; // 100 ms cap
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+            pthread_mutex_lock(&g_rt_async_mu);
+            while (atomic_load(&g_rt_async_out) >= 16) {
+                if (pthread_cond_timedwait(&g_rt_async_cv, &g_rt_async_mu, &ts) != 0) break;
+            }
+            pthread_mutex_unlock(&g_rt_async_mu);
+            const uint64_t bpW = mach_absolute_time() - tBp0;
+            atomic_fetch_add(&g_rt_gate_wait_ticks, bpW);
+            __atomic_fetch_add(&rn_vk_fence_ticks, bpW, __ATOMIC_RELAXED);
+        }
         RNRTAsyncDone *doneCtx = (RNRTAsyncDone *)calloc(1, sizeof(*doneCtx));
         if (doneCtx) {
             doneCtx->cbRef = (__bridge_retained void *)cb;
             doneCtx->rcb = rcb;
+            if (postSignals.count) doneCtx->postSignalsRef = CFBridgingRetain(postSignals);
+            for (unsigned zi = 0; zi < nSurfZeroWritten; zi++) {
+                RedNaviMTLTexture *zt = s_surfZeroWritten[zi];
+                if (zt->zeroCopy && zt->surf) doneCtx->zeroSurfs[doneCtx->nZeroSurfs++] = (IOSurfaceRef)CFRetain(zt->surf);
+            }
             cb->rtAsync = YES;
             atomic_fetch_add(&g_rt_async_out, 1);
             if (api->cb_commit_async(rcb, rn_rt_async_done, doneCtx, err, sizeof(err)) == 0) {
+                atomic_fetch_add(&g_rt_path_pipe, 1);
+                rn_rt_publish_scheduled(cb);
                 return;
             }
             cb->rtAsync = NO;
@@ -2614,6 +2696,8 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             atomic_fetch_sub(&g_rt_async_out, 1);
             pthread_cond_broadcast(&g_rt_async_cv);
             pthread_mutex_unlock(&g_rt_async_mu);
+            for (unsigned zi = 0; zi < doneCtx->nZeroSurfs; zi++) if (doneCtx->zeroSurfs[zi]) CFRelease(doneCtx->zeroSurfs[zi]);
+            if (doneCtx->postSignalsRef) CFRelease(doneCtx->postSignalsRef);
             CFRelease(doneCtx->cbRef);
             free(doneCtx);
             [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async: %s", err]];
@@ -2632,9 +2716,15 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             doneCtx->scanW = scanW;
             doneCtx->scanH = scanH;
             doneCtx->scanSrcPf = scanSrcPf;
+            if (postSignals.count) doneCtx->postSignalsRef = CFBridgingRetain(postSignals);
+            for (unsigned zi = 0; zi < nSurfZeroWritten; zi++) {
+                RedNaviMTLTexture *zt = s_surfZeroWritten[zi];
+                if (zt->zeroCopy && zt->surf) doneCtx->zeroSurfs[doneCtx->nZeroSurfs++] = (IOSurfaceRef)CFRetain(zt->surf);
+            }
             cb->rtAsync = YES;
             atomic_fetch_add(&g_rt_scan_inflight[scanHead], 1);
             if (api->cb_commit_async(rcb, rn_rt_async_done, doneCtx, err, sizeof(err)) == 0) {
+                atomic_fetch_add(&g_rt_path_scan, 1);
                 rn_rt_publish_scheduled(cb);
                 return;
             }
@@ -2643,12 +2733,23 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             atomic_fetch_sub(&g_rt_scan_inflight[scanHead], 1);
             pthread_cond_broadcast(&g_rt_async_cv);
             pthread_mutex_unlock(&g_rt_async_mu);
+            for (unsigned zi = 0; zi < doneCtx->nZeroSurfs; zi++) if (doneCtx->zeroSurfs[zi]) CFRelease(doneCtx->zeroSurfs[zi]);
+            if (doneCtx->postSignalsRef) CFRelease(doneCtx->postSignalsRef);
             if (doneCtx->scanOwnerRef) CFRelease(doneCtx->scanOwnerRef);
             CFRelease(doneCtx->cbRef);
             free(doneCtx);
             [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async(scan): %s", err]];
         }
     }
+
+    atomic_fetch_add(&g_rt_path_sync, 1);
+    if (nNoCopy) atomic_fetch_add(&g_rt_sync_nc, 1);
+    else if (nSurfWritten) atomic_fetch_add(&g_rt_sync_sw, 1);
+    else if (nSurfZeroWritten > 16u) atomic_fetch_add(&g_rt_sync_szw, 1);
+    else if (cb->presents.count) atomic_fetch_add(&g_rt_sync_pres, 1);
+    else if (cb->st == MTLCommandBufferStatusError) atomic_fetch_add(&g_rt_sync_err, 1);
+    else if (scanSrc && (!scanStaged || scanDirectCopy || forceSyncScan || rn_rt_no_async_scan())) atomic_fetch_add(&g_rt_sync_noscan, 1);
+    else atomic_fetch_add(&g_rt_sync_other, 1);
 
     if (cb->st != MTLCommandBufferStatusError) {
         const uint64_t tWait0 = mach_absolute_time();
