@@ -21,6 +21,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -85,6 +87,7 @@ struct ac_drm_device {
    uint32_t last_seq[3];                                      /* the last sequence this device submitted to the compute (0) and graphics (1) queue, for the hang check */
    uint64_t submitted_at[3][64];                              /* when sequence n of a queue was submitted, at n % 64 */
    int trace;                                                 /* RN_BRIDGE_TRACE */
+   int has_share;                                             /* UAPI v12 BO export/import and share registry */
 };
 
 /* The display geometry as the last opened device saw it. RADV opens a device to probe the physical device and closes it again before the logical device exists, but the surface
@@ -494,8 +497,10 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
    pthread_mutex_init(&dev->lock, NULL);
    dev->trace = getenv("RN_BRIDGE_TRACE") != NULL;
    int r = call(dev, RN_UC_INFO, NULL, 0, &dev->info, sizeof(dev->info));
-   if (r == 0 && dev->info.version != RN_UAPI_VERSION)
+   if (r == 0 && (dev->info.version < 11 || dev->info.version > RN_UAPI_VERSION))
       r = -EPROTO;                                            /* the kext and the bridge were built for different interfaces */
+   if (r == 0)
+      dev->has_share = (dev->info.version >= 12);
    if (r == 0)
       r = info_query(dev, AMDGPU_INFO_DEV_INFO, sizeof(dev->dev_info), &dev->dev_info, NULL);
    if (r == 0) {
@@ -829,22 +834,114 @@ int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
    return errno_of(kr);
 }
 
+static int rn_token_fd_make(uint64_t hi, uint64_t lo, uint64_t size, uint32_t flags)
+{
+   const char *dir = getenv("TMPDIR");
+   if (!dir || !dir[0])
+      dir = "/tmp";
+   char path[1024];
+   int n = snprintf(path, sizeof(path), "%s/rnbt.XXXXXX", dir);
+   if (n <= 0 || (size_t)n >= sizeof(path))
+      return -ENAMETOOLONG;
+   int fd = mkstemp(path);
+   if (fd < 0)
+      return -errno;
+   unlink(path);
+   fcntl(fd, F_SETFD, FD_CLOEXEC);
+   struct rn_bo_token_blob blob;
+   memset(&blob, 0, sizeof(blob));
+   blob.magic = RN_BO_TOKEN_MAGIC;
+   blob.version = 1;
+   blob.token_hi = hi;
+   blob.token_lo = lo;
+   blob.size = size;
+   blob.flags = flags;
+   ssize_t w = pwrite(fd, &blob, sizeof(blob), 0);
+   if (w != (ssize_t)sizeof(blob)) {
+      int err = w < 0 ? -errno : -EIO;
+      close(fd);
+      return err;
+   }
+   return fd;
+}
+
+static int rn_token_fd_read(int fd, struct rn_bo_token_blob *out)
+{
+   if (fd < 0 || !out)
+      return -EINVAL;
+   memset(out, 0, sizeof(*out));
+   ssize_t r = pread(fd, out, sizeof(*out), 0);
+   if (r != (ssize_t)sizeof(*out))
+      return r < 0 ? -errno : -EINVAL;
+   if (out->magic != RN_BO_TOKEN_MAGIC || out->version != 1)
+      return -EINVAL;
+   return 0;
+}
+
 int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_type type, uint32_t *shared_handle)
 {
-   (void)dev;
-   if (type != amdgpu_bo_handle_type_kms)
-      return -EOPNOTSUPP;                                      /* no dma-buf or flink names on macOS */
-   *shared_handle = bo.abo->handle;
-   return 0;
+   if (type == amdgpu_bo_handle_type_kms) {
+      *shared_handle = bo.abo->handle;
+      return 0;
+   }
+   if (type == amdgpu_bo_handle_type_dma_buf_fd) {
+      if (!dev->has_share)
+         return -EOPNOTSUPP;
+      struct rn_uc_bo_export in = {bo.abo->handle, 0};
+      struct rn_uc_bo_export_result out;
+      memset(&out, 0, sizeof(out));
+      int r = call(dev, RN_UC_BO_EXPORT, &in, sizeof(in), &out, sizeof(out));
+      if (r)
+         return r;
+      int fd = rn_token_fd_make(out.token_hi, out.token_lo, out.size, 0);
+      if (fd < 0)
+         return fd;
+      *shared_handle = (uint32_t)fd;
+      return 0;
+   }
+   return -EOPNOTSUPP;
 }
 
 int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle, struct ac_drm_bo_import_result *output)
 {
-   if (type != amdgpu_bo_handle_type_kms || shared_handle >= dev->nbos || !dev->bos[shared_handle])
-      return -EOPNOTSUPP;
-   output->bo.abo = dev->bos[shared_handle];
-   output->alloc_size = dev->bos[shared_handle]->size;
-   return 0;
+   if (type == amdgpu_bo_handle_type_kms) {
+      if (shared_handle >= dev->nbos || !dev->bos[shared_handle])
+         return -EOPNOTSUPP;
+      output->bo.abo = dev->bos[shared_handle];
+      output->alloc_size = dev->bos[shared_handle]->size;
+      return 0;
+   }
+   if (type == amdgpu_bo_handle_type_dma_buf_fd) {
+      if (!dev->has_share)
+         return -EOPNOTSUPP;
+      struct rn_bo_token_blob blob;
+      int r = rn_token_fd_read((int)shared_handle, &blob);
+      if (r)
+         return r;
+      struct rn_uc_bo_import in = {blob.token_hi, blob.token_lo, 0, 0};
+      struct rn_uc_bo_info out;
+      memset(&out, 0, sizeof(out));
+      r = call(dev, RN_UC_BO_IMPORT, &in, sizeof(in), &out, sizeof(out));
+      if (r)
+         return r;
+      struct amdgpu_bo *b = calloc(1, sizeof(*b));
+      if (!b || out.handle >= dev->nbos) {
+         struct rn_uc_bo_free f = {out.handle, 0};
+         call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
+         free(b);
+         return -ENOMEM;
+      }
+      b->handle = out.handle;
+      b->size = out.size;
+      b->placement = out.flags;
+      pthread_mutex_lock(&dev->lock);
+      dev->bos[b->handle] = b;
+      pthread_mutex_unlock(&dev->lock);
+      output->bo.abo = b;
+      output->alloc_size = b->size;
+      return 0;
+   }
+   return -EOPNOTSUPP;
 }
 
 /* A buffer that is the display surface: VRAM at a fixed place, the same memory whichever connection holds it. */
@@ -998,6 +1095,62 @@ int rn_bridge_present(uint32_t surface, int wait)
    return r ? r : (int)out.status;
 }
 
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_fd(uint64_t hi, uint64_t lo, uint64_t size);
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_fd(uint64_t hi, uint64_t lo, uint64_t size)
+{
+   return rn_token_fd_make(hi, lo, size, 0);
+}
+
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_from_fd(int fd, uint64_t *hi, uint64_t *lo, uint64_t *size);
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_from_fd(int fd, uint64_t *hi, uint64_t *lo, uint64_t *size)
+{
+   struct rn_bo_token_blob blob;
+   int r = rn_token_fd_read(fd, &blob);
+   if (r)
+      return r;
+   if (hi) *hi = blob.token_hi;
+   if (lo) *lo = blob.token_lo;
+   if (size) *size = blob.size;
+   return 0;
+}
+
+__attribute__((visibility("default")))
+int rn_bridge_share_publish(const struct rn_uc_share_publish *in, struct rn_uc_share_publish_result *out);
+__attribute__((visibility("default")))
+int rn_bridge_share_publish(const struct rn_uc_share_publish *in, struct rn_uc_share_publish_result *out)
+{
+   struct ac_drm_device *dev = last_dev;
+   if (!dev || !in)
+      return -ENODEV;
+   if (!dev->has_share)
+      return -EOPNOTSUPP;
+   struct rn_uc_share_publish_result tmp;
+   memset(&tmp, 0, sizeof(tmp));
+   int r = call(dev, RN_UC_SHARE_PUBLISH, in, sizeof(*in), &tmp, sizeof(tmp));
+   if (!r && out)
+      *out = tmp;
+   return r;
+}
+
+__attribute__((visibility("default")))
+int rn_bridge_share_lookup(uint32_t sid, struct rn_uc_share_lookup_result *out);
+__attribute__((visibility("default")))
+int rn_bridge_share_lookup(uint32_t sid, struct rn_uc_share_lookup_result *out)
+{
+   struct ac_drm_device *dev = last_dev;
+   if (!dev || !out)
+      return -ENODEV;
+   if (!dev->has_share)
+      return -EOPNOTSUPP;
+   struct rn_uc_share_lookup in = {sid, 0};
+   memset(out, 0, sizeof(*out));
+   return call(dev, RN_UC_SHARE_LOOKUP, &in, sizeof(in), out, sizeof(*out));
+}
+
 int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 {
    /* The display surfaces the program got from rn_bridge_scanout are the kext's own memory and keep their special buffer; any other range goes through RN_UC_BO_USERPTR below. */
@@ -1047,9 +1200,18 @@ int ac_drm_bo_query_info(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu_b
    if (bo_handle >= dev->nbos || !dev->bos[bo_handle])
       return -EINVAL;
    memset(info, 0, sizeof(*info));
-   info->alloc_size = dev->bos[bo_handle]->size;
+   struct amdgpu_bo *b = dev->bos[bo_handle];
+   info->alloc_size = b->size;
    info->phys_alignment = 4096;
-   info->preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+   if (b->placement == RN_BO_VRAM) {
+      info->preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
+      info->alloc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS;
+   } else if (b->placement == RN_BO_VRAM_VISIBLE) {
+      info->preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
+      info->alloc_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+   } else {
+      info->preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+   }
    return 0;
 }
 
