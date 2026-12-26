@@ -181,6 +181,38 @@ static int load_all_syms(void *h, uint32_t abi) {
     } else {
         LOAD_OPT_SYM(cb_send_now, "rn_m2v_rt_cb_send_now");
     }
+    if (abi >= 11u) {
+        LOAD_SYM(buffer_import_vram_fd, "rn_m2v_rt_buffer_import_vram_fd");
+        LOAD_SYM(device_caps, "rn_m2v_rt_device_caps");
+        LOAD_SYM(fence_create, "rn_m2v_rt_fence_create");
+        LOAD_SYM(fence_destroy, "rn_m2v_rt_fence_destroy");
+        LOAD_SYM(comp_memory_barrier, "rn_m2v_rt_comp_memory_barrier");
+        LOAD_SYM(comp_update_fence, "rn_m2v_rt_comp_update_fence");
+        LOAD_SYM(comp_wait_fence, "rn_m2v_rt_comp_wait_fence");
+        LOAD_SYM(rend_set_primitive_restart, "rn_m2v_rt_rend_set_primitive_restart");
+        LOAD_SYM(rend_set_depth_bias, "rn_m2v_rt_rend_set_depth_bias");
+        LOAD_SYM(rend_set_depth_clip_mode, "rn_m2v_rt_rend_set_depth_clip_mode");
+        LOAD_SYM(rend_set_triangle_fill_mode, "rn_m2v_rt_rend_set_triangle_fill_mode");
+        LOAD_SYM(rend_set_provoking_vertex, "rn_m2v_rt_rend_set_provoking_vertex");
+        LOAD_SYM(rend_set_line_width, "rn_m2v_rt_rend_set_line_width");
+        LOAD_SYM(rend_set_sampler_lod, "rn_m2v_rt_rend_set_sampler_lod");
+        LOAD_SYM(rend_set_viewports, "rn_m2v_rt_rend_set_viewports");
+        LOAD_SYM(rend_set_scissors, "rn_m2v_rt_rend_set_scissors");
+        LOAD_SYM(rend_texture_barrier, "rn_m2v_rt_rend_texture_barrier");
+        LOAD_SYM(rend_memory_barrier, "rn_m2v_rt_rend_memory_barrier");
+        LOAD_SYM(rend_set_vertex_buffer_stride, "rn_m2v_rt_rend_set_vertex_buffer_stride");
+        LOAD_SYM(rend_set_vertex_buffer_offset_stride, "rn_m2v_rt_rend_set_vertex_buffer_offset_stride");
+        LOAD_SYM(rend_set_vertex_bytes_stride, "rn_m2v_rt_rend_set_vertex_bytes_stride");
+        LOAD_SYM(rend_set_color_store_action, "rn_m2v_rt_rend_set_color_store_action");
+        LOAD_SYM(rend_set_depth_store_action, "rn_m2v_rt_rend_set_depth_store_action");
+        LOAD_SYM(rend_set_stencil_store_action, "rn_m2v_rt_rend_set_stencil_store_action");
+        LOAD_SYM(rend_update_fence, "rn_m2v_rt_rend_update_fence");
+        LOAD_SYM(rend_wait_fence, "rn_m2v_rt_rend_wait_fence");
+        LOAD_SYM(blit_copy_buf_to_tex_opt, "rn_m2v_rt_blit_copy_buf_to_tex_opt");
+        LOAD_SYM(blit_copy_tex_to_buf_opt, "rn_m2v_rt_blit_copy_tex_to_buf_opt");
+        LOAD_SYM(blit_update_fence, "rn_m2v_rt_blit_update_fence");
+        LOAD_SYM(blit_wait_fence, "rn_m2v_rt_blit_wait_fence");
+    }
     return 0;
 }
 
@@ -234,8 +266,8 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
             if (!abi_fn) {
                 snprintf(g_rt_err, sizeof(g_rt_err), "missing symbol rn_m2v_rt_abi_version");
                 g_rt_state = -1;
-            } else if (abi < 10u || abi > RN_M2V_RT_ABI_VERSION) {
-                snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected 10..%u",
+            } else if (abi != RN_M2V_RT_ABI_VERSION) {
+                snprintf(g_rt_err, sizeof(g_rt_err), "ABI mismatch: got %u expected %u",
                          abi, RN_M2V_RT_ABI_VERSION);
                 g_rt_state = -1;
             } else if (load_all_syms(h, abi) != 0) {

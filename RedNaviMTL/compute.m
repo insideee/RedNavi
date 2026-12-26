@@ -53,6 +53,8 @@ static BOOL rn_rt_disp_sid_known(uint32_t sid);
 static void rn_rt_disp_sid_remember(uint32_t sid);
 static BOOL rn_rt_iosurf_peek(IOSurfaceRef io, NSUInteger plane, BOOL *outDisp, void **outBase, size_t *outAllocSz, uint64_t *outPoff, uint64_t *outPbpr);
 static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz, uint64_t poff, uint64_t pbpr, uint32_t rawDescUsage, BOOL isDispScan, const rn_m2v_rt_tex_desc *td, rn_m2v_rt_texture **outTex, __strong id *outTexOwner, __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled, uint32_t *outSeed, char *err, size_t errlen);
+static BOOL rn_rt_vram_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, NSUInteger plane, uint32_t rawDescUsage, const rn_m2v_rt_tex_desc *td, rn_m2v_rt_texture **outTex, __strong id *outVramOwner, uint32_t *outSeed, char *err, size_t errlen);
+static uint32_t rn_rt_cached_device_caps(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, rn_m2v_rt_device_caps *out);
 static uint64_t rn_rt_scan_gen_bump(unsigned head, uint32_t sid);
 static uint32_t rn_rt_presenting_scan_sid(RedNaviMTLCommandBuffer *cb, size_t *outW, size_t *outH);
 static void rn_rt_metrics_report(void);
@@ -903,6 +905,8 @@ static void rn_park_touch(void) {
     id rtBufOwner;                                           // retains RNRTBufBox for pooled IOSurface host buffer
     BOOL rtTexBorrowed;                                      // YES when rtTex is owned by an RNRTTexBox cache
     BOOL rtSeedTiled;                                        // YES when rtTex is a seed-gated Form::Tiled IOSurface texture
+    BOOL rtVramTwin;                                         // YES when rtTex aliases a producer-published RN_BO_VRAM twin
+    id rtVramOwner;                                          // retains RNRTVramBox for VRAM twin texture
     BOOL rtFallbackBufCopy;                                  // YES when texture_create_over_buffer fell back to a copy texture
     uint64_t rtPoff, rtPbpr;                                 // IOSurface plane offset and row pitch for demotion
     uint32_t rtGen, rtGenSeen;                               // bumped on demotion so child views rebuild
@@ -1152,6 +1156,13 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         if (isDispScan && rn_rt_scanout_bind(io, desc.pixelFormat, sw, sh, &rtTex, &rtScanRoot, &rtTexOwner, &rtScanRootOwner)) {
             rtTexBorrowed = YES;
             zeroCopy = YES;
+        }
+        if (!rtTex && !isDispScan && planes == 2 && pl < 2 && !rn_env_m2v_no_zc()) {
+            if (rn_rt_vram_acquire_tex(api, rtdev, io, pl, (uint32_t)desc.usage, &td,
+                                       &rtTex, &rtVramOwner, &surfSeed, err, sizeof(err))) {
+                rtVramTwin = YES;
+                zeroCopy = YES;
+            }
         }
         if (!rtTex && !rn_env_m2v_no_zc()) {
             void *base = NULL;
@@ -2197,6 +2208,31 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     uint64_t indexOffset;
     BOOL index32;
     int32_t baseVertex;
+    __unsafe_unretained RedNaviMTLBuffer *indirectBuf;
+    uint64_t indirectOffset;
+    // ABI v11 OpenGL/Metal dynamic state (all scalars, pool-safe)
+    uint8_t  primRestartState;   // 0=unset, 1=disabled, 2=enabled(allOnes), 3=enabled(customIndex)
+    uint32_t primRestartIndex;
+    BOOL     hasDepthBias;
+    float    depthBias[3];
+    BOOL     hasDepthClip;
+    BOOL     depthClipClamp;
+    BOOL     hasFillMode;
+    uint8_t  fillMode;
+    BOOL     hasProvoking;
+    BOOL     provokingLast;
+    BOOL     hasLineWidth;
+    float    lineWidth;
+    BOOL     barrierBefore;
+    uint32_t vpCount;
+    double   viewports[16][6];
+    uint32_t scCount;
+    uint32_t scissors[16][4];
+    uint32_t sampLodMask[2];
+    float    sampLodMin[2][16];
+    float    sampLodMax[2][16];
+    uint32_t vStrideMask;
+    uint64_t vStrides[RN_MTL_SLOTS];
 }
 @end
 @implementation RNDraw
@@ -2221,6 +2257,8 @@ static inline RNDraw *rn_draw_acquire(void) {
     d->pso = nil;
     d->dsObj = nil;
     d->indexBuf = nil;
+    d->indirectBuf = nil;
+    d->indirectOffset = 0;
     d->bufMask[0] = d->bufMask[1] = 0;
     d->texMask[0] = d->texMask[1] = 0;
     d->sampMask[0] = d->sampMask[1] = 0;
@@ -2235,6 +2273,22 @@ static inline RNDraw *rn_draw_acquire(void) {
     d->vertexStart = d->vertexCount = d->instanceCount = d->baseInstance = 0;
     d->baseVertex = 0;
     d->indexOffset = 0;
+    d->primRestartState = 0;
+    d->primRestartIndex = 0;
+    d->hasDepthBias = NO;
+    d->hasDepthClip = NO;
+    d->depthClipClamp = NO;
+    d->hasFillMode = NO;
+    d->fillMode = 0;
+    d->hasProvoking = NO;
+    d->provokingLast = NO;
+    d->hasLineWidth = NO;
+    d->lineWidth = 1.0f;
+    d->barrierBefore = NO;
+    d->vpCount = 0;
+    d->scCount = 0;
+    d->sampLodMask[0] = d->sampLodMask[1] = 0;
+    d->vStrideMask = 0;
     memset(&d->ds, 0, sizeof(d->ds));
     return d;
 }
@@ -2311,10 +2365,19 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     uint32_t stencilValue;
     uint32_t areaW, areaH;                           // renderTargetWidth/Height when smaller than the attachments (0: the whole attachment): the clear and the draws stay inside
     uint32_t rtLevel[8], rtSlice[8], rtLoad[8], rtStore[8];
+    uint32_t rtDepthPlane[8], rtResolveLevel[8], rtResolveSlice[8], rtResolveDepthPlane[8];
+    BOOL     rtResolveYInvert[8];
     uint32_t rtDepthLoad, rtDepthStore, rtStencilLoad, rtStencilStore;
     uint32_t rtDepthLevel, rtDepthSlice, rtStencilLevel, rtStencilSlice;
+    RedNaviMTLTexture *rtDepthResolveTex, *rtStencilResolveTex;
+    uint32_t rtDepthResolveLevel, rtDepthResolveSlice, rtDepthResolveDepthPlane, rtDepthResolveFilter;
+    BOOL     rtDepthResolveYInvert;
+    uint32_t rtStencilResolveLevel, rtStencilResolveSlice, rtStencilResolveDepthPlane, rtStencilResolveFilter;
+    BOOL     rtStencilResolveYInvert;
     BOOL rtOpenGLMode;
     RedNaviMTLTexture *rtStencilTex;
+    NSMutableArray *preFences;
+    NSMutableArray *postFences;
     NSMutableArray<RNDraw *> *draws;
 }
 @end
@@ -2518,6 +2581,55 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 @implementation RNEventOp
 @end
 
+@interface RedNaviMTLFence : NSObject {
+@public
+    id<MTLDevice> dev;
+    NSString *label_;
+    rn_m2v_rt_fence *rtFence;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d;
+@end
+@implementation RedNaviMTLFence
++ (void)load { class_addProtocol(self, @protocol(MTLFence)); }
+- (instancetype)initWithDevice:(id<MTLDevice>)d {
+    if ((self = [super init])) {
+        dev = d;
+        const rn_m2v_rt_api *api = NULL; rn_m2v_rt_device *rtdev = NULL;
+        if (rn_m2v_rt_enabled() && rn_rt_ensure(&api, &rtdev, NULL) && api->fence_create) {
+            rtFence = api->fence_create(rtdev);
+        }
+    }
+    return self;
+}
+- (void)dealloc {
+    if (rtFence && rn_m2v_rt_get_api() && rn_m2v_rt_get_api()->fence_destroy) {
+        rn_m2v_rt_get_api()->fence_destroy(rtFence);
+    }
+}
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label_; }
+- (void)setLabel:(NSString *)l { label_ = [l copy]; }
+@end
+
+@interface RNFenceOp : NSObject {
+@public
+    BOOL isWait;
+    int  encKind;   // 0=compute, 1=blit, 2=render
+    RedNaviMTLFence *fence;
+    uint32_t stages;
+}
+@end
+@implementation RNFenceOp
+@end
+
+@interface RNBarrierOp : NSObject {
+@public
+    uint32_t scope;
+}
+@end
+@implementation RNBarrierOp
+@end
+
 @interface RedNaviMTLCommandBuffer : NSObject {
 @public
     id<MTLCommandQueue> queue;
@@ -2713,8 +2825,31 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     [self record:g grid:threads threads:tpt useThreads:YES];
 }
 - (void)endEncoding { ended = YES; }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {}
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count {}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    if (!rn_m2v_rt_enabled() || ended) return;
+    RNBarrierOp *op = [RNBarrierOp new];
+    op->scope = (uint32_t)scope;
+    [cb->records addObject:op];
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count {
+    (void)resources; (void)count;
+    if (!rn_m2v_rt_enabled() || ended) return;
+    RNBarrierOp *op = [RNBarrierOp new];
+    op->scope = 0;
+    [cb->records addObject:op];
+}
+- (void)updateFence:(id<MTLFence>)fence {
+    if (!rn_m2v_rt_enabled() || ended || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
+    RNFenceOp *op = [RNFenceOp new];
+    op->isWait = NO; op->encKind = 0; op->fence = (RedNaviMTLFence *)fence; op->stages = 0;
+    [cb->records addObject:op];
+}
+- (void)waitForFence:(id<MTLFence>)fence {
+    if (!rn_m2v_rt_enabled() || ended || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
+    RNFenceOp *op = [RNFenceOp new];
+    op->isWait = YES; op->encKind = 0; op->fence = (RedNaviMTLFence *)fence; op->stages = 0;
+    [cb->records addObject:op];
+}
 - (void)insertDebugSignpost:(NSString *)string {}
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
@@ -2735,6 +2870,7 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     MTLOrigin so, dorg;
     MTLSize sz;
     uint8_t value;
+    uint32_t blitOpt;
 }
 @end
 @implementation RNBlit
@@ -2920,6 +3056,8 @@ static NSString *rn_run_blit(RNBlit *b) {
 - (void)copyFromBuffer:(id<MTLBuffer>)buf sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)tex
       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin options:(MTLBlitOption)options {
     [self copyFromBuffer:buf sourceOffset:so sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:size toTexture:tex destinationSlice:slice destinationLevel:level destinationOrigin:origin];
+    RNBlit *b = cb->records.lastObject;
+    if (b && [b isKindOfClass:[RNBlit class]] && b->kind == 0) b->blitOpt = (uint32_t)options;
 }
 - (void)copyFromTexture:(id<MTLTexture>)tex sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)buf
       destinationOffset:(NSUInteger)doff destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi {
@@ -2931,6 +3069,8 @@ static NSString *rn_run_blit(RNBlit *b) {
 - (void)copyFromTexture:(id<MTLTexture>)tex sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)buf
       destinationOffset:(NSUInteger)doff destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)options {
     [self copyFromTexture:tex sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size toBuffer:buf destinationOffset:doff destinationBytesPerRow:bpr destinationBytesPerImage:bpi];
+    RNBlit *b = cb->records.lastObject;
+    if (b && [b isKindOfClass:[RNBlit class]] && b->kind == 1) b->blitOpt = (uint32_t)options;
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dorg {
@@ -2988,8 +3128,18 @@ static NSString *rn_run_blit(RNBlit *b) {
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {}
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {}
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {}
-- (void)updateFence:(id<MTLFence>)fence {}
-- (void)waitForFence:(id<MTLFence>)fence {}
+- (void)updateFence:(id<MTLFence>)fence {
+    if (!rn_m2v_rt_enabled() || ended || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
+    RNFenceOp *op = [RNFenceOp new];
+    op->isWait = NO; op->encKind = 1; op->fence = (RedNaviMTLFence *)fence; op->stages = 0;
+    [cb->records addObject:op];
+}
+- (void)waitForFence:(id<MTLFence>)fence {
+    if (!rn_m2v_rt_enabled() || ended || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
+    RNFenceOp *op = [RNFenceOp new];
+    op->isWait = YES; op->encKind = 1; op->fence = (RedNaviMTLFence *)fence; op->stages = 0;
+    [cb->records addObject:op];
+}
 - (void)endEncoding { ended = YES; }
 - (void)insertDebugSignpost:(NSString *)string {}
 - (void)pushDebugGroup:(NSString *)string {}
@@ -3042,6 +3192,28 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     uint32_t stencilRef[2];                          // front and back reference values
     unsigned cullMode;                               // MTLCullMode, default none
     BOOL counterClockwise;                           // MTLWinding, default clockwise
+    uint8_t  primRestartState;
+    uint32_t primRestartIndex;
+    BOOL     hasDepthBias;
+    float    depthBias[3];
+    BOOL     hasDepthClip;
+    BOOL     depthClipClamp;
+    BOOL     hasFillMode;
+    uint8_t  fillMode;
+    BOOL     hasProvoking;
+    BOOL     provokingLast;
+    BOOL     hasLineWidth;
+    float    lineWidth;
+    BOOL     pendingBarrier;
+    uint32_t vpCount;
+    double   viewports[16][6];
+    uint32_t scCount;
+    uint32_t scissors[16][4];
+    uint32_t sampLodMask[2];
+    float    sampLodMin[2][16];
+    float    sampLodMax[2][16];
+    uint32_t vStrideMask;
+    uint64_t vStrides[RN_MTL_SLOTS];
     NSString *label_;
     BOOL ended;
 }
@@ -3093,12 +3265,38 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
         curBufMask[st] |= bit;
     }
 }
-- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { [self bindBuffer:buffer offset:offset index:index stage:0]; }
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < RN_MTL_SLOTS) vStrideMask &= ~(1u << index);
+    [self bindBuffer:buffer offset:offset index:index stage:0];
+}
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
-    for (NSUInteger i = 0; i < range.length; i++) [self bindBuffer:buffers[i] offset:offsets[i] index:range.location + i stage:0];
+    for (NSUInteger i = 0; i < range.length; i++) [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { if ((rn_diag && rn_env_log_buffers())) rn_log("trace: setVertexBufferOffset off %lu idx %lu", (unsigned long)offset, (unsigned long)index); if (index < RN_MTL_SLOTS) offs[0][index] = offset; }
-- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { [self bindBytes:bytes length:length index:index stage:0]; }
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index < RN_MTL_SLOTS) vStrideMask &= ~(1u << index);
+    [self bindBytes:bytes length:length index:index stage:0];
+}
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    [self bindBuffer:buffer offset:offset index:index stage:0];
+    if (index < RN_MTL_SLOTS) { vStrideMask |= (1u << index); vStrides[index] = (uint64_t)stride; }
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets attributeStrides:(const NSUInteger [])strides withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) {
+        [self setVertexBuffer:buffers[i] offset:offsets[i] attributeStride:strides[i] atIndex:range.location + i];
+    }
+}
+- (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if (index < RN_MTL_SLOTS) {
+        offs[0][index] = offset;
+        vStrideMask |= (1u << index);
+        vStrides[index] = (uint64_t)stride;
+    }
+}
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    [self bindBytes:bytes length:length index:index stage:0];
+    if (index < RN_MTL_SLOTS) { vStrideMask |= (1u << index); vStrides[index] = (uint64_t)stride; }
+}
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { [self bindBuffer:buffer offset:offset index:index stage:1]; }
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self bindBuffer:buffers[i] offset:offsets[i] index:range.location + i stage:1];
@@ -3127,22 +3325,29 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     if (!rn_slot_ok(i, "sampler")) return;
     if (s && (id)s != (id)samps[0][i]) rn_cb_keep(cb, s);
     samps[0][i] = (RedNaviMTLSamplerState *)s;
-    if (i < 16) { const uint32_t bit = 1u << i; if (s) curSampMask[0] |= bit; else curSampMask[0] &= ~bit; }
+    if (i < 16) { const uint32_t bit = 1u << i; sampLodMask[0] &= ~bit; if (s) curSampMask[0] |= bit; else curSampMask[0] &= ~bit; }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     if (!rn_slot_ok(i, "sampler")) return;
     if (s && (id)s != (id)samps[1][i]) rn_cb_keep(cb, s);
     samps[1][i] = (RedNaviMTLSamplerState *)s;
-    if (i < 16) { const uint32_t bit = 1u << i; if (s) curSampMask[1] |= bit; else curSampMask[1] &= ~bit; }
+    if (i < 16) { const uint32_t bit = 1u << i; sampLodMask[1] &= ~bit; if (s) curSampMask[1] |= bit; else curSampMask[1] &= ~bit; }
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVertexSamplerState:s[i] atIndex:r.location + i]; }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFragmentSamplerState:s[i] atIndex:r.location + i]; }
-// The LOD clamps of the encoder (OpenGL's GL_TEXTURE_MIN_LOD/MAX_LOD) are not applied: the sampler's own clamps are used.
-- (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i { [self setVertexSamplerState:s atIndex:i]; }
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i { [self setFragmentSamplerState:s atIndex:i]; }
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+    [self setVertexSamplerState:s atIndex:i];
+    if (i < 16) { sampLodMask[0] |= (1u << i); sampLodMin[0][i] = lo; sampLodMax[0][i] = hi; }
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+    [self setFragmentSamplerState:s atIndex:i];
+    if (i < 16) { sampLodMask[1] |= (1u << i); sampLodMin[1][i] = lo; sampLodMax[1][i] = hi; }
+}
 - (void)setViewport:(MTLViewport)v {
     hasViewport = YES;
+    vpCount = 1;
     viewport[0] = v.originX; viewport[1] = v.originY; viewport[2] = v.width; viewport[3] = v.height; viewport[4] = v.znear; viewport[5] = v.zfar;
+    memcpy(viewports[0], viewport, sizeof(viewport));
 }
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)idx { if (pass && idx < 8) { pass->store[idx] = (action != MTLStoreActionDontCare); pass->rtStore[idx] = (uint32_t)action; } }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)idx { (void)options; (void)idx; }
@@ -3150,20 +3355,136 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
 - (void)setStencilStoreAction:(MTLStoreAction)action { if (pass) pass->rtStencilStore = (uint32_t)action; }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
-- (void)setScissorRect:(MTLScissorRect)r { hasScissor = YES; scissor[0] = (uint32_t)r.x; scissor[1] = (uint32_t)r.y; scissor[2] = (uint32_t)r.width; scissor[3] = (uint32_t)r.height; }
-// The arrayed forms: one viewport and one scissor are kept (no viewport index in the shaders), so the first of each is used, as setViewport: / setScissorRect: would set it.
-- (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n { if (n) [self setViewport:v[0]]; if (n > 1) [self ignored:"viewports beyond the first"]; }
-- (void)setScissorRects:(const MTLScissorRect [])r count:(NSUInteger)n { if (n) [self setScissorRect:r[0]]; if (n > 1) [self ignored:"scissor rects beyond the first"]; }
+- (void)setScissorRect:(MTLScissorRect)r {
+    hasScissor = YES;
+    scCount = 1;
+    scissor[0] = (uint32_t)r.x; scissor[1] = (uint32_t)r.y; scissor[2] = (uint32_t)r.width; scissor[3] = (uint32_t)r.height;
+    memcpy(scissors[0], scissor, sizeof(scissor));
+}
+- (void)setViewports:(const MTLViewport [])vps count:(NSUInteger)count {
+    if (!vps || !count) return;
+    const NSUInteger n = count > 16 ? 16 : count;
+    hasViewport = YES;
+    vpCount = (uint32_t)n;
+    for (NSUInteger i = 0; i < n; i++) {
+        viewports[i][0] = vps[i].originX; viewports[i][1] = vps[i].originY;
+        viewports[i][2] = vps[i].width;   viewports[i][3] = vps[i].height;
+        viewports[i][4] = vps[i].znear;   viewports[i][5] = vps[i].zfar;
+    }
+    memcpy(viewport, viewports[0], sizeof(viewport));
+}
+- (void)setScissorRects:(const MTLScissorRect [])rects count:(NSUInteger)count {
+    if (!rects || !count) return;
+    const NSUInteger n = count > 16 ? 16 : count;
+    hasScissor = YES;
+    scCount = (uint32_t)n;
+    for (NSUInteger i = 0; i < n; i++) {
+        scissors[i][0] = (uint32_t)rects[i].x; scissors[i][1] = (uint32_t)rects[i].y;
+        scissors[i][2] = (uint32_t)rects[i].width; scissors[i][3] = (uint32_t)rects[i].height;
+    }
+    memcpy(scissor, scissors[0], sizeof(scissor));
+}
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled {
+    primRestartState = enabled ? 2u : 1u;
+    primRestartIndex = 0xFFFFFFFFu;
+}
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index {
+    primRestartState = enabled ? 3u : 1u;
+    primRestartIndex = (uint32_t)index;
+}
+- (void)setProvokingVertexMode:(NSUInteger)mode {
+    hasProvoking = YES;
+    provokingLast = (mode == 1u);
+}
+- (void)setLineWidth:(float)width {
+    hasLineWidth = YES;
+    lineWidth = width;
+}
+- (void)setPointSize:(float)size { (void)size; }
+- (void)setColorResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv atIndex:(NSUInteger)idx {
+    if (!pass || idx >= 8) return;
+    if (t && [t isKindOfClass:[RedNaviMTLTexture class]]) {
+        pass->resolve[idx] = (RedNaviMTLTexture *)t;
+        pass->rtResolveSlice[idx] = (uint32_t)sl;
+        pass->rtResolveDepthPlane[idx] = (uint32_t)dp;
+        pass->rtResolveLevel[idx] = (uint32_t)lv;
+        pass->rtResolveYInvert[idx] = yInv;
+        pass->store[idx] = YES;
+    } else {
+        pass->resolve[idx] = nil;
+    }
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv atIndex:(NSUInteger)idx {
+    [self setColorResolveTexture:t slice:sl depthPlane:dp level:lv yInvert:NO atIndex:idx];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv {
+    if (!pass) return;
+    pass->rtDepthResolveTex = (t && [t isKindOfClass:[RedNaviMTLTexture class]]) ? (RedNaviMTLTexture *)t : nil;
+    pass->rtDepthResolveSlice = (uint32_t)sl;
+    pass->rtDepthResolveDepthPlane = (uint32_t)dp;
+    pass->rtDepthResolveLevel = (uint32_t)lv;
+    pass->rtDepthResolveYInvert = yInv;
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv {
+    [self setDepthResolveTexture:t slice:sl depthPlane:dp level:lv yInvert:NO];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv {
+    if (!pass) return;
+    pass->rtStencilResolveTex = (t && [t isKindOfClass:[RedNaviMTLTexture class]]) ? (RedNaviMTLTexture *)t : nil;
+    pass->rtStencilResolveSlice = (uint32_t)sl;
+    pass->rtStencilResolveDepthPlane = (uint32_t)dp;
+    pass->rtStencilResolveLevel = (uint32_t)lv;
+    pass->rtStencilResolveYInvert = yInv;
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv {
+    [self setStencilResolveTexture:t slice:sl depthPlane:dp level:lv yInvert:NO];
+}
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
+    if (!rn_m2v_rt_enabled() || ended || !pass || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
+    RNFenceOp *op = [RNFenceOp new];
+    op->isWait = NO; op->encKind = 2; op->fence = (RedNaviMTLFence *)fence; op->stages = (uint32_t)stages;
+    if (!pass->draws.count) {
+        if (!pass->preFences) pass->preFences = [NSMutableArray array];
+        [pass->preFences addObject:op];
+    } else {
+        if (!pass->postFences) pass->postFences = [NSMutableArray array];
+        [pass->postFences addObject:op];
+    }
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
+    if (!rn_m2v_rt_enabled() || ended || !pass || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
+    RNFenceOp *op = [RNFenceOp new];
+    op->isWait = YES; op->encKind = 2; op->fence = (RedNaviMTLFence *)fence; op->stages = (uint32_t)stages;
+    if (!pass->draws.count) {
+        if (!pass->preFences) pass->preFences = [NSMutableArray array];
+        [pass->preFences addObject:op];
+    } else {
+        if (!pass->postFences) pass->postFences = [NSMutableArray array];
+        [pass->postFences addObject:op];
+    }
+}
 // state that is not implemented yet is logged once and ignored: there is no depth test
 - (void)ignored:(const char *)what { if (!rn_diag) return; static NSMutableSet *seen; if (!seen) seen = [NSMutableSet new]; NSString *k = @(what); if (![seen containsObject:k]) { [seen addObject:k]; rn_log("render encoder: %s is not implemented, ignored", what); } }
-- (void)setDepthClipMode:(MTLDepthClipMode)m { if (m != MTLDepthClipModeClip) [self ignored:"depth clip mode (clamp)"]; }
+- (void)setDepthClipMode:(MTLDepthClipMode)m {
+    hasDepthClip = YES;
+    depthClipClamp = (m == MTLDepthClipModeClamp);
+    if (!rn_m2v_rt_enabled() && m != MTLDepthClipModeClip) [self ignored:"depth clip mode (clamp)"];
+}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o { if (m != MTLVisibilityResultModeDisabled) [self ignored:"visibility result mode (occlusion queries)"]; }
-- (void)textureBarrier { [self ignored:"textureBarrier"]; }
+- (void)textureBarrier { pendingBarrier = YES; }
 - (void)setCullMode:(MTLCullMode)m { cullMode = (unsigned)m; }
 - (void)setFrontFacingWinding:(MTLWinding)w { counterClockwise = w == MTLWindingCounterClockwise; }
-- (void)setTriangleFillMode:(MTLTriangleFillMode)m { if (m != MTLTriangleFillModeFill) [self ignored:"triangle fill mode"]; }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m {
+    hasFillMode = YES;
+    fillMode = (uint8_t)m;
+    if (!rn_m2v_rt_enabled() && m != MTLTriangleFillModeFill) [self ignored:"triangle fill mode"];
+}
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s { if (s && (id)s != (id)dss) rn_cb_keep(cb, s); dss = (RedNaviMTLDepthStencilState *)s; }
-- (void)setDepthBias:(float)d slopeScale:(float)s clamp:(float)c {}
+- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c {
+    hasDepthBias = YES;
+    depthBias[0] = b; depthBias[1] = s; depthBias[2] = c;
+    if (!rn_m2v_rt_enabled() && (b || s)) [self ignored:"depth bias"];
+}
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a { hasBlendColor = YES; blendColor[0] = r; blendColor[1] = g; blendColor[2] = b; blendColor[3] = a; }
 - (void)setStencilReferenceValue:(uint32_t)v { stencilRef[0] = stencilRef[1] = v; }
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { stencilRef[0] = f; stencilRef[1] = b; }
@@ -3208,8 +3529,41 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
         }
     }
     d->hasViewport = hasViewport; memcpy(d->viewport, viewport, sizeof(viewport));
+    d->vpCount = vpCount;
+    if (vpCount > 0) memcpy(d->viewports, viewports, sizeof(viewports[0]) * vpCount);
     d->hasScissor = hasScissor; memcpy(d->scissor, scissor, sizeof(scissor));
+    d->scCount = scCount;
+    if (scCount > 0) memcpy(d->scissors, scissors, sizeof(scissors[0]) * scCount);
     d->hasBlendColor = hasBlendColor; memcpy(d->blendColor, blendColor, sizeof(blendColor));
+    d->primRestartState = primRestartState;
+    d->primRestartIndex = primRestartIndex;
+    d->hasDepthBias = hasDepthBias;
+    if (hasDepthBias) memcpy(d->depthBias, depthBias, sizeof(depthBias));
+    d->hasDepthClip = hasDepthClip;
+    d->depthClipClamp = depthClipClamp;
+    d->hasFillMode = hasFillMode;
+    d->fillMode = fillMode;
+    d->hasProvoking = hasProvoking;
+    d->provokingLast = provokingLast;
+    d->hasLineWidth = hasLineWidth;
+    d->lineWidth = lineWidth;
+    d->barrierBefore = pendingBarrier;
+    pendingBarrier = NO;
+    for (int st = 0; st < 2; st++) {
+        d->sampLodMask[st] = sampLodMask[st];
+        uint32_t lm = sampLodMask[st];
+        while (lm) {
+            const unsigned i = (unsigned)__builtin_ctz(lm); lm &= lm - 1u;
+            d->sampLodMin[st][i] = sampLodMin[st][i];
+            d->sampLodMax[st][i] = sampLodMax[st][i];
+        }
+    }
+    d->vStrideMask = vStrideMask;
+    uint32_t smask = vStrideMask;
+    while (smask) {
+        const unsigned i = (unsigned)__builtin_ctz(smask); smask &= smask - 1u;
+        d->vStrides[i] = vStrides[i];
+    }
     d->prim = (unsigned)type; d->vertexStart = (unsigned)start; d->vertexCount = (unsigned)count; d->instanceCount = (unsigned)instances; d->baseInstance = (unsigned)base;
     d->cull = cullMode; d->clockwise = !counterClockwise;
     if (dss) { d->ds = dss->ds; d->ds.front.ref = stencilRef[0]; d->ds.back.ref = stencilRef[1]; d->dsObj = dss; }
@@ -3254,10 +3608,39 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset {
     [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:indexBuffer indexBufferOffset:offset instanceCount:1 baseVertex:0 baseInstance:0];
 }
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (ended) return;
+    if (!pso) { rn_log("draw without a render pipeline state"); return; }
+    if (pso->discard || !indexBuffer || !indirectBuffer) return;
+    [self drawPrimitives:type vertexStart:0 vertexCount:0 instanceCount:1 baseInstance:0];
+    RNDraw *d = pass->draws.lastObject;
+    if (!d) return;
+    rn_cb_keep(cb, indexBuffer);
+    rn_cb_keep(cb, indirectBuffer);
+    d->indexBuf = (RedNaviMTLBuffer *)indexBuffer;
+    d->indexOffset = offset;
+    d->index32 = (indexType == MTLIndexTypeUInt32);
+    d->indirectBuf = (RedNaviMTLBuffer *)indirectBuffer;
+    d->indirectOffset = indirectBufferOffset;
+}
+- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (ended) return;
+    if (!pso) { rn_log("draw without a render pipeline state"); return; }
+    if (pso->discard || !indirectBuffer) return;
+    [self drawPrimitives:type vertexStart:0 vertexCount:0 instanceCount:1 baseInstance:0];
+    RNDraw *d = pass->draws.lastObject;
+    if (!d) return;
+    rn_cb_keep(cb, indirectBuffer);
+    d->indirectBuf = (RedNaviMTLBuffer *)indirectBuffer;
+    d->indirectOffset = indirectBufferOffset;
+}
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances { [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:0]; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count { [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:1 baseInstance:0]; }
 - (void)endEncoding { if (ended) return; ended = YES; [cb->records addObject:pass]; }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+    (void)scope; (void)a; (void)b;
+    pendingBarrier = YES;
+}
 - (void)insertDebugSignpost:(NSString *)string {}
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
@@ -4671,6 +5054,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         // Drawn into level 0 instead, the level the next pass samples stayed black (a dark rectangle in the Dock and the Finder sidebar). The pass targets a view of that one level.
         rp->rtLevel[i] = (uint32_t)ca.level;
         rp->rtSlice[i] = (uint32_t)ca.slice;
+        rp->rtDepthPlane[i] = (uint32_t)ca.depthPlane;
         rp->rtLoad[i] = (uint32_t)ca.loadAction;
         rp->rtStore[i] = (uint32_t)ca.storeAction;
         if (!rn_m2v_rt_enabled() && (ca.level || ca.slice || RN_LAYERED(rp->tex[i]->ttype))) {
@@ -4681,12 +5065,22 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             if (lt) rp->tex[i] = lt;
             else { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu level %lu slice %lu of texture (%lu levels, %lu slices): no view", (unsigned long)i, (unsigned long)ca.level, (unsigned long)ca.slice, (unsigned long)rp->tex[i].mipmapLevelCount, (unsigned long)nsl); }
         }
-        if (ca.depthPlane) { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu depth plane %lu ignored (drawn into the first)", (unsigned long)i, (unsigned long)ca.depthPlane); }
+        if (ca.depthPlane && !rn_m2v_rt_enabled()) { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu depth plane %lu ignored (drawn into the first)", (unsigned long)i, (unsigned long)ca.depthPlane); }
         rp->clear[i] = ca.loadAction == MTLLoadActionClear;
         rp->store[i] = ca.storeAction != MTLStoreActionDontCare;
-        if ((ca.storeAction == MTLStoreActionMultisampleResolve || ca.storeAction == MTLStoreActionStoreAndMultisampleResolve) && ca.resolveTexture) {
-            if (![ca.resolveTexture isKindOfClass:[RedNaviMTLTexture class]] || ca.resolveLevel || ca.resolveSlice || ca.resolveDepthPlane) rn_log("renderCommandEncoder: resolve target of attachment %lu is not a level 0 slice 0 RedNavi texture, ignored", (unsigned long)i);
-            else { rp->resolve[i] = (RedNaviMTLTexture *)ca.resolveTexture; rp->store[i] = YES; }
+        if (ca.resolveTexture && [ca.resolveTexture isKindOfClass:[RedNaviMTLTexture class]]) {
+            if (rn_m2v_rt_enabled()) {
+                rp->resolve[i] = (RedNaviMTLTexture *)ca.resolveTexture;
+                rp->rtResolveLevel[i] = (uint32_t)ca.resolveLevel;
+                rp->rtResolveSlice[i] = (uint32_t)ca.resolveSlice;
+                rp->rtResolveDepthPlane[i] = (uint32_t)ca.resolveDepthPlane;
+                if (ca.storeAction == MTLStoreActionMultisampleResolve || ca.storeAction == MTLStoreActionStoreAndMultisampleResolve) rp->store[i] = YES;
+            } else if (ca.storeAction == MTLStoreActionMultisampleResolve || ca.storeAction == MTLStoreActionStoreAndMultisampleResolve) {
+                if (ca.resolveLevel || ca.resolveSlice || ca.resolveDepthPlane) rn_log("renderCommandEncoder: resolve target of attachment %lu is not a level 0 slice 0 RedNavi texture, ignored", (unsigned long)i);
+                else { rp->resolve[i] = (RedNaviMTLTexture *)ca.resolveTexture; rp->store[i] = YES; }
+            }
+        } else if ((ca.storeAction == MTLStoreActionMultisampleResolve || ca.storeAction == MTLStoreActionStoreAndMultisampleResolve) && ca.resolveTexture) {
+            rn_log("renderCommandEncoder: resolve target of attachment %lu is not a RedNavi texture, ignored", (unsigned long)i);
         }
         rp->clearColor[i][0] = (float)ca.clearColor.red; rp->clearColor[i][1] = (float)ca.clearColor.green; rp->clearColor[i][2] = (float)ca.clearColor.blue; rp->clearColor[i][3] = (float)ca.clearColor.alpha;
         rp->nt = (unsigned)i + 1;
@@ -4700,6 +5094,13 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             rp->rtDepthStore = (uint32_t)d.depthAttachment.storeAction;
             rp->depthValue = (float)d.depthAttachment.clearDepth;
             rp->clearDepth = d.depthAttachment.loadAction == MTLLoadActionClear;
+            if (d.depthAttachment.resolveTexture && [d.depthAttachment.resolveTexture isKindOfClass:[RedNaviMTLTexture class]]) {
+                rp->rtDepthResolveTex = (RedNaviMTLTexture *)d.depthAttachment.resolveTexture;
+                rp->rtDepthResolveLevel = (uint32_t)d.depthAttachment.resolveLevel;
+                rp->rtDepthResolveSlice = (uint32_t)d.depthAttachment.resolveSlice;
+                rp->rtDepthResolveDepthPlane = (uint32_t)d.depthAttachment.resolveDepthPlane;
+                rp->rtDepthResolveFilter = (uint32_t)d.depthAttachment.depthResolveFilter;
+            }
         }
         if (d.stencilAttachment.texture && [d.stencilAttachment.texture isKindOfClass:[RedNaviMTLTexture class]]) {
             rp->rtStencilTex = (RedNaviMTLTexture *)d.stencilAttachment.texture;
@@ -4709,6 +5110,13 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             rp->rtStencilStore = (uint32_t)d.stencilAttachment.storeAction;
             rp->stencilValue = d.stencilAttachment.clearStencil;
             rp->clearStencil = d.stencilAttachment.loadAction == MTLLoadActionClear;
+            if (d.stencilAttachment.resolveTexture && [d.stencilAttachment.resolveTexture isKindOfClass:[RedNaviMTLTexture class]]) {
+                rp->rtStencilResolveTex = (RedNaviMTLTexture *)d.stencilAttachment.resolveTexture;
+                rp->rtStencilResolveLevel = (uint32_t)d.stencilAttachment.resolveLevel;
+                rp->rtStencilResolveSlice = (uint32_t)d.stencilAttachment.resolveSlice;
+                rp->rtStencilResolveDepthPlane = (uint32_t)d.stencilAttachment.resolveDepthPlane;
+                rp->rtStencilResolveFilter = (uint32_t)d.stencilAttachment.stencilResolveFilter;
+            }
         }
     } else {
     id<MTLTexture> dtex = d.depthAttachment.texture ?: d.stencilAttachment.texture;
@@ -7573,6 +7981,13 @@ void rn_compute_install(Class k, Class sup) {
         if (!rn_gate() || ![handle isKindOfClass:[RedNaviSharedEventHandle class]]) return oe3 ? oe3(self, se3, handle) : 0;
         return (uintptr_t)CFBridgingRetain([[RedNaviMTLSharedEvent alloc] initWithDevice:(id<MTLDevice>)self shmName:((RedNaviSharedEventHandle *)handle)->shmName create:NO]);
     }), me3 ? method_getTypeEncoding(me3) : "@24@0:8@16");
+    SEL sf1 = sel_registerName("newFence");
+    Method mf1 = class_getInstanceMethod(sup, sf1);
+    imp_noarg of1 = mf1 ? (imp_noarg)method_getImplementation(mf1) : NULL;
+    class_addMethod(k, sf1, imp_implementationWithBlock(^uintptr_t(id self) {
+        if (!rn_gate()) return of1 ? of1(self, sf1) : 0;
+        return (uintptr_t)CFBridgingRetain([[RedNaviMTLFence alloc] initWithDevice:(id<MTLDevice>)self]);
+    }), mf1 ? method_getTypeEncoding(mf1) : "@16@0:8");
     SEL s7b = sel_registerName("newTextureWithDescriptor:iosurface:plane:");
     Method m7b = class_getInstanceMethod(sup, s7b);
     typedef uintptr_t (*imp_tex_io)(id, SEL, id, IOSurfaceRef, NSUInteger);
@@ -7914,6 +8329,13 @@ void rn_compute_install(Class k, Class sup) {
             return y;
         }), "B24@0:8Q16");
         class_addMethod(k, sel_registerName("supports32BitMSAA"), imp_implementationWithBlock(^BOOL(id self) { return rn_sample_count_ok(4); }), "B16@0:8");
+        class_addMethod(k, sel_registerName("supportsPrimitiveRestartOverride"), imp_implementationWithBlock(^BOOL(id self) {
+            if (!rn_gate() || !rn_m2v_rt_enabled()) return NO;
+            const rn_m2v_rt_api *api = NULL; rn_m2v_rt_device *rtdev = NULL;
+            if (!rn_rt_ensure(&api, &rtdev, NULL)) return NO;
+            const uint32_t fl = rn_rt_cached_device_caps(api, rtdev, NULL);
+            return (fl & RN_M2V_CAP_PRIM_RESTART_INDEX) != 0;
+        }), "B16@0:8");
         for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
             SEL sc = sel_registerName(caps[i].name);
             Method mc = class_getInstanceMethod(sup, sc);

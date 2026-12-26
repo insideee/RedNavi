@@ -11,8 +11,28 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 10u
+#define RN_M2V_RT_ABI_VERSION 11u
 #define RN_M2V_OVER_HOST_IN_PLACE 1u
+#define RN_M2V_OVER_IN_PLACE_ONLY 2u
+
+// Device capability flag bits (rn_m2v_rt_device_caps.flags)
+#define RN_M2V_CAP_PROVOKING_VERTEX       (1u << 0)
+#define RN_M2V_CAP_PRIM_RESTART_INDEX     (1u << 1)
+#define RN_M2V_CAP_PRIM_RESTART_IN_LISTS  (1u << 2)
+#define RN_M2V_CAP_OPENGL_DEPTH_MODE      (1u << 3)
+#define RN_M2V_CAP_FILL_LINES             (1u << 4)
+#define RN_M2V_CAP_FILL_POINTS            (1u << 5)
+#define RN_M2V_CAP_DYNAMIC_ATTR_STRIDE    (1u << 6)
+#define RN_M2V_CAP_PROG_SAMPLE_POSITIONS  (1u << 7)
+#define RN_M2V_CAP_DEPTH_CLAMP            (1u << 8)
+#define RN_M2V_CAP_WIDE_LINES             (1u << 9)
+
+// Primitive restart modes for rend_set_primitive_restart
+#define RN_M2V_PRIM_RESTART_ALL_ONES          0u
+#define RN_M2V_PRIM_RESTART_INDEX             1u
+#define RN_M2V_PRIM_RESTART_ALL_ONES_IN_LISTS 2u
+#define RN_M2V_PRIM_RESTART_INDEX_IN_LISTS    3u
+#define RN_M2V_PRIM_RESTART_NEVER             4u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
 typedef struct rn_m2v_rt_heap         rn_m2v_rt_heap;
@@ -27,6 +47,41 @@ typedef struct rn_m2v_rt_cb           rn_m2v_rt_cb;
 typedef struct rn_m2v_rt_comp_enc     rn_m2v_rt_comp_enc;
 typedef struct rn_m2v_rt_rend_enc     rn_m2v_rt_rend_enc;
 typedef struct rn_m2v_rt_blit_enc     rn_m2v_rt_blit_enc;
+typedef struct rn_m2v_rt_fence        rn_m2v_rt_fence;
+
+typedef struct {
+    uint32_t flags;
+    uint8_t  supports_primitive_restart_index;
+    uint8_t  supports_primitive_restart_in_lists;
+    uint8_t  supports_provoking_vertex_mode;
+    uint8_t  supports_open_gl_depth_mode;
+    uint8_t  supports_triangle_fill_lines;
+    uint8_t  supports_triangle_fill_points;
+    uint8_t  supports_dynamic_attribute_stride;
+    uint8_t  supports_programmable_sample_positions;
+    uint8_t  supports_depth_clamp;
+    uint8_t  supports_wide_lines;
+    uint8_t  _pad0[2];
+    uint32_t sample_counts_mask;
+    float    max_line_width;
+    uint32_t reserved[4];
+} rn_m2v_rt_device_caps;
+
+typedef struct {
+    double origin_x;
+    double origin_y;
+    double width;
+    double height;
+    double znear;
+    double zfar;
+} rn_m2v_rt_viewport;
+
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} rn_m2v_rt_scissor;
 
 typedef struct {
     int32_t     index;       // >= 0: by index; < 0: by name
@@ -129,6 +184,10 @@ typedef struct {
     uint32_t           load_action;   // MTLLoadAction: 0=DontCare, 1=Load, 2=Clear
     uint32_t           store_action;  // MTLStoreAction: 0=DontCare, 1=Store, 2=MultisampleResolve, 3=StoreAndMultisampleResolve
     double             clear_rgba[4];
+    uint32_t           depth_plane;
+    uint32_t           resolve_level;
+    uint32_t           resolve_slice;
+    uint32_t           resolve_depth_plane;
 } rn_m2v_rt_pass_color;
 
 typedef struct {
@@ -150,7 +209,25 @@ typedef struct {
     uint32_t             stencil_slice;
     uint8_t              open_gl_mode;
     uint8_t              _pad_gl[3];
+    rn_m2v_rt_texture   *depth_resolve_tex;
+    uint32_t             depth_resolve_level;
+    uint32_t             depth_resolve_slice;
+    uint32_t             depth_resolve_depth_plane;
+    uint32_t             depth_resolve_filter;
+    rn_m2v_rt_texture   *stencil_resolve_tex;
+    uint32_t             stencil_resolve_level;
+    uint32_t             stencil_resolve_slice;
+    uint32_t             stencil_resolve_depth_plane;
+    uint32_t             stencil_resolve_filter;
 } rn_m2v_rt_pass_desc;
+
+#ifndef __cplusplus
+_Static_assert(sizeof(rn_m2v_rt_device_caps) == 40, "rn_m2v_rt_device_caps size mismatch");
+_Static_assert(sizeof(rn_m2v_rt_viewport) == 48, "rn_m2v_rt_viewport size mismatch");
+_Static_assert(sizeof(rn_m2v_rt_scissor) == 16, "rn_m2v_rt_scissor size mismatch");
+_Static_assert(sizeof(rn_m2v_rt_pass_color) == 80, "rn_m2v_rt_pass_color size mismatch");
+_Static_assert(sizeof(rn_m2v_rt_pass_desc) == 768, "rn_m2v_rt_pass_desc size mismatch");
+#endif
 
 typedef void (*rn_m2v_rt_done_fn)(void *ctx, int status, const char *msg);
 
@@ -268,6 +345,41 @@ typedef struct {
 
     // ABI v10 additions
     void (*cb_send_now)(rn_m2v_rt_device *dev, rn_m2v_rt_cb *cb);
+
+    // ABI v11 additions
+    rn_m2v_rt_buffer *(*buffer_import_vram_fd)(rn_m2v_rt_device *dev, int fd, uint64_t len, char *err, size_t errlen);
+    uint32_t (*device_caps)(const rn_m2v_rt_device *dev, rn_m2v_rt_device_caps *out);
+    rn_m2v_rt_fence *(*fence_create)(rn_m2v_rt_device *dev);
+    void (*fence_destroy)(rn_m2v_rt_fence *fence);
+
+    void (*comp_memory_barrier)(rn_m2v_rt_comp_enc *enc);
+    int  (*comp_update_fence)(rn_m2v_rt_comp_enc *enc, rn_m2v_rt_fence *fence, char *err, size_t errlen);
+    int  (*comp_wait_fence)(rn_m2v_rt_comp_enc *enc, rn_m2v_rt_fence *fence, char *err, size_t errlen);
+
+    int  (*rend_set_primitive_restart)(rn_m2v_rt_rend_enc *enc, uint32_t mode, uint32_t index, char *err, size_t errlen);
+    void (*rend_set_depth_bias)(rn_m2v_rt_rend_enc *enc, float bias, float slope, float clamp);
+    int  (*rend_set_depth_clip_mode)(rn_m2v_rt_rend_enc *enc, uint32_t mode, char *err, size_t errlen);
+    int  (*rend_set_triangle_fill_mode)(rn_m2v_rt_rend_enc *enc, uint32_t mode, char *err, size_t errlen);
+    int  (*rend_set_provoking_vertex)(rn_m2v_rt_rend_enc *enc, uint32_t mode, char *err, size_t errlen);
+    void (*rend_set_line_width)(rn_m2v_rt_rend_enc *enc, float width);
+    int  (*rend_set_sampler_lod)(rn_m2v_rt_rend_enc *enc, uint32_t stage, uint32_t slot, rn_m2v_rt_sampler *samp, float lod_min, float lod_max, char *err, size_t errlen);
+    int  (*rend_set_viewports)(rn_m2v_rt_rend_enc *enc, const rn_m2v_rt_viewport *vps, uint32_t count, char *err, size_t errlen);
+    int  (*rend_set_scissors)(rn_m2v_rt_rend_enc *enc, const rn_m2v_rt_scissor *rects, uint32_t count, char *err, size_t errlen);
+    int  (*rend_texture_barrier)(rn_m2v_rt_rend_enc *enc, char *err, size_t errlen);
+    int  (*rend_memory_barrier)(rn_m2v_rt_rend_enc *enc, uint32_t scope, uint32_t after_stages, uint32_t before_stages, char *err, size_t errlen);
+    int  (*rend_set_vertex_buffer_stride)(rn_m2v_rt_rend_enc *enc, uint32_t slot, rn_m2v_rt_buffer *buf, uint64_t offset, uint64_t stride, char *err, size_t errlen);
+    int  (*rend_set_vertex_buffer_offset_stride)(rn_m2v_rt_rend_enc *enc, uint32_t slot, uint64_t offset, uint64_t stride, char *err, size_t errlen);
+    int  (*rend_set_vertex_bytes_stride)(rn_m2v_rt_rend_enc *enc, uint32_t slot, const void *data, size_t len, uint64_t stride, char *err, size_t errlen);
+    int  (*rend_set_color_store_action)(rn_m2v_rt_rend_enc *enc, uint32_t slot, uint32_t store_action, char *err, size_t errlen);
+    int  (*rend_set_depth_store_action)(rn_m2v_rt_rend_enc *enc, uint32_t store_action, char *err, size_t errlen);
+    int  (*rend_set_stencil_store_action)(rn_m2v_rt_rend_enc *enc, uint32_t store_action, char *err, size_t errlen);
+    int  (*rend_update_fence)(rn_m2v_rt_rend_enc *enc, rn_m2v_rt_fence *fence, uint32_t after_stages, char *err, size_t errlen);
+    int  (*rend_wait_fence)(rn_m2v_rt_rend_enc *enc, rn_m2v_rt_fence *fence, uint32_t before_stages, char *err, size_t errlen);
+
+    int  (*blit_copy_buf_to_tex_opt)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_buffer *src, uint64_t src_off, uint64_t src_bpr, uint64_t src_bpi, uint32_t w, uint32_t h, uint32_t d, rn_m2v_rt_texture *dst, uint32_t dst_slice, uint32_t dst_level, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t options, char *err, size_t errlen);
+    int  (*blit_copy_tex_to_buf_opt)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_texture *src, uint32_t src_slice, uint32_t src_level, uint32_t sx, uint32_t sy, uint32_t sz, uint32_t w, uint32_t h, uint32_t d, rn_m2v_rt_buffer *dst, uint64_t dst_off, uint64_t dst_bpr, uint64_t dst_bpi, uint32_t options, char *err, size_t errlen);
+    int  (*blit_update_fence)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_fence *fence, char *err, size_t errlen);
+    int  (*blit_wait_fence)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_fence *fence, char *err, size_t errlen);
 } rn_m2v_rt_api;
 
 #ifdef __cplusplus
