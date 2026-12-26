@@ -46,6 +46,7 @@ static uint64_t rn_rt_region_byte_span(MTLRegion r, NSUInteger bpr, NSUInteger b
 static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t);
+static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot);
 static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error);
 static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, NSError **error);
 static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb);
@@ -858,6 +859,8 @@ static void rn_park_touch(void) {
     rn_vk_image *img;
     rn_vk_depth *dep;
     rn_m2v_rt_texture *rtTex;                                // a depth or stencil texture: no image, no host copy
+    rn_m2v_rt_texture *rtScanRoot;                           // RN_M2V_RT=1 direct scanout BGRA8 Private VRAM card copy root
+    BOOL rtTexBorrowed;                                      // YES when rtTex is owned by the per-IOSurface scanout cache
     id<MTLDevice> dev;
     MTLPixelFormat pf;
     NSUInteger w, h, d;                              // d: depth of a 3D texture, else 1
@@ -1033,7 +1036,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc {
     return [self initWithDevice:d descriptor:desc prebuiltImage:NULL];
 }
-- (void)dealloc { if (rtTex && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->texture_destroy(rtTex); rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if ((shadow || hbuf) && cardValid && !parent && !displayScan && surf && zfmt_ && img != shadow) { rn_vc_park(surf, surfPlane, w, h, zfmt_, usage_, cardSeed, (size_t)w * h * texel, img); img = NULL; } else if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) { if (!parent && !displayScan && surf && zbase_ && zfmt_) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, shadow); else rn_vk_image_destroy(rn_vk_shared(), shadow); } if (hbuf) { if (!parent && !displayScan && surf && hbase_ && hbytes_) rn_hb_park(surf, surfPlane, hbase_, hbytes_, hbuf); else { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
+- (void)dealloc { if (rtTex && !rtTexBorrowed && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->texture_destroy(rtTex); rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if ((shadow || hbuf) && cardValid && !parent && !displayScan && surf && zfmt_ && img != shadow) { rn_vc_park(surf, surfPlane, w, h, zfmt_, usage_, cardSeed, (size_t)w * h * texel, img); img = NULL; } else if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) { if (!parent && !displayScan && surf && zbase_ && zfmt_) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, shadow); else rn_vk_image_destroy(rn_vk_shared(), shadow); } if (hbuf) { if (!parent && !displayScan && surf && hbase_ && hbytes_) rn_hb_park(surf, surfPlane, hbase_, hbytes_, hbuf); else { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
 // IOSurface-backed textures: check zero-copy / parked VRAM caches BEFORE allocating a new Vulkan image so recurring 4K video/IOSurface frames never allocate-and-discard 16 MB BOs.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane {
     if (!io) { rn_log("texture from an IOSurface: no surface"); return nil; }
@@ -1050,8 +1053,20 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         td.width = (uint32_t)MAX((size_t)1, sw);
         td.height = (uint32_t)MAX((size_t)1, sh);
         if (!td.usage) td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        BOOL isDispScan = NO;
+        if (!planes) {
+            CFTypeRef nm = IOSurfaceCopyValue(io, CFSTR("IOSurfaceName"));
+            isDispScan = nm && CFGetTypeID(nm) == CFStringGetTypeID() &&
+                CFStringCompare((CFStringRef)nm, CFSTR("CoreDisplay Scanout"), 0) == kCFCompareEqualTo;
+            if (nm) CFRelease(nm);
+        }
+        displayScan = isDispScan;
         char err[256] = "";
-        if (!getenv("RN_M2V_NO_ZC") && IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        if (isDispScan && rn_rt_scanout_bind(io, desc.pixelFormat, sw, sh, &rtTex, &rtScanRoot)) {
+            rtTexBorrowed = YES;
+            zeroCopy = YES;
+        }
+        if (!rtTex && !getenv("RN_M2V_NO_ZC") && IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
             void *base = IOSurfaceGetBaseAddress(io);
             void *pbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, pl) : base;
             const size_t allocSz = IOSurfaceGetAllocSize(io);
@@ -1399,6 +1414,9 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         t->ttype = type; t->alen = (type == MTLTextureType1DArray || type == MTLTextureType2DArray) ? sl.length : 1;
         t->texel = texel; t->usage_ = usage_; t->levels_ = lv.length; t->samples_ = samples_;
         t->parent = parent ? parent : self;
+        t->displayScan = t->parent->displayScan;
+        t->zeroCopy = t->parent->zeroCopy;
+        t->rtScanRoot = t->parent->rtScanRoot;
         t->surf = t->parent->surf ? (IOSurfaceRef)CFRetain(t->parent->surf) : NULL;
         t->swz = sw ? *sw : (MTLTextureSwizzleChannels){MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
         return t;

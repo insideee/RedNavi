@@ -120,6 +120,380 @@ static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t) {
                                 0, 0, t->srcRaw, total, (uint64_t)t->srcBpr, 0, err, sizeof(err));
 }
 
+// ---------------- Direct Display Scanout Bridge (RedNaviAccel2, Pipe 0 + Pipe 1) ----------------
+// Resolves rn_bridge_scanout / rn_bridge_scanout_info / rn_bridge_present directly from the
+// bundled RADV ICD without opening a legacy rn_vk device, imports each display BAR VRAM slot
+// via VK_EXT_external_memory_host (texture_import_host), maintains per-IOSurface persistent
+// Private VRAM card copies for CoreDisplay dirty-rect rendering, and blits into a leased
+// scanout slot inside the same command buffer submission before committing to RedNaviAccel2.
+
+typedef int (*rn_rt_scanout_fn)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *);
+typedef int (*rn_rt_scanout_info_fn)(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+typedef int (*rn_rt_present_fn)(uint32_t, int);
+
+static pthread_mutex_t g_rt_stage_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static rn_rt_present_fn rn_rt_present_sym(void) {
+    static rn_rt_present_fn fn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (rn_rt_present_fn)rn_m2v_rt_icd_symbol("rn_bridge_present"); });
+    return fn;
+}
+
+static void rn_rt_stage_id_locked(rn_rt_present_fn present, uint32_t id) {
+    static uint32_t last = ~0u;
+    if (id != last) {
+        present(0xFFFD0000u | (id & 0xFFFFu), 0);
+        present(0xFFFC0000u | (id >> 16), 0);
+        last = id;
+    }
+}
+
+static int rn_rt_query_surf_head(uint32_t surfId) {
+    if (!surfId) return -1;
+    typedef struct { uint32_t id; int8_t head; uint64_t ts; } RNRTSurfHead;
+    static RNRTSurfHead cache[64];
+    static unsigned nextSlot;
+    static mach_timebase_info_data_t tb;
+    rn_rt_present_fn present = rn_rt_present_sym();
+    if (!present) return -1;
+    pthread_mutex_lock(&g_rt_stage_mu);
+    if (!tb.denom) mach_timebase_info(&tb);
+    const uint64_t now = mach_absolute_time();
+    int found = -1;
+    for (unsigned i = 0; i < 64; i++) {
+        if (cache[i].id == surfId) {
+            found = (int)i;
+            if ((now - cache[i].ts) * tb.numer / tb.denom < 4000000ull) {
+                int hd = cache[i].head;
+                pthread_mutex_unlock(&g_rt_stage_mu);
+                return hd;
+            }
+            break;
+        }
+    }
+    rn_rt_stage_id_locked(present, surfId);
+    int hd = present(0xFFFF0300u, 0);
+    if (hd == 0 || hd == 1) {
+        const unsigned slot = found >= 0 ? (unsigned)found : (nextSlot++ & 63u);
+        cache[slot] = (RNRTSurfHead){surfId, (int8_t)hd, now};
+    } else {
+        if (found >= 0) cache[found].id = 0;
+        hd = -1;
+    }
+    pthread_mutex_unlock(&g_rt_stage_mu);
+    return hd;
+}
+
+static BOOL rn_rt_surf_should_present(uint32_t scanId, unsigned head) {
+    if (!scanId || head >= 2u) return YES;
+    const int kh = rn_rt_query_surf_head(scanId);
+    typedef struct { uint32_t id; uint8_t head; uint8_t misses; } RNRTUnpres;
+    static RNRTUnpres tab[32];
+    static unsigned nextSlot;
+    static os_unfair_lock mu = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&mu);
+    int found = -1;
+    for (int i = 0; i < 32; i++) if (tab[i].id == scanId && tab[i].head == head) { found = i; break; }
+    if (kh == (int)head) {
+        if (found >= 0) tab[found].id = 0;
+        os_unfair_lock_unlock(&mu);
+        return YES;
+    }
+    if (found < 0) {
+        found = (int)(nextSlot++ & 31u);
+        tab[found] = (RNRTUnpres){scanId, (uint8_t)head, 0};
+    }
+    if (tab[found].misses < 8) tab[found].misses++;
+    const BOOL allow = tab[found].misses <= 2;
+    os_unfair_lock_unlock(&mu);
+    return allow;
+}
+
+typedef struct {
+    size_t w, h;
+    unsigned n, head;
+    rn_m2v_rt_texture *tex[3];
+} RNRTScanSet;
+
+static rn_m2v_rt_texture *rn_rt_import_scanout_slot(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
+                                                    uint32_t sw, uint32_t sh, uint32_t sp, void *cpu, size_t len) {
+    rn_m2v_rt_tex_desc td;
+    memset(&td, 0, sizeof(td));
+    td.texture_type = MTLTextureType2D;
+    td.pixel_format = MTLPixelFormatBGRA8Unorm;
+    td.width = sw;
+    td.height = sh;
+    td.depth = 1;
+    td.mipmap_levels = 1;
+    td.sample_count = 1;
+    td.array_length = 1;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    td.storage_mode = 0;
+    char err[256] = "";
+    rn_m2v_rt_texture *t = api->texture_import_host(rtdev, cpu, (uint64_t)len, 0, (uint64_t)sp, &td, err, sizeof(err));
+    if (!t) rn_log("m2v-rt direct scanout: texture_import_host(%ux%u pitch=%u) failed: %s", sw, sh, sp, err);
+    return t;
+}
+
+static RNRTScanSet *rn_rt_scan_set(uint32_t surfId, size_t w, size_t h) {
+    static RNRTScanSet sets[32];
+    static unsigned count;
+    static RNRTScanSet *cur0, *cur1;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static dispatch_once_t once;
+    static rn_rt_scanout_fn scan;
+    static rn_rt_scanout_info_fn info;
+    dispatch_once(&once, ^{
+        if (access("/Users/Shared/rednavi-nodirectscan", F_OK) == 0) {
+            rn_log("m2v-rt direct scanout: turned off by /Users/Shared/rednavi-nodirectscan");
+            return;
+        }
+        scan = (rn_rt_scanout_fn)rn_m2v_rt_icd_symbol("rn_bridge_scanout");
+        info = (rn_rt_scanout_info_fn)rn_m2v_rt_icd_symbol("rn_bridge_scanout_info");
+        if (!scan || !info) rn_log("m2v-rt direct scanout: rn_bridge_scanout not found in RADV ICD");
+    });
+    const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+    rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
+    if (!scan || !info || !api || !rtdev) return NULL;
+
+    static bool p1Have;
+    static uint32_t p1W, p1H;
+    static uint64_t p1NegTs;
+    static mach_timebase_info_data_t p1Tb;
+    pthread_mutex_lock(&mu);
+    RNRTScanSet *r = NULL;
+    uint32_t bw0 = 0, bh0 = 0, bp0 = 0, n0 = 0;
+    const bool have0 = (info(&bw0, &bh0, &bp0, &n0) == 0 && bp0 >= bw0 * 4 && bw0 && bh0);
+    const bool match0 = have0 && bw0 == w && bh0 == h;
+    uint32_t bw1 = 0, bh1 = 0, bp1 = 0;
+    void *cpu1 = NULL;
+    size_t len1 = 0;
+    bool match1 = (cur1 && cur1->w == w && cur1->h == h) || (p1Have && p1W == w && p1H == h);
+    if (!cur1 && !p1Have) {
+        if (!p1Tb.denom) mach_timebase_info(&p1Tb);
+        const uint64_t now = mach_absolute_time();
+        if (!p1NegTs || (now - p1NegTs) * p1Tb.numer / p1Tb.denom >= 500000000ull) {
+            if (scan(3, &bw1, &bh1, &bp1, &cpu1, &len1) == 0 && cpu1 && bw1 && bh1 && bp1 >= bw1 * 4) {
+                p1Have = true; p1W = bw1; p1H = bh1;
+                if (bw1 == w && bh1 == h) match1 = true;
+            } else {
+                p1NegTs = now;
+            }
+        }
+    }
+    int targetHead = -1;
+    if (match0 && !match1) targetHead = 0;
+    else if (match1 && !match0) targetHead = 1;
+    else if (match0 && match1) {
+        pthread_mutex_unlock(&mu);
+        const int knownHead = surfId ? rn_rt_query_surf_head(surfId) : -1;
+        pthread_mutex_lock(&mu);
+        targetHead = (knownHead == 0 || knownHead == 1) ? knownHead : -1;
+    }
+
+    if (targetHead == 0) {
+        const unsigned wantN = n0 > 3 ? 3 : n0;
+        if (cur0 && cur0->w == w && cur0->h == h && cur0->n == wantN) r = cur0;
+        for (unsigned i = 0; i < count && !r; i++)
+            if (sets[i].head == 0 && sets[i].w == w && sets[i].h == h && sets[i].n == wantN) r = &sets[i];
+        if (!r && count < 32) {
+            r = &sets[count++];
+            r->w = w; r->h = h; r->head = 0; r->n = 0;
+            for (unsigned i = 0; i < wantN; i++) {
+                uint32_t sw = 0, sh = 0, sp = 0; void *cpu = NULL; size_t len = 0;
+                if (scan(i, &sw, &sh, &sp, &cpu, &len) || !cpu || sw != w || sh != h) break;
+                rn_m2v_rt_texture *st = rn_rt_import_scanout_slot(api, rtdev, sw, sh, sp, cpu, len);
+                if (!st) break;
+                r->tex[r->n++] = st;
+            }
+            if (r->n) rn_log("m2v-rt direct scanout: imported %u display surfaces of %zux%zu (pipe 0)", r->n, w, h);
+        }
+        if (r) cur0 = r;
+    } else if (targetHead == 1) {
+        if (cur1 && cur1->w == w && cur1->h == h) r = cur1;
+        for (unsigned i = 0; i < count && !r; i++)
+            if (sets[i].head == 1 && sets[i].w == w && sets[i].h == h) r = &sets[i];
+        if (!r && count < 32) {
+            if (!cpu1) (void)scan(3, &bw1, &bh1, &bp1, &cpu1, &len1);
+            if (cpu1 && bw1 == w && bh1 == h && bp1 >= bw1 * 4) {
+                r = &sets[count++];
+                r->w = w; r->h = h; r->head = 1; r->n = 0;
+                rn_m2v_rt_texture *st0 = rn_rt_import_scanout_slot(api, rtdev, bw1, bh1, bp1, cpu1, len1);
+                if (st0) {
+                    r->tex[r->n++] = st0;
+                    for (unsigned i = 1; i < 3; i++) {
+                        uint32_t sw = 0, sh = 0, sp = 0; void *cpu = NULL; size_t len = 0;
+                        if (scan(3u + i, &sw, &sh, &sp, &cpu, &len) || !cpu || sw != w || sh != h) break;
+                        rn_m2v_rt_texture *st = rn_rt_import_scanout_slot(api, rtdev, sw, sh, sp, cpu, len);
+                        if (!st) break;
+                        r->tex[r->n++] = st;
+                    }
+                    rn_log("m2v-rt direct scanout: imported %u display surface(s) of %zux%zu (pipe 1)", r->n, w, h);
+                }
+            }
+        }
+        if (r) cur1 = r;
+    }
+    pthread_mutex_unlock(&mu);
+    return (r && r->n) ? r : NULL;
+}
+
+typedef struct {
+    uint32_t sid;
+    size_t w, h;
+    rn_m2v_rt_texture *vramTex;
+    rn_m2v_rt_texture *srgbView;
+} RNRTDisplayVramEntry;
+
+static RNRTDisplayVramEntry g_rt_dvram[16];
+static unsigned g_rt_dvram_count;
+static rn_m2v_rt_texture *g_rt_last_shown[2];
+static size_t g_rt_last_shown_w[2], g_rt_last_shown_h[2];
+
+static int rn_rt_oneshot_copy_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev,
+                                  rn_m2v_rt_texture *src, rn_m2v_rt_texture *dst, uint32_t w, uint32_t h) {
+    char err[256] = "";
+    rn_m2v_rt_cb *rcb = api->cb_create(rtdev, err, sizeof(err));
+    if (!rcb) return -1;
+    rn_m2v_rt_blit_enc *benc = api->blit_begin(rcb, err, sizeof(err));
+    if (!benc) { api->cb_destroy(rcb); return -1; }
+    int rc = api->blit_copy_tex(benc, src, 0, 0, 0, 0, 0, w, h, 1, dst, 0, 0, 0, 0, 0, err, sizeof(err));
+    api->blit_end(benc);
+    if (rc == 0) rc = api->cb_commit_and_wait(rcb, err, sizeof(err));
+    api->cb_destroy(rcb);
+    return rc;
+}
+
+static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h,
+                               rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot) {
+    if (!io || !w || !h) return NO;
+    if (pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB) return NO;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
+    if (!sid) return NO;
+    RNRTScanSet *ss = rn_rt_scan_set(sid, w, h);
+    if (!ss) return NO;
+    const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+    rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
+    if (!api || !rtdev) return NO;
+    const unsigned head = ss->head < 2u ? ss->head : 0u;
+
+    @synchronized ([RedNaviMTLTexture class]) {
+        int found = -1;
+        for (unsigned i = 0; i < g_rt_dvram_count; i++) {
+            if (g_rt_dvram[i].sid == sid) { found = (int)i; break; }
+        }
+        RNRTDisplayVramEntry *e = NULL;
+        if (found >= 0) {
+            if (g_rt_dvram[found].w == w && g_rt_dvram[found].h == h) {
+                RNRTDisplayVramEntry tmp = g_rt_dvram[found];
+                if ((unsigned)found + 1 < g_rt_dvram_count) {
+                    memmove(&g_rt_dvram[found], &g_rt_dvram[found + 1],
+                            (g_rt_dvram_count - 1 - (unsigned)found) * sizeof(tmp));
+                    g_rt_dvram[g_rt_dvram_count - 1] = tmp;
+                }
+                e = &g_rt_dvram[g_rt_dvram_count - 1];
+            } else {
+                for (unsigned hidx = 0; hidx < 2; hidx++)
+                    if (g_rt_last_shown[hidx] == g_rt_dvram[found].vramTex) g_rt_last_shown[hidx] = NULL;
+                if (g_rt_dvram[found].srgbView) api->texture_destroy(g_rt_dvram[found].srgbView);
+                if (g_rt_dvram[found].vramTex) api->texture_destroy(g_rt_dvram[found].vramTex);
+                memmove(&g_rt_dvram[found], &g_rt_dvram[found + 1],
+                        (g_rt_dvram_count - 1 - (unsigned)found) * sizeof(RNRTDisplayVramEntry));
+                g_rt_dvram_count--;
+            }
+        }
+        if (!e) {
+            rn_m2v_rt_tex_desc td;
+            memset(&td, 0, sizeof(td));
+            td.texture_type = MTLTextureType2D;
+            td.pixel_format = MTLPixelFormatBGRA8Unorm;
+            td.width = (uint32_t)w;
+            td.height = (uint32_t)h;
+            td.depth = 1;
+            td.mipmap_levels = 1;
+            td.sample_count = 1;
+            td.array_length = 1;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+            td.storage_mode = 2; // Private VRAM
+            char err[256] = "";
+            rn_m2v_rt_texture *vr = api->texture_create(rtdev, &td, err, sizeof(err));
+            if (!vr) {
+                rn_log("m2v-rt direct scanout: Private VRAM copy %zux%zu failed: %s", w, h, err);
+                return NO;
+            }
+            if (g_rt_dvram_count >= 16) {
+                for (unsigned hidx = 0; hidx < 2; hidx++)
+                    if (g_rt_last_shown[hidx] == g_rt_dvram[0].vramTex) g_rt_last_shown[hidx] = NULL;
+                if (g_rt_dvram[0].srgbView) api->texture_destroy(g_rt_dvram[0].srgbView);
+                if (g_rt_dvram[0].vramTex) api->texture_destroy(g_rt_dvram[0].vramTex);
+                memmove(&g_rt_dvram[0], &g_rt_dvram[1], 15 * sizeof(RNRTDisplayVramEntry));
+                g_rt_dvram_count = 15;
+            }
+            e = &g_rt_dvram[g_rt_dvram_count++];
+            memset(e, 0, sizeof(*e));
+            e->sid = sid; e->w = w; e->h = h; e->vramTex = vr;
+            rn_m2v_rt_texture *seed = (g_rt_last_shown[head] && g_rt_last_shown_w[head] == w && g_rt_last_shown_h[head] == h)
+                ? g_rt_last_shown[head] : ss->tex[0];
+            if (seed && !getenv("RN_M2V_SCANOUT_DRYRUN")) {
+                (void)rn_rt_oneshot_copy_tex(api, rtdev, seed, vr, (uint32_t)w, (uint32_t)h);
+            }
+            rn_log("m2v-rt direct scanout: VRAM card copy for IOSurface %u (%zux%zu, pipe %u)", (unsigned)sid, w, h, head);
+        }
+        if (pf == MTLPixelFormatBGRA8Unorm_sRGB) {
+            if (!e->srgbView) {
+                char err[256] = "";
+                e->srgbView = api->texture_create_view(rtdev, e->vramTex, MTLPixelFormatBGRA8Unorm_sRGB,
+                                                       MTLTextureType2D, 0, 1, 0, 1, NULL, err, sizeof(err));
+                if (!e->srgbView) {
+                    rn_log("m2v-rt direct scanout: sRGB view failed: %s", err);
+                    return NO;
+                }
+            }
+            *outTex = e->srgbView;
+        } else {
+            *outTex = e->vramTex;
+        }
+        *outRoot = e->vramTex;
+        return YES;
+    }
+}
+
+static rn_m2v_rt_texture *rn_rt_stage_lease(uint32_t id, size_t w, size_t h, uint32_t *slot, uint32_t *headOut) {
+    static int nostage = -1;
+    if (nostage < 0) nostage = access("/Users/Shared/rednavi-nostage", F_OK) == 0;
+    if (nostage || !id) return NULL;
+    rn_rt_present_fn present = rn_rt_present_sym();
+    RNRTScanSet *set = present ? rn_rt_scan_set(id, w, h) : NULL;
+    if (!set || set->n < 2) return NULL;
+    if (!rn_rt_surf_should_present(id, set->head)) return NULL;
+    const uint32_t leaseCmd = set->head == 1u ? 0xFFFF0010u : 0xFFFF0000u;
+    pthread_mutex_lock(&g_rt_stage_mu);
+    rn_rt_stage_id_locked(present, id);
+    int r = present(leaseCmd, 0);
+    pthread_mutex_unlock(&g_rt_stage_mu);
+    if (r < 0 || (unsigned)r >= set->n) return NULL;
+    *slot = (uint32_t)r;
+    if (headOut) *headOut = set->head;
+    return set->tex[r];
+}
+
+static int rn_rt_stage_commit(uint32_t head, uint32_t id, uint32_t slot) {
+    rn_rt_present_fn present = rn_rt_present_sym();
+    if (!present) return -1;
+    const uint32_t cmd = (head == 1u ? 0xFFFF0110u : 0xFFFF0100u) | (slot & 0xFu);
+    pthread_mutex_lock(&g_rt_stage_mu);
+    rn_rt_stage_id_locked(present, id);
+    int r = present(cmd, 0);
+    pthread_mutex_unlock(&g_rt_stage_mu);
+    return r;
+}
+
+static void rn_rt_frame_done(void) {
+    rn_rt_present_fn present = rn_rt_present_sym();
+    if (present) present(0xFFFFFFFFu, 0);
+}
+
 static uint32_t rn_rt_fill_consts(NSArray<NSDictionary *> *fcs, rn_m2v_rt_const *out, uint32_t max) {
     uint32_t n = 0;
     for (NSDictionary *d in fcs) {
@@ -413,6 +787,11 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     rn_m2v_rt_comp_enc *cenc = NULL;
     rn_m2v_rt_blit_enc *benc = NULL;
     NSMutableArray<RNEventOp *> *postSignals = [NSMutableArray array];
+    rn_m2v_rt_texture *scanSrc = NULL;
+    size_t scanW = 0, scanH = 0;
+    uint32_t scanId = 0;
+    BOOL scanStaged = NO, scanDirectCopy = NO;
+    uint32_t scanSlot = 0, scanHead = 0;
 
     cb->hostStart = rn_media_time();
     cb->gpuStart = cb->hostStart;
@@ -574,6 +953,15 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 }
                 if (rc != 0) { [cb fail:[NSString stringWithFormat:@"m2v-rt draw: %s", err]]; break; }
             }
+            if (rp->nt > 0 && rp->tex[0]) {
+                RedNaviMTLTexture *r0 = rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0];
+                if (r0->displayScan && r0->rtScanRoot) {
+                    scanSrc = r0->rtScanRoot;
+                    scanW = r0->w;
+                    scanH = r0->h;
+                    scanId = r0->surf ? (uint32_t)IOSurfaceGetID(r0->surf) : 0u;
+                }
+            }
             api->rend_end(renc);
 
         } else if ([rec isKindOfClass:[RNBlit class]]) {
@@ -651,6 +1039,35 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     }
 
     if (cenc) { api->comp_end(cenc); cenc = NULL; }
+
+    // Direct scanout: copy rendered VRAM frame into the leased RedNaviAccel2 display slot
+    // inside the same command buffer submission (zero extra submit / fence).
+    if (scanSrc && cb->st != MTLCommandBufferStatusError && !getenv("RN_M2V_SCANOUT_DRYRUN")) {
+        rn_m2v_rt_texture *stageTex = rn_rt_stage_lease(scanId, scanW, scanH, &scanSlot, &scanHead);
+        rn_m2v_rt_texture *copyDst = stageTex;
+        if (stageTex) {
+            scanStaged = YES;
+        } else {
+            RNRTScanSet *ss = rn_rt_scan_set(scanId, scanW, scanH);
+            if (ss && ss->n) {
+                copyDst = ss->tex[0];
+                scanHead = ss->head < 2u ? ss->head : 0u;
+                scanDirectCopy = YES;
+            }
+        }
+        if (copyDst) {
+            if (!benc) benc = api->blit_begin(rcb, err, sizeof(err));
+            if (benc) {
+                if (api->blit_copy_tex(benc, scanSrc, 0, 0, 0, 0, 0, (uint32_t)scanW, (uint32_t)scanH, 1,
+                                       copyDst, 0, 0, 0, 0, 0, err, sizeof(err)) != 0) {
+                    rn_log("m2v-rt direct scanout: blit_copy_tex(%zux%zu) failed: %s", scanW, scanH, err);
+                    scanStaged = NO;
+                    scanDirectCopy = NO;
+                }
+            }
+        }
+    }
+
     if (benc) { api->blit_end(benc); benc = NULL; }
 
     if (cb->st != MTLCommandBufferStatusError) {
@@ -670,6 +1087,20 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         for (RedNaviMTLTexture *t in surfWritten) {
             rn_rt_sync_iosurface_out(t);
         }
+        if (scanSrc && (scanStaged || scanDirectCopy)) {
+            BOOL presented = YES;
+            if (scanStaged) presented = (rn_rt_stage_commit(scanHead, scanId, scanSlot) == 0);
+            if (presented) {
+                rn_rt_frame_done();
+                @synchronized ([RedNaviMTLTexture class]) {
+                    if (scanHead < 2u) {
+                        g_rt_last_shown[scanHead] = scanSrc;
+                        g_rt_last_shown_w[scanHead] = scanW;
+                        g_rt_last_shown_h[scanHead] = scanH;
+                    }
+                }
+            }
+        }
         for (RNEventOp *ev in postSignals) {
             if (ev->event) ev->event.signaledValue = ev->value;
         }
@@ -677,4 +1108,3 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
 
     rn_rt_finish_cb(cb);
 }
-
