@@ -249,6 +249,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
 + (void)rn_flushDirty:(RedNaviMTLBuffer *)one;
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(NSUInteger)o;
 - (instancetype)initWithDevice:(id<MTLDevice>)d backing:(RNBacking *)k buffer:(rn_vk_buffer *)sub length:(NSUInteger)l options:(NSUInteger)o heap:(id)h;
+- (instancetype)initWithDevice:(id<MTLDevice>)d rtBuffer:(rn_m2v_rt_buffer *)sub length:(NSUInteger)l options:(NSUInteger)o heap:(id)h;
 @end
 
 static uint64_t rn_fnv64(const void *p, size_t n) { const uint64_t *w = p; uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n / 8; i++) h = (h ^ w[i]) * 1099511628211ull; const uint8_t *c = (const uint8_t *)p + (n & ~(size_t)7); for (size_t i = 0; i < (n & 7); i++) h = (h ^ c[i]) * 1099511628211ull; return h; }
@@ -332,6 +333,13 @@ static _Atomic long g_shTotal;                       // bytes of shadow copies i
 - (instancetype)initWithDevice:(id<MTLDevice>)d backing:(RNBacking *)k buffer:(rn_vk_buffer *)sub length:(NSUInteger)l options:(NSUInteger)o heap:(id)h {
     if ((self = [super init])) {
         backing = k; heap_ = h; b = sub;
+        dev = d; len = l; options = o; site_ = rn_site_enter('B');
+    }
+    return self;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d rtBuffer:(rn_m2v_rt_buffer *)sub length:(NSUInteger)l options:(NSUInteger)o heap:(id)h {
+    if ((self = [super init])) {
+        heap_ = h; rtBuf = sub;
         dev = d; len = l; options = o; site_ = rn_site_enter('B');
     }
     return self;
@@ -6368,6 +6376,7 @@ struct rn_range { NSUInteger off, len; const void *owner; };
     _Atomic NSUInteger used_;
     NSString *label_;
     RNBacking *mem_;                                 // the heap's memory (nil when it could not be allocated: then each buffer gets its own, as before)
+    rn_m2v_rt_heap *rtHeap_;                         // RN_M2V_RT=1 backing block for metal2vulkan-runtime HeapRange
     // The taken ranges of mem_, sorted by offset: one for each buffer that is alive and not aliasable (a C array: Geekbench keeps more than 30000 buffers in one heap, and building and
     // sorting a list of objects for each new buffer took most of the CPU time there). The first packed_ ranges touch each other from offset 0, so the search starts after them.
     struct rn_range *ranges_; size_t nranges_, cranges_, packed_;
@@ -6384,6 +6393,16 @@ static char rn_heap_lease_key;
     if (!(self = [super init])) return nil;
     dev_ = d;
     desc_ = [desc copy];
+    if (rn_m2v_rt_enabled()) {
+        const rn_m2v_rt_api *api = NULL; rn_m2v_rt_device *rtdev = NULL;
+        if (rn_rt_ensure(&api, &rtdev, NULL) && desc.size) {
+            char herr[256] = "";
+            rtHeap_ = api->heap_create(rtdev, (uint64_t)desc.size, (uint32_t)desc.storageMode, herr, sizeof(herr));
+            if (!rtHeap_) rn_log("m2v-rt heap_create(%lu, sm=%lu) failed: %s", (unsigned long)desc.size, (unsigned long)desc.storageMode, herr);
+        }
+        rn_log("heap: %lu bytes, storage %lu, type %ld, memory in %s", (unsigned long)desc.size, (unsigned long)desc.storageMode, (long)desc.type, rtHeap_ ? "m2v-rt" : "none");
+        return self;
+    }
     rn_vk *vk = rn_vk_shared();
     // A Private heap's memory is one allocation in VRAM the CPU cannot map (its buffers are Private too); a Shared or Managed heap's is host memory within the per-process budget.
     // When neither works the heap has no memory of its own and each resource gets its own (counted against the heap's size).
@@ -6444,7 +6463,8 @@ static char rn_heap_lease_key;
     NSUInteger at = i ? ranges_[i - 1].off + ranges_[i - 1].len : 0;
     for (; i < nranges_ && at + need > ranges_[i].off; i++) at = ranges_[i].off + ranges_[i].len;
     *index = i;
-    return at + need <= rn_vk_buffer_length(mem_->b) ? at : NSNotFound;
+    const NSUInteger cap = rtHeap_ ? (NSUInteger)rn_m2v_rt_get_api()->heap_length(rtHeap_) : (mem_ ? rn_vk_buffer_length(mem_->b) : 0);
+    return at + need <= cap ? at : NSNotFound;
 }
 - (BOOL)take:(NSUInteger)need at:(NSUInteger)at index:(size_t)i owner:(const void *)owner {
     if (nranges_ == cranges_) {
@@ -6470,12 +6490,12 @@ static char rn_heap_lease_key;
         if (lo < packed_) packed_ = lo;
     }
 }
-- (void)dealloc { free(ranges_); }
+- (void)dealloc { if (rtHeap_ && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->heap_destroy(rtHeap_); free(ranges_); }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     NSUInteger need = (length + 255) & ~(NSUInteger)255;
     if (!need) need = 256;
     if (![self reserve:need]) return nil;
-    if (!mem_) {                                     // no memory of its own: a buffer of the device, counted against the heap
+    if (!mem_ && !rtHeap_) {                         // no memory of its own: a buffer of the device, counted against the heap
         id<MTLBuffer> x = [dev_ newBufferWithLength:length options:options];
         [self lease:x bytes:need];
         return x;
@@ -6484,12 +6504,25 @@ static char rn_heap_lease_key;
     @synchronized(self) {
         size_t index = 0;
         const NSUInteger at = [self placeBytes:need index:&index];
-        rn_vk_buffer *sub = at == NSNotFound ? NULL : rn_vk_buffer_create_in(rn_vk_shared(), mem_->b, at, need);
-        if (sub) {
-            x = [[RedNaviMTLBuffer alloc] initWithDevice:dev_ backing:mem_ buffer:sub length:length options:options heap:self];
-            x->heapOffset_ = at;
-            if ([self take:need at:at index:index owner:(__bridge void *)x]) x->placed_ = YES;
-            else x = nil;
+        if (rtHeap_) {
+            char herr[256] = "";
+            const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+            rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
+            rn_m2v_rt_buffer *sub = (at == NSNotFound || !api || !rtdev) ? NULL : api->heap_new_buffer(rtdev, rtHeap_, at, need, herr, sizeof(herr));
+            if (sub) {
+                x = [[RedNaviMTLBuffer alloc] initWithDevice:dev_ rtBuffer:sub length:length options:options heap:self];
+                x->heapOffset_ = at;
+                if ([self take:need at:at index:index owner:(__bridge void *)x]) x->placed_ = YES;
+                else x = nil;
+            }
+        } else {
+            rn_vk_buffer *sub = at == NSNotFound ? NULL : rn_vk_buffer_create_in(rn_vk_shared(), mem_->b, at, need);
+            if (sub) {
+                x = [[RedNaviMTLBuffer alloc] initWithDevice:dev_ backing:mem_ buffer:sub length:length options:options heap:self];
+                x->heapOffset_ = at;
+                if ([self take:need at:at index:index owner:(__bridge void *)x]) x->placed_ = YES;
+                else x = nil;
+            }
         }
     }
     if (!x) { atomic_fetch_sub(&used_, need); atomic_fetch_add(&g_hb_reuse, 1); return nil; }   // fragmented: the caller makes another heap
@@ -6513,11 +6546,23 @@ static char rn_heap_lease_key;
         return nil;
     }
     RedNaviMTLBuffer *x = nil;
-    rn_vk_buffer *sub = mem_ ? rn_vk_buffer_create_in(rn_vk_shared(), mem_->b, offset, need) : NULL;
-    if (sub) { x = [[RedNaviMTLBuffer alloc] initWithDevice:dev_ backing:mem_ buffer:sub length:length options:options heap:self]; x->heapOffset_ = offset; }
-    else {
-        static int said; if (said++ < 20) rn_log("heap: buffer of %lu bytes at offset %lu: %s, a buffer of its own", (unsigned long)length, (unsigned long)offset, mem_ ? "the offset is not aligned for the card" : "the heap has no memory");
-        x = [dev_ newBufferWithLength:length options:options];
+    if (rtHeap_) {
+        char herr[256] = "";
+        const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+        rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
+        rn_m2v_rt_buffer *sub = (api && rtdev) ? api->heap_new_buffer(rtdev, rtHeap_, offset, need, herr, sizeof(herr)) : NULL;
+        if (sub) { x = [[RedNaviMTLBuffer alloc] initWithDevice:dev_ rtBuffer:sub length:length options:options heap:self]; x->heapOffset_ = offset; }
+        else {
+            static int said; if (said++ < 20) rn_log("m2v-rt heap: buffer of %lu bytes at offset %lu failed (%s), standalone", (unsigned long)length, (unsigned long)offset, herr);
+            x = [dev_ newBufferWithLength:length options:options];
+        }
+    } else {
+        rn_vk_buffer *sub = mem_ ? rn_vk_buffer_create_in(rn_vk_shared(), mem_->b, offset, need) : NULL;
+        if (sub) { x = [[RedNaviMTLBuffer alloc] initWithDevice:dev_ backing:mem_ buffer:sub length:length options:options heap:self]; x->heapOffset_ = offset; }
+        else {
+            static int said; if (said++ < 20) rn_log("heap: buffer of %lu bytes at offset %lu: %s, a buffer of its own", (unsigned long)length, (unsigned long)offset, mem_ ? "the offset is not aligned for the card" : "the heap has no memory");
+            x = [dev_ newBufferWithLength:length options:options];
+        }
     }
     if (!x) { static int said; if (said++ < 20) rn_log("heap: buffer of %lu bytes at offset %lu: allocation failed, nil", (unsigned long)length, (unsigned long)offset); return nil; }
     NSUInteger cur = atomic_load(&used_);                // usedSize: the highest end placed so far
@@ -6586,6 +6631,7 @@ void rn_compute_install(Class k, Class sup) {
             }), "@16@0:8");
             class_addMethod(k, sv, imp_implementationWithBlock(^id(id self) {
                 if (rn_gate() && rn_m2v_rt_enabled()) return @"AMD";
+                if (rn_gate() && rn_m2v_rt_enabled()) return getenv("RN_DEVICE_VENDOR") ? [NSString stringWithUTF8String:getenv("RN_DEVICE_VENDOR")] : @"AMD";
                 if (rn_gate() && rn_vk_shared() && getenv("RN_DEVICE_VENDOR")) return [NSString stringWithUTF8String:getenv("RN_DEVICE_VENDOR")];
                 return rn_gate() && rn_vk_shared() ? @"AMD" : (ov ? ((id(*)(id, SEL))ov)(self, sv) : nil);
             }), "@16@0:8");
@@ -7106,6 +7152,7 @@ void rn_compute_install(Class k, Class sup) {
             imp_b ou = mu ? (imp_b)method_getImplementation(mu) : NULL;
             class_addMethod(k, sw, imp_implementationWithBlock(^uint64_t(id self) {
                 if (!rn_gate() || rn_is_ws()) return ow ? ow(self, sw) : 0;
+                if (rn_m2v_rt_enabled()) return (6ull << 30);
                 const uint64_t v = rn_vk_vram_size(rn_vk_shared());
                 return v > (2ull << 30) ? v - (1ull << 30) : (v ? v : (4ull << 30));
             }), mw ? method_getTypeEncoding(mw) : "Q16@0:8");

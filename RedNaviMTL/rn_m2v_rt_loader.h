@@ -22,7 +22,11 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
 const rn_m2v_rt_api *rn_m2v_rt_get_api(void);
 rn_m2v_rt_device    *rn_m2v_rt_get_device(void);
 
+// Resolves a symbol exported by the bundled RADV ICD (libvulkan_radeon.dylib),
+// such as rn_bridge_scanout / rn_bridge_scanout_info / rn_bridge_present,
+// without opening a separate legacy rn_vk device.
+void *rn_m2v_rt_icd_symbol(const char *name);
+
 #ifdef __cplusplus
 }
 #endif
-

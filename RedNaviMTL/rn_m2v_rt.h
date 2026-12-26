@@ -11,9 +11,10 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 2u
+#define RN_M2V_RT_ABI_VERSION 3u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
+typedef struct rn_m2v_rt_heap         rn_m2v_rt_heap;
 typedef struct rn_m2v_rt_buffer       rn_m2v_rt_buffer;
 typedef struct rn_m2v_rt_texture      rn_m2v_rt_texture;
 typedef struct rn_m2v_rt_sampler      rn_m2v_rt_sampler;
@@ -147,6 +148,11 @@ typedef struct {
     void (*device_destroy)(rn_m2v_rt_device *dev);
     const char *(*device_name)(const rn_m2v_rt_device *dev);
 
+    rn_m2v_rt_heap *(*heap_create)(rn_m2v_rt_device *dev, uint64_t size, uint32_t storage_mode, char *err, size_t errlen);
+    void (*heap_destroy)(rn_m2v_rt_heap *heap);
+    uint64_t (*heap_length)(const rn_m2v_rt_heap *heap);
+    rn_m2v_rt_buffer *(*heap_new_buffer)(rn_m2v_rt_device *dev, rn_m2v_rt_heap *heap, uint64_t offset, uint64_t len, char *err, size_t errlen);
+
     rn_m2v_rt_buffer *(*buffer_create)(rn_m2v_rt_device *dev, uint64_t len, uint32_t storage_mode, const void *init_bytes, uint64_t init_len, char *err, size_t errlen);
     rn_m2v_rt_buffer *(*buffer_import_host)(rn_m2v_rt_device *dev, void *ptr, uint64_t len, char *err, size_t errlen);
     void (*buffer_destroy)(rn_m2v_rt_buffer *buf);
@@ -229,4 +235,3 @@ typedef struct {
 #ifdef __cplusplus
 }
 #endif
-

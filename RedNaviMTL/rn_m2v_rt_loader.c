@@ -16,6 +16,8 @@ static int g_rt_state = 0; // 0=uninit, 1=ready, -1=failed
 static char g_rt_err[512];
 static rn_m2v_rt_api g_rt_api;
 static rn_m2v_rt_device *g_rt_dev = NULL;
+static char g_vk_dir[1024];
+static void *g_icd_handle = NULL;
 
 int rn_m2v_rt_enabled(void) {
     static int v = -1;
@@ -60,6 +62,11 @@ static int load_all_syms(void *h) {
     LOAD_SYM(device_open, "rn_m2v_rt_device_open");
     LOAD_SYM(device_destroy, "rn_m2v_rt_device_destroy");
     LOAD_SYM(device_name, "rn_m2v_rt_device_name");
+
+    LOAD_SYM(heap_create, "rn_m2v_rt_heap_create");
+    LOAD_SYM(heap_destroy, "rn_m2v_rt_heap_destroy");
+    LOAD_SYM(heap_length, "rn_m2v_rt_heap_length");
+    LOAD_SYM(heap_new_buffer, "rn_m2v_rt_heap_new_buffer");
 
     LOAD_SYM(buffer_create, "rn_m2v_rt_buffer_create");
     LOAD_SYM(buffer_import_host, "rn_m2v_rt_buffer_import_host");
@@ -145,8 +152,8 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
                    char *err, size_t errlen) {
     pthread_mutex_lock(&g_rt_mu);
     if (g_rt_state == 0) {
-        char vkdir[1024];
-        find_vk_dir(vkdir, sizeof(vkdir));
+        find_vk_dir(g_vk_dir, sizeof(g_vk_dir));
+        const char *vkdir = g_vk_dir;
 
         char icd[1200];
         snprintf(icd, sizeof(icd), "%s/rn_icd.json", vkdir);
@@ -208,3 +215,17 @@ rn_m2v_rt_device *rn_m2v_rt_get_device(void) {
     return (g_rt_state == 1) ? g_rt_dev : NULL;
 }
 
+void *rn_m2v_rt_icd_symbol(const char *name) {
+    if (!name || !name[0]) return NULL;
+    pthread_mutex_lock(&g_rt_mu);
+    if (!g_icd_handle) {
+        if (!g_vk_dir[0]) find_vk_dir(g_vk_dir, sizeof(g_vk_dir));
+        char icdlib[1200];
+        snprintf(icdlib, sizeof(icdlib), "%s/libvulkan_radeon.dylib", g_vk_dir);
+        g_icd_handle = dlopen(icdlib, RTLD_NOLOAD | RTLD_LAZY);
+        if (!g_icd_handle) g_icd_handle = dlopen(icdlib, RTLD_LAZY | RTLD_LOCAL);
+    }
+    void *sym = g_icd_handle ? dlsym(g_icd_handle, name) : NULL;
+    pthread_mutex_unlock(&g_rt_mu);
+    return sym;
+}
