@@ -852,7 +852,8 @@ void RedNaviProbe::publishSecondaryHead(bool queuesReady) {
     }
     h->setProperty("display-mode", "inherit-gop");
     h->setProperty("display-fixed-mode", kOSBooleanTrue);
-    h->setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+    // Keep IORegistry uapi-version at 11 for installed RedNaviFB/RedNaviAccel2 ordered-inherit policy; RN_UC_INFO reports RN_UAPI_VERSION (12).
+    h->setProperty("uapi-version", 11ull, 32);
     h->setProperty("gfx-queue-ready", queuesReady ? kOSBooleanTrue : kOSBooleanFalse);
     h->setProperty("rednavi-fb-ready", kOSBooleanTrue);
     headNub1 = h;
@@ -7230,7 +7231,7 @@ class IOAccelRedNaviClient : public IOUserClient {
             IOLockUnlock(gpuOwner->boLock);
         }
         for (uint32_t i = 0; i < kMaxHandles; i++) {
-            if (boIdx[i] >= 0) { gpuOwner->releaseBo(boIdx[i], this); boIdx[i] = -1; }
+            if (boIdx[i] >= 0) { gpuOwner->releaseBo(boIdx[i], nullptr); boIdx[i] = -1; }
             if (hflags) hflags[i] = 0;
         }
         boUsed = 0;
@@ -7585,7 +7586,8 @@ public:
                 const int idx = boOf(handle);
                 if (idx < 0) break;
                 for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used && maps[i].handle == handle) unmapSlot(i);
-                gpuOwner->releaseBo(idx, this);
+                const bool imported = hflags && (hflags[handle - 1] & HF_IMPORTED) != 0;
+                gpuOwner->releaseBo(idx, imported ? nullptr : this);
                 if (hflags) {
                     if ((hflags[handle - 1] & HF_IMPORTED) && imports > 0) imports--;
                     hflags[handle - 1] = 0;
@@ -8339,11 +8341,12 @@ void RedNaviProbe::releaseBo(int idx, IOAccelRedNaviClient *by) {
     {
         RNLockGuard g(boLock);
         if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size) return;
-        if (shares) {
+        if (shares && by) {
             for (uint32_t i = 0; i < kShareCap; i++)
                 if (shares[i].used && shares[i].boIdx == idx && shares[i].owner == by) shares[i] = {};
         }
         if (bos[idx].holders > 1) { bos[idx].holders--; return; }
+        bos[idx].dying = true;
         last = true;
     }
     if (last) destroyBo(idx);
@@ -10168,7 +10171,8 @@ bool RedNaviProbe::start(IOService *provider) {
         }
         // Publish observed readiness separately from framebuffer ownership and service registration.
         if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
-        setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+        // Keep IORegistry uapi-version at 11 for installed RedNaviFB/RedNaviAccel2 ordered-inherit policy; RN_UC_INFO reports RN_UAPI_VERSION (12).
+        setProperty("uapi-version", 11ull, 32);
         setProperty("gfx-queue-ready", queuesReady ? kOSBooleanTrue : kOSBooleanFalse);
         // Keep UCLK locked on GOP-inherit (GOP static watermarks glitch on UCLK P-state switches).
         if (dcn321DmubUp) {
@@ -10286,7 +10290,8 @@ bool RedNaviProbe::start(IOService *provider) {
     powerStart();
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(uclkMustLock(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
-    setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+    // Keep IORegistry uapi-version at 11 for installed RedNaviFB/RedNaviAccel2 ordered-inherit policy; RN_UC_INFO reports RN_UAPI_VERSION (12).
+    setProperty("uapi-version", 11ull, 32);
     setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
     trace("start: register service");
     registerService();
