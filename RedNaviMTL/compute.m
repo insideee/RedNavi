@@ -46,7 +46,7 @@ static uint64_t rn_rt_region_byte_span(MTLRegion r, NSUInteger bpr, NSUInteger b
 static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t);
-static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot);
+static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot, __strong id *outOwner, __strong id *outRootOwner);
 static unsigned rn_rt_scan_head_for(uint32_t surfId, size_t w, size_t h, BOOL *outShouldPresent);
 static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error);
 static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, NSError **error);
@@ -862,6 +862,8 @@ static void rn_park_touch(void) {
     rn_vk_depth *dep;
     rn_m2v_rt_texture *rtTex;                                // a depth or stencil texture: no image, no host copy
     rn_m2v_rt_texture *rtScanRoot;                           // RN_M2V_RT=1 direct scanout BGRA8 Private VRAM card copy root
+    id rtTexOwner;                                           // retains RNRTTexBox for borrowed scanout textures
+    id rtScanRootOwner;                                      // retains RNRTTexBox for scanout root texture
     BOOL rtTexBorrowed;                                      // YES when rtTex is owned by the per-IOSurface scanout cache
     BOOL rtFallbackBufCopy;                                  // YES when texture_create_over_buffer fell back to a copy texture
     id<MTLDevice> dev;
@@ -1065,7 +1067,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         }
         displayScan = isDispScan;
         char err[256] = "";
-        if (isDispScan && rn_rt_scanout_bind(io, desc.pixelFormat, sw, sh, &rtTex, &rtScanRoot)) {
+        if (isDispScan && rn_rt_scanout_bind(io, desc.pixelFormat, sw, sh, &rtTex, &rtScanRoot, &rtTexOwner, &rtScanRootOwner)) {
             rtTexBorrowed = YES;
             zeroCopy = YES;
         }
@@ -1420,6 +1422,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         t->displayScan = t->parent->displayScan;
         t->zeroCopy = t->parent->zeroCopy;
         t->rtScanRoot = t->parent->rtScanRoot;
+        t->rtScanRootOwner = t->parent->rtScanRootOwner;
         t->surf = t->parent->surf ? (IOSurfaceRef)CFRetain(t->parent->surf) : NULL;
         t->swz = sw ? *sw : (MTLTextureSwizzleChannels){MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
         return t;
@@ -1484,6 +1487,12 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 - (MTLPixelFormat)pixelFormat { return pf; }
 - (NSUInteger)width { return w; }
 - (NSString *)formattedDescription:(NSUInteger)indent { return [self description]; }
+- (void)didModifyData {
+    if (rtTex && rn_m2v_rt_get_api()) {
+        char err[256] = "";
+        (void)rn_m2v_rt_get_api()->texture_did_modify_data(rtTex, err, sizeof(err));
+    }
+}
 - (NSUInteger)height { return (alen && (ttype == MTLTextureType1D || ttype == MTLTextureType1DArray)) ? 1 : h; }
 - (NSUInteger)depth { return RN_LAYERED(ttype) ? 1 : d; }
 - (NSUInteger)mipmapLevelCount { return levels_ ? levels_ : 1; }
@@ -4886,7 +4895,30 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
 // Textures made inside a buffer ("client storage": CoreAnimation puts the pixels of a small image in a pooled MTLBuffer and makes a texture over them; without this it logged
 // "nil client storage texture from buffer" thousands of times and the image was never drawn). The texture keeps the buffer and copies the rows out of it before each command buffer.
 @implementation RedNaviMTLBuffer (RNTexture)
-- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow { return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow]; }
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
+    if (rtBuf && rn_m2v_rt_get_api()) {
+        const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+        rn_m2v_rt_device *rtdev = rn_m2v_rt_get_device();
+        rn_m2v_rt_tex_desc td;
+        rn_rt_tex_desc_from_mtl(desc, &td, NO);
+        if (!td.usage) td.usage = MTLTextureUsageShaderRead;
+        char err[256] = "";
+        rn_m2v_rt_texture *rt = api->texture_create_tiled_over_buffer(rtdev, rtBuf, &td, (uint64_t)offset, (uint64_t)bytesPerRow, err, sizeof(err));
+        if (rt) {
+            RedNaviMTLTexture *t = [RedNaviMTLTexture new];
+            t->rtTex = rt; t->dev = dev; t->pf = desc.pixelFormat;
+            t->w = MAX((NSUInteger)1, desc.width); t->h = MAX((NSUInteger)1, desc.height); t->d = MAX((NSUInteger)1, desc.depth);
+            t->ttype = desc.textureType; t->levels_ = MAX((NSUInteger)1, desc.mipmapLevelCount); t->samples_ = MAX((NSUInteger)1, desc.sampleCount);
+            t->alen = MAX((NSUInteger)1, desc.arrayLength); t->usage_ = desc.usage;
+            const int vf = rn_vk_format_of(desc.pixelFormat);
+            t->texel = vf ? rn_vk_format_texel_bytes(vf) : 4;
+            t->srcBuf = self; t->srcOff = offset; t->srcBpr = bytesPerRow;
+            t->zeroCopy = YES;
+            return (id<MTLTexture>)t;
+        }
+    }
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
     static int said;
     if (said < 12) { said++; rn_log("newTextureWithDescriptor:offset:bytesPerRow: on a buffer of %lu bytes: %lux%lu format %lu type %ld offset %lu bytes per row %lu", (unsigned long)len, (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (long)desc.textureType, (unsigned long)offset, (unsigned long)bytesPerRow); }
@@ -4953,9 +4985,15 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
         char err[256] = "";
         BOOL zc = NO;
         rn_m2v_rt_texture *rt = NULL;
-        if (!getenv("RN_M2V_NO_ZC") && desc.textureType == MTLTextureType2D && desc.mipmapLevelCount <= 1) {
-            rt = api->texture_import_host(rtdev, bytes, (uint64_t)len, (uint64_t)off, (uint64_t)bpr, &td, err, sizeof(err));
-            if (rt) zc = YES;
+        if (!getenv("RN_M2V_NO_ZC") && desc.textureType == MTLTextureType2D) {
+            if (desc.mipmapLevelCount > 1) {
+                rt = api->texture_import_host_tiled(rtdev, bytes, (uint64_t)len, (uint64_t)off, (uint64_t)bpr, &td, err, sizeof(err));
+                if (rt) zc = YES;
+                else rn_log("m2v-rt tiled client texture(%lux%lu mips=%lu pf=%lu) fallback: %s", (unsigned long)tw, (unsigned long)th, (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.pixelFormat, err);
+            } else {
+                rt = api->texture_import_host(rtdev, bytes, (uint64_t)len, (uint64_t)off, (uint64_t)bpr, &td, err, sizeof(err));
+                if (rt) zc = YES;
+            }
         }
         if (!rt) {
             rt = api->texture_create(rtdev, &td, err, sizeof(err));

@@ -21,6 +21,7 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
 // Convenience accessors after rn_m2v_rt_init() has succeeded (returns NULL if not active).
 const rn_m2v_rt_api *rn_m2v_rt_get_api(void);
 rn_m2v_rt_device    *rn_m2v_rt_get_device(void);
+const char          *rn_m2v_rt_get_cache_dir(void);
 
 // Resolves a symbol exported by the bundled RADV ICD (libvulkan_radeon.dylib),
 // such as rn_bridge_scanout / rn_bridge_scanout_info / rn_bridge_present,

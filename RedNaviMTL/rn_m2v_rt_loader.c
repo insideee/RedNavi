@@ -5,6 +5,7 @@
 #include "rn_m2v_rt_loader.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,7 @@ static char g_rt_err[512];
 static rn_m2v_rt_api g_rt_api;
 static rn_m2v_rt_device *g_rt_dev = NULL;
 static char g_vk_dir[1024];
+static char g_cache_dir[512];
 static void *g_icd_handle = NULL;
 
 int rn_m2v_rt_enabled(void) {
@@ -80,12 +82,15 @@ static int load_all_syms(void *h) {
 
     LOAD_SYM(texture_create, "rn_m2v_rt_texture_create");
     LOAD_SYM(texture_import_host, "rn_m2v_rt_texture_import_host");
+    LOAD_SYM(texture_import_host_tiled, "rn_m2v_rt_texture_import_host_tiled");
     LOAD_SYM(texture_create_over_buffer, "rn_m2v_rt_texture_create_over_buffer");
+    LOAD_SYM(texture_create_tiled_over_buffer, "rn_m2v_rt_texture_create_tiled_over_buffer");
     LOAD_SYM(texture_create_view, "rn_m2v_rt_texture_create_view");
     LOAD_SYM(texture_destroy, "rn_m2v_rt_texture_destroy");
     LOAD_SYM(texture_gpu_resource_id, "rn_m2v_rt_texture_gpu_resource_id");
     LOAD_SYM(texture_replace_region, "rn_m2v_rt_texture_replace_region");
     LOAD_SYM(texture_get_bytes, "rn_m2v_rt_texture_get_bytes");
+    LOAD_SYM(texture_did_modify_data, "rn_m2v_rt_texture_did_modify_data");
 
     LOAD_SYM(sampler_create, "rn_m2v_rt_sampler_create");
     LOAD_SYM(sampler_destroy, "rn_m2v_rt_sampler_destroy");
@@ -203,16 +208,21 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
             static char uid_cache[256];
             const char *cache_dir = getenv("RN_M2V_RT_CACHE");
             if (!cache_dir || !cache_dir[0]) {
-                const char *base = NULL;
-                if (access("/Users/Shared/rednavi-m2v-cache", W_OK | X_OK) == 0)
-                    base = "/Users/Shared/rednavi-m2v-cache";
-                else if (access("/tmp/rednavi-m2v-cache", W_OK | X_OK) == 0)
-                    base = "/tmp/rednavi-m2v-cache";
-                if (base) {
-                    snprintf(uid_cache, sizeof(uid_cache), "%s/u%d", base, (int)getuid());
+                const int euid = (int)geteuid();
+                const char *bases[3] = { "/Users/Shared/rednavi-m2v-cache", "/private/var/tmp/rednavi-m2v-cache", "/tmp/rednavi-m2v-cache" };
+                for (int bi = 0; bi < 3 && !cache_dir; bi++) {
+                    (void)mkdir(bases[bi], 0777);
+                    snprintf(uid_cache, sizeof(uid_cache), "%s/u%d", bases[bi], euid);
                     (void)mkdir(uid_cache, 0755);
-                    if (access(uid_cache, W_OK | X_OK) == 0) cache_dir = uid_cache;
+                    if (faccessat(AT_FDCWD, uid_cache, W_OK | X_OK, AT_EACCESS) == 0) {
+                        cache_dir = uid_cache;
+                    }
                 }
+            }
+            if (cache_dir && cache_dir[0]) {
+                snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", cache_dir);
+            } else {
+                g_cache_dir[0] = '\0';
             }
             g_rt_dev = g_rt_api.device_open(cache_dir, g_rt_err, sizeof(g_rt_err));
             if (!g_rt_dev) {
@@ -239,6 +249,10 @@ const rn_m2v_rt_api *rn_m2v_rt_get_api(void) {
 
 rn_m2v_rt_device *rn_m2v_rt_get_device(void) {
     return (g_rt_state == 1) ? g_rt_dev : NULL;
+}
+
+const char *rn_m2v_rt_get_cache_dir(void) {
+    return g_cache_dir[0] ? g_cache_dir : NULL;
 }
 
 void *rn_m2v_rt_icd_symbol(const char *name) {

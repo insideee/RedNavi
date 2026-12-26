@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 4u
+#define RN_M2V_RT_ABI_VERSION 5u
 
 typedef struct rn_m2v_rt_device       rn_m2v_rt_device;
 typedef struct rn_m2v_rt_heap         rn_m2v_rt_heap;
@@ -166,12 +166,15 @@ typedef struct {
 
     rn_m2v_rt_texture *(*texture_create)(rn_m2v_rt_device *dev, const rn_m2v_rt_tex_desc *desc, char *err, size_t errlen);
     rn_m2v_rt_texture *(*texture_import_host)(rn_m2v_rt_device *dev, void *base_ptr, uint64_t alloc_len, uint64_t plane_offset, uint64_t plane_bpr, const rn_m2v_rt_tex_desc *desc, char *err, size_t errlen);
+    rn_m2v_rt_texture *(*texture_import_host_tiled)(rn_m2v_rt_device *dev, void *base_ptr, uint64_t alloc_len, uint64_t plane_offset, uint64_t plane_bpr, const rn_m2v_rt_tex_desc *desc, char *err, size_t errlen);
     rn_m2v_rt_texture *(*texture_create_over_buffer)(rn_m2v_rt_device *dev, rn_m2v_rt_buffer *buf, const rn_m2v_rt_tex_desc *desc, uint64_t offset, uint64_t bpr, char *err, size_t errlen);
+    rn_m2v_rt_texture *(*texture_create_tiled_over_buffer)(rn_m2v_rt_device *dev, rn_m2v_rt_buffer *buf, const rn_m2v_rt_tex_desc *desc, uint64_t offset, uint64_t bpr, char *err, size_t errlen);
     rn_m2v_rt_texture *(*texture_create_view)(rn_m2v_rt_device *dev, rn_m2v_rt_texture *base, uint32_t pixel_format, uint32_t texture_type, uint32_t first_level, uint32_t level_count, uint32_t first_slice, uint32_t slice_count, const uint8_t swizzle[4], char *err, size_t errlen);
     void (*texture_destroy)(rn_m2v_rt_texture *tex);
     uint64_t (*texture_gpu_resource_id)(const rn_m2v_rt_texture *tex);
     int (*texture_replace_region)(rn_m2v_rt_texture *tex, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, uint32_t level, uint32_t slice, const void *bytes, uint64_t total_bytes, uint64_t bpr, uint64_t bpi, char *err, size_t errlen);
     int (*texture_get_bytes)(rn_m2v_rt_texture *tex, void *out_bytes, uint64_t out_len, uint64_t bpr, uint64_t bpi, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, uint32_t level, uint32_t slice, char *err, size_t errlen);
+    int (*texture_did_modify_data)(rn_m2v_rt_texture *tex, char *err, size_t errlen);
 
     rn_m2v_rt_sampler *(*sampler_create)(rn_m2v_rt_device *dev, const rn_m2v_rt_sampler_desc *desc, char *err, size_t errlen);
     void (*sampler_destroy)(rn_m2v_rt_sampler *samp);
