@@ -47,6 +47,7 @@ static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t);
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t);
 static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot);
+static unsigned rn_rt_scan_head_for(uint32_t surfId, size_t w, size_t h, BOOL *outShouldPresent);
 static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error);
 static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc, NSError **error);
 static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb);
@@ -523,6 +524,7 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
     return rn_vk_buffer_contents(b);
 }
 - (NSUInteger)length { return len; }
+- (NSString *)formattedDescription:(NSUInteger)indent { return [self description]; }
 - (id<MTLDevice>)device { return dev; }
 - (MTLResourceOptions)resourceOptions { return options; }
 - (MTLStorageMode)storageMode { return rn_is_ws() ? MTLStorageModeShared : (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }   // as asked for (MPS picks blits by it)
@@ -1481,6 +1483,7 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 - (MTLTextureType)textureType { return (alen && (ttype == MTLTextureType1D || ttype == MTLTextureType1DArray)) || RN_LAYERED(ttype) || ttype == MTLTextureType2DMultisample ? ttype : (d > 1 ? MTLTextureType3D : MTLTextureType2D); }
 - (MTLPixelFormat)pixelFormat { return pf; }
 - (NSUInteger)width { return w; }
+- (NSString *)formattedDescription:(NSUInteger)indent { return [self description]; }
 - (NSUInteger)height { return (alen && (ttype == MTLTextureType1D || ttype == MTLTextureType1DArray)) ? 1 : h; }
 - (NSUInteger)depth { return RN_LAYERED(ttype) ? 1 : d; }
 - (NSUInteger)mipmapLevelCount { return levels_ ? levels_ : 1; }
@@ -4056,11 +4059,18 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (gpuOnly) self->asyncIntermediate_ = YES;
     }
     RedNaviMTLCommandBuffer *old = nil;
-    rn_vk *fvk = scanTex ? rn_vk_shared() : NULL;
     const uint32_t fsid = (scanTex && scanTex->surf) ? (uint32_t)IOSurfaceGetID(scanTex->surf) : 0u;
-    RNScanSet *set = (fvk && fsid) ? rn_scan_set(fvk, fsid, scanTex->w, scanTex->h) : NULL;
-    const unsigned h = (set && set->head < 2u) ? set->head : 0u;
-    if (scanTex && (!set || rn_surf_should_present(fvk, fsid, h))) {
+    unsigned h = 0u;
+    BOOL shouldPres = YES;
+    if (rn_m2v_rt_enabled()) {
+        if (scanTex) h = rn_rt_scan_head_for(fsid, scanTex->w, scanTex->h, &shouldPres);
+    } else {
+        rn_vk *fvk = scanTex ? rn_vk_shared() : NULL;
+        RNScanSet *set = (fvk && fsid) ? rn_scan_set(fvk, fsid, scanTex->w, scanTex->h) : NULL;
+        h = (set && set->head < 2u) ? set->head : 0u;
+        shouldPres = (!set || rn_surf_should_present(fvk, fsid, h));
+    }
+    if (scanTex && shouldPres) {
         [lk lock]; old = scanRing[h][scanN[h] & 1u]; scanRing[h][scanN[h] & 1u] = self; scanN[h]++; [lk unlock];
     } else {
         [lk lock]; old = cbRing[cbN & 15u]; cbRing[cbN & 15u] = self; cbN++; [lk unlock];

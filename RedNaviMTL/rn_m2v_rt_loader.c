@@ -163,6 +163,16 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
             setenv("VK_ICD_FILENAMES", icd, 0);
         }
 
+        char icdlib[1200];
+        snprintf(icdlib, sizeof(icdlib), "%s/libvulkan_radeon.dylib", vkdir);
+        if (access(icdlib, R_OK) == 0) {
+            setenv("RN_M2V_VK_ICD", icdlib, 0);
+        }
+        setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+        if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) {
+            setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+        }
+
         char vklib[1200];
         snprintf(vklib, sizeof(vklib), "%s/libvulkan.1.dylib", vkdir);
         if (access(vklib, R_OK) == 0) {

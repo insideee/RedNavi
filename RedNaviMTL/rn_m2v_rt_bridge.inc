@@ -502,6 +502,13 @@ static void rn_rt_frame_done(void) {
     if (present) present(0xFFFFFFFFu, 0);
 }
 
+static unsigned rn_rt_scan_head_for(uint32_t surfId, size_t w, size_t h, BOOL *outShouldPresent) {
+    RNRTScanSet *ss = surfId ? rn_rt_scan_set(surfId, w, h) : NULL;
+    const unsigned hd = (ss && ss->head < 2u) ? ss->head : 0u;
+    if (outShouldPresent) *outShouldPresent = (!ss || rn_rt_surf_should_present(surfId, hd));
+    return hd;
+}
+
 static uint32_t rn_rt_fill_consts(NSArray<NSDictionary *> *fcs, rn_m2v_rt_const *out, uint32_t max) {
     uint32_t n = 0;
     for (NSDictionary *d in fcs) {
