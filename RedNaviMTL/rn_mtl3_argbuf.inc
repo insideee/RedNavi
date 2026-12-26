@@ -81,12 +81,12 @@ static const char rn_argres_key;    // associated to an argument buffer: its tex
 }
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index {
     uint8_t *p = [self slotOf:[self fieldWithId:index] element:0];
-    if (p) { uint64_t h = [texture isKindOfClass:[RedNaviMTLTexture class]] && ((RedNaviMTLTexture *)texture)->img ? rn_vk_bindless_image_slot(rn_vk_shared(), ((RedNaviMTLTexture *)texture)->img) : 0; memcpy(p, &h, 8); }
+    if (p) { uint64_t h = 0; if ([texture isKindOfClass:[RedNaviMTLTexture class]]) { RedNaviMTLTexture *tx = (RedNaviMTLTexture *)texture; if (tx->rtTex && rn_m2v_rt_get_api()) h = rn_m2v_rt_get_api()->texture_gpu_resource_id(tx->rtTex); else if (tx->img) h = rn_vk_bindless_image_slot(rn_vk_shared(), tx->img); } memcpy(p, &h, 8); }
     @synchronized (buf_) { if (texture) [self resources][@(index)] = texture; else [[self resources] removeObjectForKey:@(index)]; }
 }
 - (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index {
     uint8_t *p = [self slotOf:[self fieldWithId:index] element:0];
-    if (p) { uint64_t h = [sampler isKindOfClass:[RedNaviMTLSamplerState class]] ? rn_vk_bindless_sampler_slot(rn_vk_shared(), ((RedNaviMTLSamplerState *)sampler)->s) : 0; memcpy(p, &h, 8); }
+    if (p) { uint64_t h = 0; if ([sampler isKindOfClass:[RedNaviMTLSamplerState class]]) { RedNaviMTLSamplerState *sp = (RedNaviMTLSamplerState *)sampler; if (sp->rtSamp && rn_m2v_rt_get_api()) h = rn_m2v_rt_get_api()->sampler_gpu_resource_id(sp->rtSamp); else if (sp->s) h = rn_vk_bindless_sampler_slot(rn_vk_shared(), sp->s); } memcpy(p, &h, 8); }
     @synchronized (buf_) { if (sampler) [self resources][@(index)] = sampler; else [[self resources] removeObjectForKey:@(index)]; }
 }
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)index { (void)index; rn_log("argument encoder: nested argument buffers are not supported yet"); return nil; }

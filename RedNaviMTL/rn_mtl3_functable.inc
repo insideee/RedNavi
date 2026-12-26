@@ -33,6 +33,7 @@
 @public
     id<MTLDevice> dev_;
     RedNaviMTLBuffer *buf_;              // one 64-bit word per slot
+    rn_m2v_rt_vft *rtVft;                // metal2vulkan-runtime VFT when RN_M2V_RT=1
     NSUInteger count_;
 }
 @end
@@ -40,11 +41,18 @@
 @implementation RedNaviMTLVisibleFunctionTable
 + (void)load { Protocol *p = objc_getProtocol("MTLVisibleFunctionTable"); if (p) class_addProtocol(self, p); }
 + (void)initialize { if (self == [RedNaviMTLVisibleFunctionTable class]) rn_add_default_resolver(self); }
+- (void)dealloc {
+    if (rtVft && rn_m2v_rt_get_api()) rn_m2v_rt_get_api()->vft_destroy(rtVft);
+}
 - (void)setFunction:(id)function atIndex:(NSUInteger)index {
     if (index >= count_) return;
     uint64_t word = 0;                   // nil clears the slot: a call of it does nothing and returns zero
     if ([function isKindOfClass:[RedNaviMTLFunctionHandle class]]) word = ((RedNaviMTLFunctionHandle *)function)->word_;
     else if (function) rn_log("visible function table: a handle that is not from this plug-in is stored as the null function");
+    if (rtVft && rn_m2v_rt_get_api()) {
+        rn_m2v_rt_get_api()->vft_set_function(rtVft, (uint64_t)index, (uint32_t)word);
+        return;
+    }
     uint64_t *w = buf_.contents;
     if (w) w[index] = word;
 }
@@ -76,6 +84,18 @@
 @implementation RedNaviMTLComputePipelineState (RedNaviFunctionTable)
 - (id)functionHandleWithFunction:(id)function {
     RedNaviMTLFunction *f = [function isKindOfClass:[RedNaviMTLFunction class]] ? function : rn_source_function(function, dev);       // the app holds the function of a source library as the system made it
+    if (rtPso && rn_m2v_rt_get_api() && f) {
+        for (NSUInteger i = 0; i < rtCallable.count; i++) {
+            RedNaviMTLFunction *cand = rtCallable[i];
+            if (cand != f && !([cand->name isEqualToString:f->name] && [cand->bitcode isEqualToData:f->bitcode])) continue;
+            uint32_t w = rn_m2v_rt_get_api()->compute_pso_function_handle(rtPso, (uint32_t)i);
+            if (!w) continue;
+            RedNaviMTLFunctionHandle *h = [RedNaviMTLFunctionHandle new];
+            h->dev_ = dev; h->name_ = f.name; h->type_ = f->type; h->word_ = w; h->pipeline_ = self;
+            return h;
+        }
+        return nil;
+    }
     RedNaviMTLFunction *k = [src isKindOfClass:[RedNaviMTLFunction class]] ? src : nil;
     if (!f || !k) return nil;
     NSArray *linked = k->linkedFns;
@@ -95,6 +115,12 @@
     if (!n || n > (1u << 20)) return nil;
     RedNaviMTLVisibleFunctionTable *t = [RedNaviMTLVisibleFunctionTable new];
     t->dev_ = dev; t->count_ = n;
+    if (rtPso && rn_m2v_rt_get_api()) {
+        char err[256] = "";
+        t->rtVft = rn_m2v_rt_get_api()->vft_create(rtPso, (uint64_t)n, err, sizeof(err));
+        if (!t->rtVft) { rn_log("m2v-rt vft_create failed: %s", err); return nil; }
+        return t;
+    }
     t->buf_ = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:MAX(n * 8, (NSUInteger)16) options:MTLResourceStorageModeShared];
     if (!t->buf_) return nil;
     memset(t->buf_.contents, 0, t->buf_.length);
@@ -109,8 +135,11 @@
 
 @implementation RedNaviMTLComputeCommandEncoder (RedNaviFunctionTable)
 - (void)setVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index {
-    if (![table isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]) return;
-    [self setBuffer:(id<MTLBuffer>)((RedNaviMTLVisibleFunctionTable *)table)->buf_ offset:0 atIndex:index];
+    if (!rn_slot_ok(index, "visible function table")) return;
+    if (![table isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]) { vfts[index] = nil; return; }
+    RedNaviMTLVisibleFunctionTable *vt = (RedNaviMTLVisibleFunctionTable *)table;
+    if (vt->rtVft) { vfts[index] = vt; bufs[index] = nil; bytesAt[index] = nil; return; }
+    [self setBuffer:(id<MTLBuffer>)vt->buf_ offset:0 atIndex:index];
 }
 - (void)setVisibleFunctionTables:(const id __unsafe_unretained [])tables withBufferRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setVisibleFunctionTable:(tables ? tables[i] : nil) atBufferIndex:range.location + i];
