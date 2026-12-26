@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// End-to-end hardware verification of Caminho 1:
+// End-to-end hardware verification of Path 1:
 //   Metal MSL -> Apple MTLCompilerService AIR bitcode -> librn_air2spirv_v2.dylib (metal2vulkan 0.2.0,
 //   zero libLLVM.dylib / zero libSPIRV-Tools.dylib) -> RedNavi rn_vk Set 1 bindless heap -> RX 7600 GPU.
 #import <Foundation/Foundation.h>

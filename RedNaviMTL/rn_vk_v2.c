@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// Set 1 identity bindless heap + metal2vulkan 0.2.0 compute/render execution layer (Caminho 1).
+// Set 1 identity bindless heap + metal2vulkan 0.2.0 compute/render execution layer (Path 1).
 #include "rn_vk_v2.h"
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>

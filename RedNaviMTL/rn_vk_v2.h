@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
 // Set 1 identity bindless heap + metal2vulkan 0.2.0 compute/render execution layer
-// built over RedNavi's rn_vk (Caminho 1 prototype).
+// built over RedNavi's rn_vk (Path 1 prototype).
 #pragma once
 #include "rn_vk.h"
 #include "rn_air_v2.h"
