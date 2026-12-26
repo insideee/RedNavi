@@ -49,6 +49,9 @@ static void rn_rt_sync_iosurface_in(RedNaviMTLTexture *t, BOOL *drainedAsync, in
 static void rn_rt_sync_iosurface_out(RedNaviMTLTexture *t);
 static void rn_rt_sync_srcraw_in(RedNaviMTLTexture *t, BOOL *drainedAsync, int selfQ);
 static BOOL rn_rt_scanout_bind(IOSurfaceRef io, MTLPixelFormat pf, size_t w, size_t h, rn_m2v_rt_texture **outTex, rn_m2v_rt_texture **outRoot, __strong id *outOwner, __strong id *outRootOwner);
+static BOOL rn_rt_disp_sid_known(uint32_t sid);
+static void rn_rt_disp_sid_remember(uint32_t sid);
+static BOOL rn_rt_iosurf_peek(IOSurfaceRef io, NSUInteger plane, BOOL *outDisp, void **outBase, size_t *outAllocSz, uint64_t *outPoff, uint64_t *outPbpr);
 static BOOL rn_rt_iosurf_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, IOSurfaceRef io, NSUInteger plane, void *base, size_t allocSz, uint64_t poff, uint64_t pbpr, uint32_t rawDescUsage, BOOL isDispScan, const rn_m2v_rt_tex_desc *td, rn_m2v_rt_texture **outTex, __strong id *outTexOwner, __strong id *outBufOwner, BOOL *outBorrowed, BOOL *outSeedTiled, uint32_t *outSeed, char *err, size_t errlen);
 static uint64_t rn_rt_scan_gen_bump(unsigned head, uint32_t sid);
 static uint32_t rn_rt_presenting_scan_sid(RedNaviMTLCommandBuffer *cb, size_t *outW, size_t *outH);
@@ -1081,12 +1084,22 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         td.width = (uint32_t)MAX((size_t)1, sw);
         td.height = (uint32_t)MAX((size_t)1, sh);
         if (!td.usage) td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
         BOOL isDispScan = NO;
-        if (!planes) {
-            CFTypeRef nm = IOSurfaceCopyValue(io, CFSTR("IOSurfaceName"));
-            isDispScan = nm && CFGetTypeID(nm) == CFStringGetTypeID() &&
-                CFStringCompare((CFStringRef)nm, CFSTR("CoreDisplay Scanout"), 0) == kCFCompareEqualTo;
-            if (nm) CFRelease(nm);
+        void *peekBase = NULL;
+        size_t peekAllocSz = 0;
+        uint64_t peekPoff = 0, peekPbpr = 0;
+        const BOOL peekHit = rn_rt_iosurf_peek(io, pl, &isDispScan, &peekBase, &peekAllocSz, &peekPoff, &peekPbpr);
+        if (!peekHit && !planes) {
+            if (rn_rt_disp_sid_known(sid)) {
+                isDispScan = YES;
+            } else {
+                CFTypeRef nm = IOSurfaceCopyValue(io, CFSTR("IOSurfaceName"));
+                isDispScan = nm && CFGetTypeID(nm) == CFStringGetTypeID() &&
+                    CFStringCompare((CFStringRef)nm, CFSTR("CoreDisplay Scanout"), 0) == kCFCompareEqualTo;
+                if (nm) CFRelease(nm);
+                if (isDispScan) rn_rt_disp_sid_remember(sid);
+            }
         }
         displayScan = isDispScan;
         char err[256] = "";
@@ -1094,23 +1107,39 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             rtTexBorrowed = YES;
             zeroCopy = YES;
         }
-        if (!rtTex && !rn_env_m2v_no_zc() && IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
-            void *base = IOSurfaceGetBaseAddress(io);
-            void *pbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, pl) : base;
-            const size_t allocSz = IOSurfaceGetAllocSize(io);
-            const size_t pbpr = planes ? IOSurfaceGetBytesPerRowOfPlane(io, pl) : IOSurfaceGetBytesPerRow(io);
-            IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
-            if (base && pbase && allocSz && pbpr && (uintptr_t)pbase >= (uintptr_t)base) {
-                const uint64_t poff = (uint64_t)((uintptr_t)pbase - (uintptr_t)base);
+        if (!rtTex && !rn_env_m2v_no_zc()) {
+            void *base = NULL;
+            size_t allocSz = 0;
+            uint64_t poff = 0, pbpr = 0;
+            BOOL haveGeom = NO;
+            if (peekHit && peekBase && peekAllocSz && peekPbpr) {
+                base = peekBase;
+                allocSz = peekAllocSz;
+                poff = peekPoff;
+                pbpr = peekPbpr;
+                haveGeom = YES;
+            } else if (IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+                base = IOSurfaceGetBaseAddress(io);
+                void *pbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, pl) : base;
+                allocSz = IOSurfaceGetAllocSize(io);
+                const size_t rawPbpr = planes ? IOSurfaceGetBytesPerRowOfPlane(io, pl) : IOSurfaceGetBytesPerRow(io);
+                IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
+                if (base && pbase && allocSz && rawPbpr && (uintptr_t)pbase >= (uintptr_t)base) {
+                    poff = (uint64_t)((uintptr_t)pbase - (uintptr_t)base);
+                    pbpr = (uint64_t)rawPbpr;
+                    haveGeom = YES;
+                }
+            }
+            if (haveGeom) {
                 rtPoff = poff;
-                rtPbpr = (uint64_t)pbpr;
-                if (rn_rt_iosurf_acquire_tex(api, rtdev, io, pl, base, allocSz, poff, (uint64_t)pbpr,
+                rtPbpr = pbpr;
+                if (rn_rt_iosurf_acquire_tex(api, rtdev, io, pl, base, allocSz, poff, pbpr,
                                              (uint32_t)desc.usage, isDispScan, &td,
                                              &rtTex, &rtTexOwner, &rtBufOwner, &rtTexBorrowed, &rtSeedTiled, &surfSeed, err, sizeof(err))) {
                     zeroCopy = YES;
                 }
                 if (!rtTex) {
-                    rtTex = api->texture_import_host(rtdev, base, (uint64_t)allocSz, poff, (uint64_t)pbpr, &td, err, sizeof(err));
+                    rtTex = api->texture_import_host(rtdev, base, (uint64_t)allocSz, poff, pbpr, &td, err, sizeof(err));
                     if (rtTex) zeroCopy = YES;
                     else if (rn_env_log_v2()) rn_log("m2v-rt iosurface zero-copy import fallback: %s", err);
                 }
@@ -2778,20 +2807,20 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 @interface RedNaviMTLRenderCommandEncoder : NSObject {
     RedNaviMTLCommandBuffer *cb;
     RNRenderPass *pass;
-    RedNaviMTLRenderPipelineState *pso;
-    RedNaviMTLBuffer *bufs[2][RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLRenderPipelineState *pso;
+    __unsafe_unretained RedNaviMTLBuffer *bufs[2][RN_MTL_SLOTS];
     uint64_t offs[2][RN_MTL_SLOTS];
-    NSData *bytesAt[2][RN_MTL_SLOTS];
+    __unsafe_unretained NSData *bytesAt[2][RN_MTL_SLOTS];
     uint32_t curBytesOff[2][RN_MTL_SLOTS];
     uint32_t curBytesLen[2][RN_MTL_SLOTS];
     uint32_t curBufMask[2], curBytesMask[2], curTexMask[2], curSampMask[2];
-    RedNaviMTLTexture *texs[2][RN_MTL_SLOTS];
-    RedNaviMTLSamplerState *samps[2][RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLTexture *texs[2][RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLSamplerState *samps[2][RN_MTL_SLOTS];
     BOOL hasViewport, hasScissor, hasBlendColor;
     float blendColor[4];
     double viewport[6];
     uint32_t scissor[4];
-    RedNaviMTLDepthStencilState *dss;                // the depth stencil state set, if any
+    __unsafe_unretained RedNaviMTLDepthStencilState *dss; // the depth stencil state set, if any
     uint32_t stencilRef[2];                          // front and back reference values
     unsigned cullMode;                               // MTLCullMode, default none
     BOOL counterClockwise;                           // MTLWinding, default clockwise
@@ -4341,7 +4370,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     // WindowServer answers the client right after the flush. Only the display's own surfaces may be left to run behind the caller.
     __block BOOL foreign = NO;
     __block RedNaviMTLTexture *scanTex = nil;
-    [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) {
+    for (id rec in records) [self eachTextureOf:rec draws:NO note:^(RedNaviMTLTexture *t, BOOL written) {
         if (!written || !t) return;
         RedNaviMTLTexture *rt = t->parent ? t->parent : t;
         if (rt->surf && !rt->displayScan) foreign = YES;
@@ -4719,7 +4748,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if ((finCAN++ & 63u) == 0 || syncFinCA < 0) syncFinCA = access("/Users/Shared/rednavi-syncfinish", F_OK) == 0;
         if (!syncFinCA) {
             __block BOOL caForeign = NO;
-            [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) {
+            for (id rec in records) [self eachTextureOf:rec draws:NO note:^(RedNaviMTLTexture *t, BOOL written) {
                 if (!written || !t) return;
                 RedNaviMTLTexture *rt = t->parent ? t->parent : t;
                 if (rt->surf && !rt->displayScan) caForeign = YES;
@@ -4830,10 +4859,42 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         };
     }
     {   // the textures are in use from now until the body has run: host accesses to them wait (rn_tex_wait_idle)
-        NSMutableOrderedSet<RedNaviMTLTexture *> *used = [NSMutableOrderedSet orderedSet];
-        [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) { if (t) [used addObject:t->parent ? t->parent : t]; }];
-        for (RedNaviMTLTexture *t in used) atomic_fetch_add(&t->queued_, 1);
-        queuedTex = used.array;
+        __unsafe_unretained RedNaviMTLTexture *uniq[256];
+        uintptr_t htab[512];
+        memset(htab, 0, sizeof(htab));
+        NSUInteger nUniq = 0;
+        __block NSMutableOrderedSet<RedNaviMTLTexture *> *overflow = nil;
+        __unsafe_unretained RedNaviMTLTexture **uptr = uniq;
+        uintptr_t *htptr = htab;
+        NSUInteger *nptr = &nUniq;
+        [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) {
+            (void)written;
+            if (!t) return;
+            RedNaviMTLTexture *rt = t->parent ? t->parent : t;
+            if (overflow) { [overflow addObject:rt]; return; }
+            const uintptr_t key = (uintptr_t)(__bridge void *)rt;
+            unsigned slot = (unsigned)(((key >> 4) ^ (key >> 12)) & 511u);
+            while (htptr[slot] != 0) {
+                if (htptr[slot] == key) return;
+                slot = (slot + 1u) & 511u;
+            }
+            if (*nptr >= 256u) {
+                overflow = [NSMutableOrderedSet orderedSetWithObjects:uptr count:*nptr];
+                [overflow addObject:rt];
+                return;
+            }
+            htptr[slot] = key;
+            uptr[(*nptr)++] = rt;
+        }];
+        if (overflow) {
+            for (RedNaviMTLTexture *t in overflow) atomic_fetch_add(&t->queued_, 1);
+            queuedTex = overflow.array;
+        } else if (nUniq) {
+            for (NSUInteger ui = 0; ui < nUniq; ui++) atomic_fetch_add(&uniq[ui]->queued_, 1);
+            queuedTex = [NSArray arrayWithObjects:uniq count:nUniq];
+        } else {
+            queuedTex = nil;
+        }
         {   // An IOSurface counts as in use (IOSurfaceIsInUse) from the commit until the body has run, as it does for Apple's own GPU drivers, so that a client does not draw its next frame into a
             // surface that is still waiting to be read. Switch /Users/Shared/rednavi-nousecount turns it off.
             static int on = -1;
@@ -7496,13 +7557,33 @@ void rn_compute_install(Class k, Class sup) {
                 if (mf) { char l[128]; int any = 0; while (fgets(l, sizeof l, mf)) { l[strcspn(l, "\r\n")] = 0; if (!l[0]) continue; any = 1; if (!strcmp(l, pn)) ws = 1; } if (!any) ws = 1; fclose(mf); }
             }
             const BOOL yes = family == 2001 || family == 2002 || (family >= 3001 && family <= 3003) || (family == 5001 && ws);
-            rn_log("supportsFamily: %ld -> %d", (long)family, yes);
+            {
+                static os_unfair_lock fmu = OS_UNFAIR_LOCK_INIT;
+                static NSInteger seen[32]; static unsigned nSeen;
+                BOOL first = NO;
+                os_unfair_lock_lock(&fmu);
+                BOOL found = NO;
+                for (unsigned si = 0; si < nSeen; si++) if (seen[si] == family) { found = YES; break; }
+                if (!found && nSeen < 32u) { seen[nSeen++] = family; first = YES; }
+                os_unfair_lock_unlock(&fmu);
+                if (first) rn_log("supportsFamily: %ld -> %d", (long)family, yes);
+            }
             return yes;
         }), mfam ? method_getTypeEncoding(mfam) : "B24@0:8q16");
         class_addMethod(k, sfs, imp_implementationWithBlock(^BOOL(id self, NSInteger set) {
             if (!rn_gate()) return ofs ? ofs(self, sfs, set) : NO;
             const BOOL yes = set >= 10000 && set <= 10005 && set != 10002;     // as the real Intel GPU answers: macOS GPUFamily1 v1, v2, v4, GPUFamily2 v1, v2 (10002 is not one of them)
-            rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
+            {
+                static os_unfair_lock smu = OS_UNFAIR_LOCK_INIT;
+                static NSInteger seen[32]; static unsigned nSeen;
+                BOOL first = NO;
+                os_unfair_lock_lock(&smu);
+                BOOL found = NO;
+                for (unsigned si = 0; si < nSeen; si++) if (seen[si] == set) { found = YES; break; }
+                if (!found && nSeen < 32u) { seen[nSeen++] = set; first = YES; }
+                os_unfair_lock_unlock(&smu);
+                if (first) rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
+            }
             return yes;
         }), mfs ? method_getTypeEncoding(mfs) : "B24@0:8Q16");
         // -targetDeviceArchitecture: the binary archive loader (+[MTLLoader sliceIDForDevice:...], used by Notes through RenderBox) reads it and asserts "Target device architecture is nil"
@@ -7534,7 +7615,15 @@ void rn_compute_install(Class k, Class sup) {
         typedef BOOL (*imp_bool)(id, SEL);
         // Multisampling, as the reference driver answers it: the sample counts Vulkan renders and samples, and 32-bit float multisample targets (RADV supports them on every count it offers).
         // Dawn and Graphite ask these before they make multisample textures and their resolve shaders (texture2d_ms).
-        class_addMethod(k, sel_registerName("supportsTextureSampleCount:"), imp_implementationWithBlock(^BOOL(id self, NSUInteger n) { const BOOL y = rn_sample_count_ok(n); rn_log("supportsTextureSampleCount: %lu -> %d", (unsigned long)n, y); return y; }), "B24@0:8Q16");
+        class_addMethod(k, sel_registerName("supportsTextureSampleCount:"), imp_implementationWithBlock(^BOOL(id self, NSUInteger n) {
+            const BOOL y = rn_sample_count_ok(n);
+            static _Atomic uint64_t seenMask;
+            if (n < 64u) {
+                const uint64_t bit = 1ull << n;
+                if (!(atomic_fetch_or(&seenMask, bit) & bit)) rn_log("supportsTextureSampleCount: %lu -> %d", (unsigned long)n, y);
+            }
+            return y;
+        }), "B24@0:8Q16");
         class_addMethod(k, sel_registerName("supports32BitMSAA"), imp_implementationWithBlock(^BOOL(id self) { return rn_sample_count_ok(4); }), "B16@0:8");
         for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
             SEL sc = sel_registerName(caps[i].name);
@@ -7542,9 +7631,14 @@ void rn_compute_install(Class k, Class sup) {
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
             const BOOL v = caps[i].value;
             const char *nm = caps[i].name;
+            const unsigned capIdx = i;
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
                 if (!rn_gate()) return oc ? oc(self, sc) : NO;
-                rn_log("%s -> %d", nm, v);
+                static _Atomic uint64_t capSeenMask;
+                if (capIdx < 64u) {
+                    const uint64_t bit = 1ull << capIdx;
+                    if (!(atomic_fetch_or(&capSeenMask, bit) & bit)) rn_log("%s -> %d", nm, v);
+                }
                 return v;
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
         }
