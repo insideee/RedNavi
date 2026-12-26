@@ -2929,9 +2929,9 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 }
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)idx { if (pass && idx < 8) { pass->store[idx] = (action != MTLStoreActionDontCare); pass->rtStore[idx] = (uint32_t)action; } }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)idx { (void)options; (void)idx; }
-- (void)setDepthStoreAction:(MTLStoreAction)action { (void)action; }
+- (void)setDepthStoreAction:(MTLStoreAction)action { if (pass) pass->rtDepthStore = (uint32_t)action; }
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
-- (void)setStencilStoreAction:(MTLStoreAction)action { (void)action; }
+- (void)setStencilStoreAction:(MTLStoreAction)action { if (pass) pass->rtStencilStore = (uint32_t)action; }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
 - (void)setScissorRect:(MTLScissorRect)r { hasScissor = YES; scissor[0] = (uint32_t)r.x; scissor[1] = (uint32_t)r.y; scissor[2] = (uint32_t)r.width; scissor[3] = (uint32_t)r.height; }
 // The arrayed forms: one viewport and one scissor are kept (no viewport index in the shaders), so the first of each is used, as setViewport: / setScissorRect: would set it.
@@ -6430,6 +6430,7 @@ typedef struct {
     const char *(*md_string)(void *, unsigned *);
     void *(*is_int)(void *);
     unsigned long long (*int_value)(void *);
+    const char *(*val_name)(void *);
 } rn_llvm_md_api;
 static rn_llvm_md_api rn_llvm_md;
 static BOOL rn_llvm_md_ok;
@@ -6437,12 +6438,14 @@ static BOOL rn_llvm_md_load(rn_llvm_md_api *a, void *ll) {
     a->nmd_count = dlsym(ll, "LLVMGetNamedMetadataNumOperands"); a->nmd_ops = dlsym(ll, "LLVMGetNamedMetadataOperands");
     a->md_count = dlsym(ll, "LLVMGetMDNodeNumOperands"); a->md_ops = dlsym(ll, "LLVMGetMDNodeOperands");
     a->md_string = dlsym(ll, "LLVMGetMDString"); a->is_int = dlsym(ll, "LLVMIsAConstantInt"); a->int_value = dlsym(ll, "LLVMConstIntGetZExtValue");
+    a->val_name = dlsym(ll, "LLVMGetValueName");
     return a->nmd_count && a->nmd_ops && a->md_count && a->md_ops && a->md_string && a->is_int && a->int_value;
 }
 // The arguments of an OpenGL function as the AIR metadata lists them (the third operand of the air.vertex or air.fragment node): one dictionary per air.buffer, air.texture
 // and air.sampler with @"type" (MTLArgumentType), @"index" (air.location_index), @"size" (air.buffer_size) and for textures @"textureType" and @"dataType", from air.arg_type_name.
 // AppleMetalOpenGLRenderer binds only what the pipeline reflection lists (2026-11-21: without it no uniform buffer and no texture reached a draw).
-static NSArray<NSDictionary *> *rn_gl_args(void *mod) {
+static NSArray<NSDictionary *> *rn_gl_args(void *mod, NSString **outEntry) {
+    if (outEntry) *outEntry = nil;
     if (!rn_llvm_md_ok) return nil;
     const char *stage = rn_llvm_md.nmd_count(mod, "air.vertex") ? "air.vertex" : rn_llvm_md.nmd_count(mod, "air.fragment") ? "air.fragment" : NULL;
     if (!stage) return nil;
@@ -6451,6 +6454,10 @@ static NSArray<NSDictionary *> *rn_gl_args(void *mod) {
     if (!fnode || rn_llvm_md.md_count(fnode) < 3) return nil;
     void *fops[3] = {0};
     rn_llvm_md.md_ops(fnode, fops);
+    if (outEntry && rn_llvm_md.val_name && fops[0]) {
+        const char *en = rn_llvm_md.val_name(fops[0]);
+        if (en && en[0]) *outEntry = [NSString stringWithUTF8String:en];
+    }
     if (!fops[2]) return nil;
     const unsigned na = rn_llvm_md.md_count(fops[2]);
     void **aops = calloc(na ? na : 1, sizeof(void *));
@@ -6580,7 +6587,8 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     NSArray *hit = cache[req];
     os_unfair_lock_unlock(&lock);
     NSData *bc = hit[0];
-    NSArray<NSDictionary *> *args = hit.count > 1 ? hit[1] : nil;
+    NSArray<NSDictionary *> *args = (hit.count > 1 && [hit[1] isKindOfClass:[NSArray class]]) ? hit[1] : nil;
+    NSString *entryName = (hit.count > 2 && [hit[2] isKindOfClass:[NSString class]] && [hit[2] length]) ? hit[2] : @"#main";
     if (!bc) {
         // Use an in-memory pipe instead of mkstemp so strictly sandboxed GPU processes
         // (e.g. Firefox GPU Helper, which denies all file-write*) can extract GL AIR bitcode.
@@ -6600,7 +6608,9 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
         void *mod = gen(ctx, req.bytes, (uint32_t)req.length);
         const int werr = mod ? to_fd(mod, pfd[1], 0, 0) : -1;
         close(pfd[1]);
-        args = mod ? rn_gl_args(mod) : nil;
+        NSString *parsedEntry = nil;
+        args = mod ? rn_gl_args(mod, &parsedEntry) : nil;
+        entryName = parsedEntry.length ? parsedEntry : @"#main";
         if (mod) mod_dispose(mod);
         ctx_dispose(ctx);
         dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
@@ -6608,7 +6618,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
         if (!d) { *why = [NSString stringWithFormat:@"OpenGL function: the GL code generator failed (request kind %u, %lu bytes)", *(const uint32_t *)req.bytes, (unsigned long)req.length]; return nil; }
         bc = d;
         os_unfair_lock_lock(&lock);
-        cache[req] = args ? @[bc, args] : @[bc];
+        cache[req] = @[bc, args ? args : [NSNull null], entryName];
         os_unfair_lock_unlock(&lock);
         NSMutableString *al = [NSMutableString string];
         for (NSDictionary *a in args) [al appendFormat:@" %c%@%@", "b?ts"[[a[@"type"] intValue] & 3], a[@"index"], [a[@"size"] unsignedLongLongValue] ? [NSString stringWithFormat:@"(%@)", a[@"size"]] : @""];
@@ -6643,7 +6653,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
         }
     }
     RedNaviMTLFunction *w = [RedNaviMTLFunction new];
-    w->name = @"#main";
+    w->name = entryName.length ? entryName : @"#main";
     w->type = [(id<MTLFunction>)f functionType];
     w->bitcode = bc;
     w->args = args;

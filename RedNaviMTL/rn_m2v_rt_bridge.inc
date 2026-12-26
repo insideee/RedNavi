@@ -1630,6 +1630,97 @@ static uint32_t rn_rt_fill_consts(NSArray<NSDictionary *> *fcs, rn_m2v_rt_const 
     return n;
 }
 
+// macOS secondary threads (e.g. Firefox's WebRender Renderer thread) default to a 512 KB stack,
+// which can overflow during metal2vulkan pipeline lowering/compilation. Run PSO compilation on
+// an 8 MB stack pthread whenever the caller has less than 2 MB of stack headroom.
+typedef struct {
+    void (*fn)(void *);
+    void *ctx;
+} rn_rt_bigstack_job;
+
+static void *rn_rt_bigstack_tramp(void *arg) {
+    rn_rt_bigstack_job *j = (rn_rt_bigstack_job *)arg;
+    j->fn(j->ctx);
+    return NULL;
+}
+
+static void rn_rt_run_on_big_stack(void (*fn)(void *), void *ctx) {
+    pthread_t self = pthread_self();
+    const size_t total = pthread_get_stacksize_np(self);
+    uint8_t *top = (uint8_t *)pthread_get_stackaddr_np(self);
+    volatile uint8_t marker = 0;
+    const uintptr_t sp = (uintptr_t)&marker;
+    const uintptr_t bot = (uintptr_t)(top - total);
+    if (total >= (4u << 20) && sp > bot && (sp - bot) >= (2u << 20)) {
+        fn(ctx);
+        return;
+    }
+    rn_rt_bigstack_job job = { fn, ctx };
+    pthread_attr_t attr;
+    pthread_t th;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, 8u << 20);
+        if (pthread_create(&th, &attr, rn_rt_bigstack_tramp, &job) == 0) {
+            pthread_attr_destroy(&attr);
+            pthread_join(th, NULL);
+            return;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    fn(ctx);
+}
+
+typedef struct {
+    const rn_m2v_rt_api *api;
+    rn_m2v_rt_device *rtdev;
+    const void *air;
+    size_t len;
+    const char *entry;
+    const rn_m2v_rt_const *consts;
+    uint32_t nconsts;
+    const rn_m2v_rt_linked_fn *linked;
+    uint32_t nlinked;
+    uint64_t *comp_us;
+    char *err;
+    size_t errlen;
+    rn_m2v_rt_compute_pso *out;
+} rn_rt_cpso_job;
+
+static void rn_rt_cpso_run(void *p) {
+    rn_rt_cpso_job *j = (rn_rt_cpso_job *)p;
+    j->out = j->api->compute_pso_create(j->rtdev, j->air, j->len, j->entry,
+                                        j->consts, j->nconsts, j->linked, j->nlinked,
+                                        j->comp_us, j->err, j->errlen);
+}
+
+typedef struct {
+    const rn_m2v_rt_api *api;
+    rn_m2v_rt_device *rtdev;
+    const void *vs_air;
+    size_t vs_len;
+    const char *vs_entry;
+    const rn_m2v_rt_const *vs_c;
+    uint32_t vs_nc;
+    const void *fs_air;
+    size_t fs_len;
+    const char *fs_entry;
+    const rn_m2v_rt_const *fs_c;
+    uint32_t fs_nc;
+    const rn_m2v_rt_render_desc *rd;
+    uint64_t *comp_us;
+    char *err;
+    size_t errlen;
+    rn_m2v_rt_render_pso *out;
+} rn_rt_rpso_job;
+
+static void rn_rt_rpso_run(void *p) {
+    rn_rt_rpso_job *j = (rn_rt_rpso_job *)p;
+    j->out = j->api->render_pso_create(j->rtdev,
+                                       j->vs_air, j->vs_len, j->vs_entry, j->vs_c, j->vs_nc,
+                                       j->fs_air, j->fs_len, j->fs_entry, j->fs_c, j->fs_nc,
+                                       j->rd, j->comp_us, j->err, j->errlen);
+}
+
 static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error) {
     const rn_m2v_rt_api *api = NULL;
     rn_m2v_rt_device *rtdev = NULL;
@@ -1682,9 +1773,12 @@ static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error) {
 
     uint64_t comp_us = 0;
     char err[512] = "";
-    rn_m2v_rt_compute_pso *rpso = api->compute_pso_create(
-        rtdev, fn->bitcode.bytes, fn->bitcode.length, fn->name.UTF8String,
-        nc ? cbuf : NULL, nc, nl ? larr : NULL, nl, &comp_us, err, sizeof(err));
+    rn_rt_cpso_job cj = {
+        api, rtdev, fn->bitcode.bytes, fn->bitcode.length, fn->name.UTF8String,
+        nc ? cbuf : NULL, nc, nl ? larr : NULL, nl, &comp_us, err, sizeof(err), NULL
+    };
+    rn_rt_run_on_big_stack(rn_rt_cpso_run, &cj);
+    rn_m2v_rt_compute_pso *rpso = cj.out;
     if (!rpso) {
         rn_log("m2v-rt: compute PSO %s failed: %s", fn->name.UTF8String, err);
         if (error) *error = [NSError errorWithDomain:@"RedNavi" code:3 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"m2v-rt compute PSO %@: %s", fn->name, err]}];
@@ -1714,16 +1808,32 @@ static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *
         if (error) *error = [NSError errorWithDomain:@"RedNavi" code:2 userInfo:@{NSLocalizedDescriptionKey: @"m2v-rt: render pipeline has no vertex function"}];
         return nil;
     }
+    NSString *glWhy = nil;
     RedNaviMTLFunction *vfn = [desc.vertexFunction isKindOfClass:[RedNaviMTLFunction class]]
-        ? (RedNaviMTLFunction *)desc.vertexFunction : rn_source_function(desc.vertexFunction, dev);
+        ? (RedNaviMTLFunction *)desc.vertexFunction : rn_gl_function(desc.vertexFunction, dev, &glWhy);
+    if (!vfn || !vfn->bitcode.length) {
+        NSString *msg = glWhy.length ? glWhy : @"m2v-rt: vertex function has no AIR bitcode";
+        if (error) *error = [NSError errorWithDomain:@"RedNavi" code:2 userInfo:@{NSLocalizedDescriptionKey: msg}];
+        return nil;
+    }
     RedNaviMTLFunction *ffn = nil;
     if (desc.fragmentFunction) {
+        glWhy = nil;
         ffn = [desc.fragmentFunction isKindOfClass:[RedNaviMTLFunction class]]
-            ? (RedNaviMTLFunction *)desc.fragmentFunction : rn_source_function(desc.fragmentFunction, dev);
+            ? (RedNaviMTLFunction *)desc.fragmentFunction : rn_gl_function(desc.fragmentFunction, dev, &glWhy);
+        if (!ffn || !ffn->bitcode.length) {
+            NSString *msg = glWhy.length ? glWhy : @"m2v-rt: fragment function has no AIR bitcode";
+            if (error) *error = [NSError errorWithDomain:@"RedNavi" code:2 userInfo:@{NSLocalizedDescriptionKey: msg}];
+            return nil;
+        }
     }
-    if (!vfn || !vfn->bitcode.length) {
-        if (error) *error = [NSError errorWithDomain:@"RedNavi" code:2 userInfo:@{NSLocalizedDescriptionKey: @"m2v-rt: vertex function has no AIR bitcode"}];
-        return nil;
+    if (vfn && !ffn && !desc.rasterizationEnabled) {
+        RedNaviMTLRenderPipelineState *p = [RedNaviMTLRenderPipelineState new];
+        p->discard = YES;
+        p->dev = dev;
+        p->names[0] = vfn->name;
+        p->args[0] = vfn->args;
+        return p;
     }
 
     rn_m2v_rt_const vs_c[128], fs_c[128];
@@ -1824,11 +1934,14 @@ static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *
 
     uint64_t comp_us = 0;
     char err[512] = "";
-    rn_m2v_rt_render_pso *rpso = api->render_pso_create(
-        rtdev,
+    rn_rt_rpso_job rj = {
+        api, rtdev,
         vfn->bitcode.bytes, vfn->bitcode.length, vfn->name.UTF8String, vs_nc ? vs_c : NULL, vs_nc,
         ffn ? ffn->bitcode.bytes : NULL, ffn ? ffn->bitcode.length : 0, ffn ? ffn->name.UTF8String : NULL, fs_nc ? fs_c : NULL, fs_nc,
-        &rd, &comp_us, err, sizeof(err));
+        &rd, &comp_us, err, sizeof(err), NULL
+    };
+    rn_rt_run_on_big_stack(rn_rt_rpso_run, &rj);
+    rn_m2v_rt_render_pso *rpso = rj.out;
     if (!rpso) {
         rn_log("m2v-rt: render PSO %s / %s failed: %s", vfn->name.UTF8String, ffn ? ffn->name.UTF8String : "-", err);
         if (error) *error = [NSError errorWithDomain:@"RedNavi" code:3 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"m2v-rt render PSO %@/%@: %s", vfn->name, ffn ? ffn->name : @"-", err]}];
@@ -1844,6 +1957,8 @@ static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *
     p->discard = !desc.rasterizationEnabled;
     p->names[0] = vfn->name;
     p->names[1] = ffn ? ffn->name : nil;
+    p->args[0] = vfn->args;
+    p->args[1] = ffn ? ffn->args : nil;
     return p;
 }
 
