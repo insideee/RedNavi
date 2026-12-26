@@ -230,6 +230,10 @@ test:
 	./build/navi33_dcn_scanout_queue_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNaviFB tests/host/rn_fb_attr_policy_test.cpp -o build/rn_fb_attr_policy_test
 	./build/rn_fb_attr_policy_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/accel_abi_test.cpp -o build/accel_abi_test
+	./build/accel_abi_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/scanout_rows_test.cpp -o build/scanout_rows_test
+	./build/scanout_rows_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
 	./build/boot_args_test
 	python3 -I tests/host/boot_args_doc_test.py
