@@ -577,7 +577,12 @@ static void rn_rt_iobuf_remove_at_locked(unsigned i) {
 }
 
 static void rn_rt_iobuf_sweep_locked(size_t reserveBytes, unsigned reserveSlots) {
+    const unsigned maxCnt = (reserveSlots < RN_RT_IOSURF_BUF_CAP) ? (RN_RT_IOSURF_BUF_CAP - reserveSlots) : 0u;
+    const size_t maxBytes = (reserveBytes < RN_RT_IOSURF_BUDGET_BYTES) ? (RN_RT_IOSURF_BUDGET_BYTES - reserveBytes) : 0u;
+    const unsigned goalCnt = (40u < maxCnt) ? 40u : maxCnt;
+    const size_t goalBytes = ((160ull << 20) < maxBytes) ? (160ull << 20) : maxBytes;
     for (unsigned i = 0; i < g_rt_iobuf_count; ) {
+        if (g_rt_iobuf_count <= goalCnt && g_rt_iobuf_bytes <= goalBytes) break;
         if (g_rt_iobufs[i].box &&
             g_rt_iobufs[i].box->surf &&
             CFGetRetainCount(g_rt_iobufs[i].box->surf) == 1 &&
@@ -588,8 +593,7 @@ static void rn_rt_iobuf_sweep_locked(size_t reserveBytes, unsigned reserveSlots)
         }
     }
     while (g_rt_iobuf_count > 0 &&
-           (g_rt_iobuf_count + reserveSlots > RN_RT_IOSURF_BUF_CAP ||
-            g_rt_iobuf_bytes + reserveBytes > RN_RT_IOSURF_BUDGET_BYTES)) {
+           (g_rt_iobuf_count > maxCnt || g_rt_iobuf_bytes > maxBytes)) {
         rn_rt_iobuf_remove_at_locked(0);
     }
 }
@@ -673,7 +677,8 @@ static RNRTBufBox *rn_rt_iosurf_buf_locked(const rn_m2v_rt_api *api, rn_m2v_rt_d
                                            char *err, size_t errlen) {
     const uint32_t sid = (uint32_t)IOSurfaceGetID(io);
     if (!sid) return nil;
-    if (((++g_rt_iobuf_acq_n) & 15u) == 0 || g_rt_iobuf_bytes > RN_RT_IOSURF_BUDGET_BYTES) {
+    (void)g_rt_iobuf_acq_n;
+    if (g_rt_iobuf_count >= 48u || g_rt_iobuf_bytes >= (192ull << 20)) {
         rn_rt_iobuf_sweep_locked(0, 0);
     }
     for (unsigned i = 0; i < g_rt_iobuf_count; i++) {
@@ -1026,8 +1031,19 @@ static uint32_t rn_rt_presenting_scan_sid(RedNaviMTLCommandBuffer *cb, size_t *o
 }
 
 static _Atomic int g_rt_async_out;
+static _Atomic int g_rt_scan_inflight[2];
 static pthread_mutex_t g_rt_async_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_rt_async_cv = PTHREAD_COND_INITIALIZER;
+
+static BOOL rn_rt_no_async_scan(void) {
+    static int v = -1;
+    static unsigned n;
+    if (v < 0 || (n++ & 63u) == 0) {
+        v = (getenv("RN_M2V_NO_ASYNC_SCAN") != NULL ||
+             access("/Users/Shared/rednavi-noasyncscan", F_OK) == 0) ? 1 : 0;
+    }
+    return v != 0;
+}
 
 static dispatch_queue_t rn_rt_tail_queue(void) {
     static dispatch_queue_t q;
@@ -1044,30 +1060,18 @@ typedef struct {
     rn_m2v_rt_cb *rcb;
     int status;
     char msg[512];
+    BOOL isScanout;
+    uint32_t scanHead, scanId, scanSlot;
+    RNRTScanSet *scanSetRef;
+    CFTypeRef scanOwnerRef;
+    size_t scanW, scanH;
+    MTLPixelFormat scanSrcPf;
 } RNRTAsyncDone;
 
 static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb);
+static void rn_rt_publish_scheduled(RedNaviMTLCommandBuffer *cb);
 
-static void rn_rt_async_tail(void *arg) {
-    RNRTAsyncDone *m = (RNRTAsyncDone *)arg;
-    RedNaviMTLCommandBuffer *cb = (__bridge_transfer RedNaviMTLCommandBuffer *)m->cbRef;
-    const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
-    if (m->rcb && api) api->cb_destroy(m->rcb);
-    if (m->status != 0) {
-        [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async: %s", m->msg[0] ? m->msg : "error"]];
-    }
-    cb->gpuEnd = rn_media_time();
-    cb->bodyEndT = cb->gpuEnd;
-    rn_rt_finish_cb(cb);
-    cb->records = nil;
-    cb->keepAlive = nil;
-    if (cb->inlineBuf) { free(cb->inlineBuf); cb->inlineBuf = NULL; cb->inlineUsed = cb->inlineCap = 0; }
-    free(m);
-    pthread_mutex_lock(&g_rt_async_mu);
-    atomic_fetch_sub(&g_rt_async_out, 1);
-    pthread_cond_broadcast(&g_rt_async_cv);
-    pthread_mutex_unlock(&g_rt_async_mu);
-}
+static void rn_rt_async_tail(void *arg);
 
 static void rn_rt_async_done(void *ctx, int status, const char *msg) {
     RNRTAsyncDone *m = (RNRTAsyncDone *)ctx;
@@ -1630,6 +1634,18 @@ static id rn_rt_make_render_pso(id<MTLDevice> dev, MTLRenderPipelineDescriptor *
     return p;
 }
 
+static void rn_rt_publish_scheduled(RedNaviMTLCommandBuffer *cb) {
+    @synchronized (cb->scheduled) {
+        if (!cb->schedPublished) {
+            cb->schedPublished = YES;
+            NSArray *sh = [cb->scheduled copy];
+            [cb->scheduled removeAllObjects];
+            dispatch_semaphore_signal(cb->schedDone);
+            for (MTLCommandBufferHandler h in sh) h((id<MTLCommandBuffer>)cb);
+        }
+    }
+}
+
 static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb) {
     if (cb->st != MTLCommandBufferStatusError) cb->st = MTLCommandBufferStatusCompleted;
     if (cb->queuedTex) {
@@ -1642,15 +1658,7 @@ static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb) {
         pthread_mutex_unlock(&g_texq_mu);
         cb->queuedTex = nil;
     }
-    @synchronized (cb->scheduled) {
-        if (!cb->schedPublished) {
-            cb->schedPublished = YES;
-            NSArray *sh = [cb->scheduled copy];
-            [cb->scheduled removeAllObjects];
-            dispatch_semaphore_signal(cb->schedDone);
-            for (MTLCommandBufferHandler h in sh) h((id<MTLCommandBuffer>)cb);
-        }
-    }
+    rn_rt_publish_scheduled(cb);
     NSArray *ch = nil;
     @synchronized (cb->completed) {
         if (!cb->handlersRun) {
@@ -1664,6 +1672,53 @@ static void rn_rt_finish_cb(RedNaviMTLCommandBuffer *cb) {
     atomic_store_explicit(&cb->signaled_, 1, memory_order_release);
     cb->sigT = rn_media_time();
     dispatch_semaphore_signal(cb->done);
+}
+
+static void rn_rt_async_tail(void *arg) {
+    RNRTAsyncDone *m = (RNRTAsyncDone *)arg;
+    RedNaviMTLCommandBuffer *cb = (__bridge_transfer RedNaviMTLCommandBuffer *)m->cbRef;
+    const rn_m2v_rt_api *api = rn_m2v_rt_get_api();
+    if (m->rcb && api) api->cb_destroy(m->rcb);
+    if (m->status != 0) {
+        [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async: %s", m->msg[0] ? m->msg : "error"]];
+    }
+    if (m->isScanout && m->status == 0) {
+        BOOL presented = (rn_rt_stage_commit(m->scanHead, m->scanId, m->scanSlot) == 0);
+        if (presented) {
+            if (m->scanSetRef) {
+                pthread_mutex_lock(&g_rt_stage_mu);
+                m->scanSetRef->front = (int)m->scanSlot;
+                pthread_mutex_unlock(&g_rt_stage_mu);
+            }
+            rn_rt_frame_done();
+            rn_frame_note((void *)(uintptr_t)(((uint64_t)m->scanHead << 32) | (uint64_t)m->scanId));
+            if (m->scanOwnerRef && m->scanHead < 2u) {
+                RNRTTexBox *own = (__bridge RNRTTexBox *)m->scanOwnerRef;
+                @synchronized ([RedNaviMTLTexture class]) {
+                    g_rt_last_shown[m->scanHead] = own;
+                    g_rt_last_shown_w[m->scanHead] = m->scanW;
+                    g_rt_last_shown_h[m->scanHead] = m->scanH;
+                    g_rt_last_shown_pf[m->scanHead] = m->scanSrcPf;
+                }
+            }
+        }
+    }
+    cb->gpuEnd = rn_media_time();
+    cb->bodyEndT = cb->gpuEnd;
+    rn_rt_finish_cb(cb);
+    cb->records = nil;
+    cb->keepAlive = nil;
+    if (cb->inlineBuf) { free(cb->inlineBuf); cb->inlineBuf = NULL; cb->inlineUsed = cb->inlineCap = 0; }
+    if (m->scanOwnerRef) { CFRelease(m->scanOwnerRef); m->scanOwnerRef = NULL; }
+    pthread_mutex_lock(&g_rt_async_mu);
+    if (m->isScanout && m->scanHead < 2u) {
+        atomic_fetch_sub(&g_rt_scan_inflight[m->scanHead], 1);
+    } else {
+        atomic_fetch_sub(&g_rt_async_out, 1);
+    }
+    pthread_cond_broadcast(&g_rt_async_cv);
+    pthread_mutex_unlock(&g_rt_async_mu);
+    free(m);
 }
 
 static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
@@ -1681,132 +1736,250 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         return;
     }
 
-    // Collect caller-memory (bytesNoCopy) buffers, IOSurface/srcRaw textures, written RNRTBufBox*,
-    // and child views touched by this CB. Lazy-allocate collections to avoid heap churn on common WS CBs.
-    __block NSMutableSet<RedNaviMTLBuffer *> *noCopyUsed = nil;
-    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfUsed = nil;
-    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten = nil;
-    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfZeroWritten = nil;
-    __block NSMutableOrderedSet<RedNaviMTLTexture *> *surfSeedCheck = nil;
-    __block NSMutableOrderedSet<RedNaviMTLTexture *> *directWritten = nil;
-    __block NSMutableArray<RedNaviMTLTexture *> *rtViews = nil;
-    __unsafe_unretained RNRTBufBox *writtenBoxes[64];
-    __unsafe_unretained RNRTBufBox **wBoxesPtr = writtenBoxes;
-    __block unsigned writtenBoxCount = 0;
+    // Zero-allocation epoch-deduped pre-scan (serialized under commitAsync lock).
+    enum {
+        RN_RTV_VIEW   = 1u << 0,
+        RN_RTV_USE    = 1u << 1,
+        RN_RTV_WRITE  = 1u << 2,
+        RN_RTV_ZWRITE = 1u << 3,
+        RN_RTV_SEED   = 1u << 4,
+        RN_RTV_DWRITE = 1u << 5,
+        RN_RT_SCAN_CAP = 512,
+    };
+    static uint32_t g_rt_scan_epoch;
+    if (++g_rt_scan_epoch == 0u) g_rt_scan_epoch = 1u;
+    const uint32_t epoch = g_rt_scan_epoch;
 
-    void (^noteWrittenBox)(RedNaviMTLTexture *) = ^(RedNaviMTLTexture *root) {
-        if (!root->rtBufOwner) return;
-        __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)root->rtBufOwner;
-        for (unsigned i = 0; i < writtenBoxCount; i++) if (wBoxesPtr[i] == bx) return;
-        if (writtenBoxCount < 64) wBoxesPtr[writtenBoxCount++] = bx;
-    };
-    void (^noteBuf)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) {
-        if (bf->userPtr && bf->rtBuf && !bf->rtZeroCopy) {
-            if (!noCopyUsed) noCopyUsed = [NSMutableSet set];
-            [noCopyUsed addObject:bf];
-        }
-    };
-    void (^noteTex)(RedNaviMTLTexture *, BOOL) = ^(RedNaviMTLTexture *t, BOOL written) {
-        if (t->parent) {
-            if (!rtViews) rtViews = [NSMutableArray array];
-            [rtViews addObject:t];
-        }
-        RedNaviMTLTexture *root = t->parent ? t->parent : t;
-        if (root->srcBuf) noteBuf(root->srcBuf);
-        if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
-            if (!surfUsed) surfUsed = [NSMutableOrderedSet orderedSet];
-            [surfUsed addObject:root];
-            if (written && root->surf && !root->zeroCopy) {
-                if (!surfWritten) surfWritten = [NSMutableOrderedSet orderedSet];
-                [surfWritten addObject:root];
-            }
-        }
-        if (written && root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
-            (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) {
-            if (!surfZeroWritten) surfZeroWritten = [NSMutableOrderedSet orderedSet];
-            [surfZeroWritten addObject:root];
-        }
-        if (root->surf && root->rtSeedTiled) {
-            if (!surfSeedCheck) surfSeedCheck = [NSMutableOrderedSet orderedSet];
-            [surfSeedCheck addObject:root];
-        }
-        if (written) {
-            noteWrittenBox(root);
-            if (root->rtSeedTiled) {
-                if (!directWritten) directWritten = [NSMutableOrderedSet orderedSet];
-                [directWritten addObject:root];
-            }
-        }
-    };
+    static __unsafe_unretained RedNaviMTLBuffer  *s_noCopy[RN_RT_SCAN_CAP];
+    static __unsafe_unretained RedNaviMTLTexture *s_surfUsed[RN_RT_SCAN_CAP];
+    static __unsafe_unretained RedNaviMTLTexture *s_surfWritten[RN_RT_SCAN_CAP];
+    static __unsafe_unretained RedNaviMTLTexture *s_surfZeroWritten[RN_RT_SCAN_CAP];
+    static __unsafe_unretained RedNaviMTLTexture *s_surfSeedCheck[RN_RT_SCAN_CAP];
+    static __unsafe_unretained RedNaviMTLTexture *s_rtViews[RN_RT_SCAN_CAP];
+    static __unsafe_unretained RNRTBufBox        *s_writtenBoxes[64];
+
+    unsigned nNoCopy = 0, nSurfUsed = 0, nSurfWritten = 0, nSurfZeroWritten = 0;
+    unsigned nSurfSeedCheck = 0, nRtViews = 0, writtenBoxCount = 0;
 
     for (id rec in cb->records) {
         if ([rec isKindOfClass:[RNRenderPass class]]) {
             RNRenderPass *rp = rec;
             for (unsigned i = 0; i < rp->nt; i++) {
-                if (rp->tex[i]) noteTex(rp->tex[i], YES);
-                if (rp->resolve[i]) noteTex(rp->resolve[i], YES);
+                RedNaviMTLTexture *atts[2] = { rp->tex[i], rp->resolve[i] };
+                for (int ai = 0; ai < 2; ai++) {
+                    RedNaviMTLTexture *t = atts[ai];
+                    if (!t) continue;
+                    if (t->parent) {
+                        if (t->rtVisitEpoch != epoch) { t->rtVisitEpoch = epoch; t->rtVisitFlags = 0; }
+                        if (!(t->rtVisitFlags & RN_RTV_VIEW)) { t->rtVisitFlags |= RN_RTV_VIEW; if (nRtViews < RN_RT_SCAN_CAP) s_rtViews[nRtViews++] = t; }
+                    }
+                    RedNaviMTLTexture *root = t->parent ? t->parent : t;
+                    if (root->srcBuf && root->srcBuf->userPtr && root->srcBuf->rtBuf && !root->srcBuf->rtZeroCopy && root->srcBuf->rtBufEpoch != epoch) {
+                        root->srcBuf->rtBufEpoch = epoch;
+                        if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = root->srcBuf;
+                    }
+                    if (root->rtVisitEpoch != epoch) { root->rtVisitEpoch = epoch; root->rtVisitFlags = 0; }
+                    if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
+                        if (!(root->rtVisitFlags & RN_RTV_USE)) { root->rtVisitFlags |= RN_RTV_USE; if (nSurfUsed < RN_RT_SCAN_CAP) s_surfUsed[nSurfUsed++] = root; }
+                        if (root->surf && !root->zeroCopy && !(root->rtVisitFlags & RN_RTV_WRITE)) { root->rtVisitFlags |= RN_RTV_WRITE; if (nSurfWritten < RN_RT_SCAN_CAP) s_surfWritten[nSurfWritten++] = root; }
+                    }
+                    if (root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
+                        (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
+                        !(root->rtVisitFlags & RN_RTV_ZWRITE)) {
+                        root->rtVisitFlags |= RN_RTV_ZWRITE;
+                        if (nSurfZeroWritten < RN_RT_SCAN_CAP) s_surfZeroWritten[nSurfZeroWritten++] = root;
+                    }
+                    if (root->surf && root->rtSeedTiled) {
+                        if (!(root->rtVisitFlags & RN_RTV_SEED)) { root->rtVisitFlags |= RN_RTV_SEED; if (nSurfSeedCheck < RN_RT_SCAN_CAP) s_surfSeedCheck[nSurfSeedCheck++] = root; }
+                        root->rtVisitFlags |= RN_RTV_DWRITE;
+                    }
+                    if (root->rtBufOwner) {
+                        __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)root->rtBufOwner;
+                        BOOL dup = NO;
+                        for (unsigned bi = 0; bi < writtenBoxCount; bi++) if (s_writtenBoxes[bi] == bx) { dup = YES; break; }
+                        if (!dup && writtenBoxCount < 64) s_writtenBoxes[writtenBoxCount++] = bx;
+                    }
+                }
             }
-            if (rp->depthTex) noteTex(rp->depthTex, YES);
-            if (rp->rtStencilTex) noteTex(rp->rtStencilTex, YES);
+            RedNaviMTLTexture *dsAtts[2] = { rp->depthTex, rp->rtStencilTex };
+            for (int di = 0; di < 2; di++) {
+                RedNaviMTLTexture *t = dsAtts[di];
+                if (!t) continue;
+                if (t->parent) {
+                    if (t->rtVisitEpoch != epoch) { t->rtVisitEpoch = epoch; t->rtVisitFlags = 0; }
+                    if (!(t->rtVisitFlags & RN_RTV_VIEW)) { t->rtVisitFlags |= RN_RTV_VIEW; if (nRtViews < RN_RT_SCAN_CAP) s_rtViews[nRtViews++] = t; }
+                }
+                RedNaviMTLTexture *root = t->parent ? t->parent : t;
+                if (root->rtVisitEpoch != epoch) { root->rtVisitEpoch = epoch; root->rtVisitFlags = 0; }
+                if (root->rtBufOwner) {
+                    __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)root->rtBufOwner;
+                    BOOL dup = NO;
+                    for (unsigned bi = 0; bi < writtenBoxCount; bi++) if (s_writtenBoxes[bi] == bx) { dup = YES; break; }
+                    if (!dup && writtenBoxCount < 64) s_writtenBoxes[writtenBoxCount++] = bx;
+                }
+            }
             for (RNDraw *dw in rp->draws) {
-                if (dw->indexBuf) noteBuf(dw->indexBuf);
+                if (dw->indexBuf && dw->indexBuf->userPtr && dw->indexBuf->rtBuf && !dw->indexBuf->rtZeroCopy && dw->indexBuf->rtBufEpoch != epoch) {
+                    dw->indexBuf->rtBufEpoch = epoch;
+                    if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = dw->indexBuf;
+                }
                 for (int st = 0; st < 2; st++) {
                     uint32_t bm = dw->bufMask[st];
                     while (bm) {
                         const unsigned i = (unsigned)__builtin_ctz(bm);
                         bm &= bm - 1u;
-                        if (dw->bufs[st][i]) noteBuf(dw->bufs[st][i]);
+                        RedNaviMTLBuffer *bf = dw->bufs[st][i];
+                        if (bf && bf->userPtr && bf->rtBuf && !bf->rtZeroCopy && bf->rtBufEpoch != epoch) {
+                            bf->rtBufEpoch = epoch;
+                            if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = bf;
+                        }
                     }
                     uint32_t tm = dw->texMask[st];
                     while (tm) {
                         const unsigned i = (unsigned)__builtin_ctz(tm);
                         tm &= tm - 1u;
-                        if (dw->texs[st][i]) noteTex(dw->texs[st][i], NO);
+                        RedNaviMTLTexture *t = dw->texs[st][i];
+                        if (!t) continue;
+                        if (t->parent) {
+                            if (t->rtVisitEpoch != epoch) { t->rtVisitEpoch = epoch; t->rtVisitFlags = 0; }
+                            if (!(t->rtVisitFlags & RN_RTV_VIEW)) { t->rtVisitFlags |= RN_RTV_VIEW; if (nRtViews < RN_RT_SCAN_CAP) s_rtViews[nRtViews++] = t; }
+                        }
+                        RedNaviMTLTexture *root = t->parent ? t->parent : t;
+                        if (root->srcBuf && root->srcBuf->userPtr && root->srcBuf->rtBuf && !root->srcBuf->rtZeroCopy && root->srcBuf->rtBufEpoch != epoch) {
+                            root->srcBuf->rtBufEpoch = epoch;
+                            if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = root->srcBuf;
+                        }
+                        if (root->rtVisitEpoch != epoch) { root->rtVisitEpoch = epoch; root->rtVisitFlags = 0; }
+                        if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
+                            if (!(root->rtVisitFlags & RN_RTV_USE)) { root->rtVisitFlags |= RN_RTV_USE; if (nSurfUsed < RN_RT_SCAN_CAP) s_surfUsed[nSurfUsed++] = root; }
+                        }
+                        if (root->surf && root->rtSeedTiled && !(root->rtVisitFlags & RN_RTV_SEED)) {
+                            root->rtVisitFlags |= RN_RTV_SEED;
+                            if (nSurfSeedCheck < RN_RT_SCAN_CAP) s_surfSeedCheck[nSurfSeedCheck++] = root;
+                        }
                     }
                 }
             }
         } else if ([rec isKindOfClass:[RNDispatch class]]) {
             RNDispatch *d = rec;
             for (int i = 0; i < RN_MTL_SLOTS; i++) {
-                if (d->bufs[i]) noteBuf(d->bufs[i]);
-                if (d->texs[i]) noteTex(d->texs[i], YES);
+                RedNaviMTLBuffer *bf = d->bufs[i];
+                if (bf && bf->userPtr && bf->rtBuf && !bf->rtZeroCopy && bf->rtBufEpoch != epoch) {
+                    bf->rtBufEpoch = epoch;
+                    if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = bf;
+                }
+                RedNaviMTLTexture *t = d->texs[i];
+                if (!t) continue;
+                if (t->parent) {
+                    if (t->rtVisitEpoch != epoch) { t->rtVisitEpoch = epoch; t->rtVisitFlags = 0; }
+                    if (!(t->rtVisitFlags & RN_RTV_VIEW)) { t->rtVisitFlags |= RN_RTV_VIEW; if (nRtViews < RN_RT_SCAN_CAP) s_rtViews[nRtViews++] = t; }
+                }
+                RedNaviMTLTexture *root = t->parent ? t->parent : t;
+                if (root->srcBuf && root->srcBuf->userPtr && root->srcBuf->rtBuf && !root->srcBuf->rtZeroCopy && root->srcBuf->rtBufEpoch != epoch) {
+                    root->srcBuf->rtBufEpoch = epoch;
+                    if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = root->srcBuf;
+                }
+                if (root->rtVisitEpoch != epoch) { root->rtVisitEpoch = epoch; root->rtVisitFlags = 0; }
+                if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
+                    if (!(root->rtVisitFlags & RN_RTV_USE)) { root->rtVisitFlags |= RN_RTV_USE; if (nSurfUsed < RN_RT_SCAN_CAP) s_surfUsed[nSurfUsed++] = root; }
+                    if (root->surf && !root->zeroCopy && !(root->rtVisitFlags & RN_RTV_WRITE)) { root->rtVisitFlags |= RN_RTV_WRITE; if (nSurfWritten < RN_RT_SCAN_CAP) s_surfWritten[nSurfWritten++] = root; }
+                }
+                if (root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
+                    (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
+                    !(root->rtVisitFlags & RN_RTV_ZWRITE)) {
+                    root->rtVisitFlags |= RN_RTV_ZWRITE;
+                    if (nSurfZeroWritten < RN_RT_SCAN_CAP) s_surfZeroWritten[nSurfZeroWritten++] = root;
+                }
+                if (root->surf && root->rtSeedTiled) {
+                    if (!(root->rtVisitFlags & RN_RTV_SEED)) { root->rtVisitFlags |= RN_RTV_SEED; if (nSurfSeedCheck < RN_RT_SCAN_CAP) s_surfSeedCheck[nSurfSeedCheck++] = root; }
+                    root->rtVisitFlags |= RN_RTV_DWRITE;
+                }
+                if (root->rtBufOwner) {
+                    __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)root->rtBufOwner;
+                    BOOL dup = NO;
+                    for (unsigned bi = 0; bi < writtenBoxCount; bi++) if (s_writtenBoxes[bi] == bx) { dup = YES; break; }
+                    if (!dup && writtenBoxCount < 64) s_writtenBoxes[writtenBoxCount++] = bx;
+                }
             }
         } else if ([rec isKindOfClass:[RNBlit class]]) {
             RNBlit *b = rec;
-            if (b->sb) noteBuf(b->sb);
-            if (b->db) noteBuf(b->db);
-            if (b->st) noteTex(b->st, NO);
-            if (b->dt) noteTex(b->dt, YES);
+            if (b->sb && b->sb->userPtr && b->sb->rtBuf && !b->sb->rtZeroCopy && b->sb->rtBufEpoch != epoch) {
+                b->sb->rtBufEpoch = epoch;
+                if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = b->sb;
+            }
+            if (b->db && b->db->userPtr && b->db->rtBuf && !b->db->rtZeroCopy && b->db->rtBufEpoch != epoch) {
+                b->db->rtBufEpoch = epoch;
+                if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = b->db;
+            }
+            RedNaviMTLTexture *bts[2] = { b->st, b->dt };
+            for (int ti = 0; ti < 2; ti++) {
+                RedNaviMTLTexture *t = bts[ti];
+                if (!t) continue;
+                const BOOL wr = (ti == 1);
+                if (t->parent) {
+                    if (t->rtVisitEpoch != epoch) { t->rtVisitEpoch = epoch; t->rtVisitFlags = 0; }
+                    if (!(t->rtVisitFlags & RN_RTV_VIEW)) { t->rtVisitFlags |= RN_RTV_VIEW; if (nRtViews < RN_RT_SCAN_CAP) s_rtViews[nRtViews++] = t; }
+                }
+                RedNaviMTLTexture *root = t->parent ? t->parent : t;
+                if (root->srcBuf && root->srcBuf->userPtr && root->srcBuf->rtBuf && !root->srcBuf->rtZeroCopy && root->srcBuf->rtBufEpoch != epoch) {
+                    root->srcBuf->rtBufEpoch = epoch;
+                    if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = root->srcBuf;
+                }
+                if (root->rtVisitEpoch != epoch) { root->rtVisitEpoch = epoch; root->rtVisitFlags = 0; }
+                if ((root->surf && !root->zeroCopy) || root->srcRaw || (root->srcBuf && root->rtFallbackBufCopy)) {
+                    if (!(root->rtVisitFlags & RN_RTV_USE)) { root->rtVisitFlags |= RN_RTV_USE; if (nSurfUsed < RN_RT_SCAN_CAP) s_surfUsed[nSurfUsed++] = root; }
+                    if (wr && root->surf && !root->zeroCopy && !(root->rtVisitFlags & RN_RTV_WRITE)) { root->rtVisitFlags |= RN_RTV_WRITE; if (nSurfWritten < RN_RT_SCAN_CAP) s_surfWritten[nSurfWritten++] = root; }
+                }
+                if (wr && root->surf && root->zeroCopy && !root->displayScan && !root->rtSeedTiled &&
+                    (root->usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
+                    !(root->rtVisitFlags & RN_RTV_ZWRITE)) {
+                    root->rtVisitFlags |= RN_RTV_ZWRITE;
+                    if (nSurfZeroWritten < RN_RT_SCAN_CAP) s_surfZeroWritten[nSurfZeroWritten++] = root;
+                }
+                if (root->surf && root->rtSeedTiled) {
+                    if (!(root->rtVisitFlags & RN_RTV_SEED)) { root->rtVisitFlags |= RN_RTV_SEED; if (nSurfSeedCheck < RN_RT_SCAN_CAP) s_surfSeedCheck[nSurfSeedCheck++] = root; }
+                    if (wr) root->rtVisitFlags |= RN_RTV_DWRITE;
+                }
+                if (wr && root->rtBufOwner) {
+                    __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)root->rtBufOwner;
+                    BOOL dup = NO;
+                    for (unsigned bi = 0; bi < writtenBoxCount; bi++) if (s_writtenBoxes[bi] == bx) { dup = YES; break; }
+                    if (!dup && writtenBoxCount < 64) s_writtenBoxes[writtenBoxCount++] = bx;
+                }
+            }
         }
     }
 
-    if (surfUsed.count || noCopyUsed.count) {
+    if (nSurfUsed || nNoCopy) {
         const uint64_t tDr0 = mach_absolute_time();
         rn_rt_async_drain(0);
         __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tDr0, __ATOMIC_RELAXED);
     }
 
-    if (noCopyUsed.count) {
+    if (nNoCopy) {
         const uint64_t tNc = mach_absolute_time();
-        for (RedNaviMTLBuffer *bf in noCopyUsed) {
+        for (unsigned i = 0; i < nNoCopy; i++) {
+            RedNaviMTLBuffer *bf = s_noCopy[i];
             void *dst = api->buffer_contents(bf->rtBuf);
             if (dst && bf->userPtr && bf->len) (void)rn_copy_from_caller(dst, bf->userPtr, bf->len);
         }
         rn_ph(4, tNc);
     }
-    if (surfUsed.count || surfSeedCheck.count) {
+    if (nSurfUsed || nSurfSeedCheck) {
         const uint64_t tSi = mach_absolute_time();
-        for (RedNaviMTLTexture *t in surfUsed) {
+        for (unsigned i = 0; i < nSurfUsed; i++) {
+            RedNaviMTLTexture *t = s_surfUsed[i];
             if (t->surf && !t->zeroCopy) rn_rt_sync_iosurface_in(t);
             if (t->srcRaw || (t->srcBuf && t->rtFallbackBufCopy)) rn_rt_sync_srcraw_in(t);
         }
         BOOL drainedForDemote = NO;
-        for (RedNaviMTLTexture *t in surfSeedCheck) {
-            BOOL demote = (directWritten && [directWritten containsObject:t]);
+        for (unsigned i = 0; i < nSurfSeedCheck; i++) {
+            RedNaviMTLTexture *t = s_surfSeedCheck[i];
+            BOOL demote = (t->rtVisitEpoch == epoch && (t->rtVisitFlags & RN_RTV_DWRITE) != 0);
             if (!demote && t->rtBufOwner && writtenBoxCount) {
                 __unsafe_unretained RNRTBufBox *bx = (__bridge RNRTBufBox *)(__bridge void *)t->rtBufOwner;
-                for (unsigned i = 0; i < writtenBoxCount; i++) {
-                    if (writtenBoxes[i] == bx) { demote = YES; break; }
+                for (unsigned bi = 0; bi < writtenBoxCount; bi++) {
+                    if (s_writtenBoxes[bi] == bx) { demote = YES; break; }
                 }
             }
             if (demote) {
@@ -1823,9 +1996,9 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         }
         rn_ph(3, tSi);
     }
-    if (rtViews.count) {
-        for (RedNaviMTLTexture *v in rtViews) {
-            rn_rt_refresh_view(api, rtdev, v);
+    if (nRtViews) {
+        for (unsigned i = 0; i < nRtViews; i++) {
+            rn_rt_refresh_view(api, rtdev, s_rtViews[i]);
         }
     }
     if (rn_is_ws()) [cb publishScheduled];
@@ -2333,7 +2506,25 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         RNRTScanSet *preSet = rn_rt_scan_set(scanId, scanW, scanH);
         if (!preSet || !rn_rt_surf_should_present(scanId, preSet->head)) scanSrc = NULL;
     }
-    if (scanSrc && cb->st != MTLCommandBufferStatusError && !rn_rt_scanout_dryrun()) {
+    BOOL forceSyncScan = NO;
+    if (scanSrc && cb->st != MTLCommandBufferStatusError && !rn_rt_scanout_dryrun() && scanId) {
+        unsigned gateHead = rn_rt_scan_head_for(scanId, scanW, scanH, NULL);
+        if (gateHead < 2u && atomic_load(&g_rt_scan_inflight[gateHead]) > 0) {
+            const uint64_t tGate0 = mach_absolute_time();
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000L; // 100 ms cap against lost device hang
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+            pthread_mutex_lock(&g_rt_async_mu);
+            while (atomic_load(&g_rt_scan_inflight[gateHead]) > 0) {
+                if (pthread_cond_timedwait(&g_rt_async_cv, &g_rt_async_mu, &ts) != 0) {
+                    forceSyncScan = YES;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_rt_async_mu);
+            __atomic_fetch_add(&rn_vk_fence_ticks, mach_absolute_time() - tGate0, __ATOMIC_RELAXED);
+        }
         RNRTScanSet *leased = rn_rt_stage_lease(scanId, scanW, scanH, &scanSlot, &scanHead);
         rn_m2v_rt_buffer *dstBuf = NULL;
         uint64_t dstBpr = 0;
@@ -2399,8 +2590,14 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                                (cb->asyncIntermediate_ || cb->rtAsyncPipeOnly) &&
                                api->cb_commit_async != NULL &&
                                !noAsyncRt &&
-                               !noCopyUsed.count && !surfWritten.count &&
-                               !surfZeroWritten.count && !scanSrc &&
+                               !nNoCopy && !nSurfWritten &&
+                               !nSurfZeroWritten && !scanSrc &&
+                               !postSignals.count && !cb->presents.count);
+    const BOOL canAsyncScan = (!forceSyncScan && !noAsyncRt && !rn_rt_no_async_scan() &&
+                               scanSrc && scanStaged && !scanDirectCopy && scanHead < 2u &&
+                               cb->st != MTLCommandBufferStatusError &&
+                               api->cb_commit_async != NULL &&
+                               !nNoCopy && !nSurfWritten && !nSurfZeroWritten &&
                                !postSignals.count && !cb->presents.count);
     if (canAsyncPipe) {
         RNRTAsyncDone *doneCtx = (RNRTAsyncDone *)calloc(1, sizeof(*doneCtx));
@@ -2421,6 +2618,36 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             free(doneCtx);
             [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async: %s", err]];
         }
+    } else if (canAsyncScan) {
+        RNRTAsyncDone *doneCtx = (RNRTAsyncDone *)calloc(1, sizeof(*doneCtx));
+        if (doneCtx) {
+            doneCtx->cbRef = (__bridge_retained void *)cb;
+            doneCtx->rcb = rcb;
+            doneCtx->isScanout = YES;
+            doneCtx->scanHead = scanHead;
+            doneCtx->scanId = scanId;
+            doneCtx->scanSlot = scanSlot;
+            doneCtx->scanSetRef = scanSetRef;
+            doneCtx->scanOwnerRef = scanOwner ? CFBridgingRetain(scanOwner) : NULL;
+            doneCtx->scanW = scanW;
+            doneCtx->scanH = scanH;
+            doneCtx->scanSrcPf = scanSrcPf;
+            cb->rtAsync = YES;
+            atomic_fetch_add(&g_rt_scan_inflight[scanHead], 1);
+            if (api->cb_commit_async(rcb, rn_rt_async_done, doneCtx, err, sizeof(err)) == 0) {
+                rn_rt_publish_scheduled(cb);
+                return;
+            }
+            cb->rtAsync = NO;
+            pthread_mutex_lock(&g_rt_async_mu);
+            atomic_fetch_sub(&g_rt_scan_inflight[scanHead], 1);
+            pthread_cond_broadcast(&g_rt_async_cv);
+            pthread_mutex_unlock(&g_rt_async_mu);
+            if (doneCtx->scanOwnerRef) CFRelease(doneCtx->scanOwnerRef);
+            CFRelease(doneCtx->cbRef);
+            free(doneCtx);
+            [cb fail:[NSString stringWithFormat:@"m2v-rt cb_commit_async(scan): %s", err]];
+        }
     }
 
     if (cb->st != MTLCommandBufferStatusError) {
@@ -2435,18 +2662,22 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
     cb->bodyEndT = cb->gpuEnd;
 
     if (cb->st != MTLCommandBufferStatusError) {
-        if (noCopyUsed.count) {
+        if (nNoCopy) {
             const uint64_t tNcOut = mach_absolute_time();
-            for (RedNaviMTLBuffer *bf in noCopyUsed) {
+            for (unsigned i = 0; i < nNoCopy; i++) {
+                RedNaviMTLBuffer *bf = s_noCopy[i];
                 const void *src = api->buffer_contents(bf->rtBuf);
                 if (src && bf->userPtr && bf->len) (void)rn_copy_to_caller(bf->userPtr, src, bf->len);
             }
             rn_ph(4, tNcOut);
         }
-        for (RedNaviMTLTexture *t in surfWritten) {
-            rn_rt_sync_iosurface_out(t);
+        for (unsigned i = 0; i < nSurfWritten; i++) {
+            rn_rt_sync_iosurface_out(s_surfWritten[i]);
         }
-        if (surfZeroWritten.count) rn_seed_bump(surfZeroWritten, nil);
+        for (unsigned i = 0; i < nSurfZeroWritten; i++) {
+            RedNaviMTLTexture *t = s_surfZeroWritten[i];
+            if (t->zeroCopy && t->surf && IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL);
+        }
         if (scanSrc && (scanStaged || scanDirectCopy)) {
             BOOL presented = YES;
             if (scanStaged) presented = (rn_rt_stage_commit(scanHead, scanId, scanSlot) == 0);

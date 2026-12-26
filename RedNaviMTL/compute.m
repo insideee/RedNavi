@@ -238,6 +238,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
     rn_vk_buffer *b;
     rn_m2v_rt_buffer *rtBuf;
     BOOL rtZeroCopy;
+    uint32_t rtBufEpoch;
     RNBacking *backing;                              // a heap's buffer: the heap's memory, which b is a range of
     id heap_;                                        // the RedNaviMTLHeap it was made from
     BOOL aliasable_;
@@ -881,6 +882,8 @@ static void rn_park_touch(void) {
     BOOL rtFallbackBufCopy;                                  // YES when texture_create_over_buffer fell back to a copy texture
     uint64_t rtPoff, rtPbpr;                                 // IOSurface plane offset and row pitch for demotion
     uint32_t rtGen, rtGenSeen;                               // bumped on demotion so child views rebuild
+    uint32_t rtVisitEpoch;                                   // zero-alloc pre-scan dedup epoch in rn_rt_commit_body
+    uint8_t  rtVisitFlags;
     MTLTextureType rtViewType;
     NSRange rtViewLevels, rtViewSlices;
     BOOL rtHasSwz;
@@ -4784,7 +4787,15 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             if (!draws) return;
             __unsafe_unretained RNDraw *pv = nil;
             for (__unsafe_unretained RNDraw *dw in rp->draws) {
-                for (int s2 = 0; s2 < 2; s2++) for (int i = 0; i < RN_MTL_SLOTS; i++) { __unsafe_unretained RedNaviMTLTexture *t = dw->texs[s2][i]; if (t && !(pv && pv->texs[s2][i] == t)) note(t, NO); }
+                for (int s2 = 0; s2 < 2; s2++) {
+                    uint32_t tm = dw->texMask[s2];
+                    while (tm) {
+                        const unsigned i = (unsigned)__builtin_ctz(tm);
+                        tm &= tm - 1u;
+                        __unsafe_unretained RedNaviMTLTexture *t = dw->texs[s2][i];
+                        if (t && !(pv && pv->texs[s2][i] == t)) note(t, NO);
+                    }
+                }
                 pv = dw;
             }
         } else if ([rec isKindOfClass:[RNEventOp class]]) {
