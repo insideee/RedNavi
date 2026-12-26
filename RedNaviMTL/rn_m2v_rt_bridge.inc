@@ -987,8 +987,8 @@ static BOOL rn_rt_vram_bridge_syms(void) {
     return g_rt_vram_syms_state > 0;
 }
 
-#define RN_RT_VRAM_CACHE_CAP    24u
-#define RN_RT_VRAM_CACHE_BUDGET (640ull * 1024ull * 1024ull)
+#define RN_RT_VRAM_CACHE_CAP    32u
+#define RN_RT_VRAM_CACHE_BUDGET (896ull * 1024ull * 1024ull)
 
 @interface RNRTVramBox : NSObject {
 @public
@@ -1158,6 +1158,44 @@ static BOOL rn_rt_vram_acquire_tex(const rn_m2v_rt_api *api, rn_m2v_rt_device *r
     }
 }
 
+
+static BOOL rn_rt_vram_try_promote(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, RedNaviMTLTexture *r) {
+    if (!api || !rtdev || !r || !r->surf) return NO;
+    if (!rn_rt_vcnzc_enabled() || !rn_rt_vram_bridge_syms()) return NO;
+    if (IOSurfaceGetPlaneCount(r->surf) != 2 || r->surfPlane >= 2) return NO;
+    rn_m2v_rt_tex_desc td;
+    memset(&td, 0, sizeof(td));
+    td.texture_type = (uint32_t)r->ttype;
+    td.pixel_format = (uint32_t)r->pf;
+    td.width = (uint32_t)MAX((NSUInteger)1, r->w);
+    td.height = (uint32_t)MAX((NSUInteger)1, r->h);
+    td.depth = 1; td.mipmap_levels = 1; td.sample_count = 1; td.array_length = 1;
+    td.usage = r->usage_ ? (uint32_t)r->usage_ : (uint32_t)MTLTextureUsageShaderRead;
+    td.storage_mode = 0;
+    td.swizzle[0] = (uint8_t)r->swz.red; td.swizzle[1] = (uint8_t)r->swz.green;
+    td.swizzle[2] = (uint8_t)r->swz.blue; td.swizzle[3] = (uint8_t)r->swz.alpha;
+    rn_m2v_rt_texture *nt = NULL;
+    id nOwner = nil;
+    uint32_t nSeed = 0;
+    char err[256] = "";
+    if (!rn_rt_vram_acquire_tex(api, rtdev, r->surf, r->surfPlane, td.usage, &td,
+                                &nt, &nOwner, &nSeed, err, sizeof(err))) {
+        return NO;
+    }
+    if (r->rtTex && !r->rtTexBorrowed) api->texture_destroy(r->rtTex);
+    r->rtTex = nt;
+    r->rtVramTwin = YES;
+    r->rtVramOwner = nOwner;
+    r->rtSeedTiled = NO;
+    r->rtTexBorrowed = NO;
+    r->rtTexOwner = nil;
+    r->rtBufOwner = nil;
+    r->zeroCopy = YES;
+    r->surfSeed = nSeed;
+    r->rtGen++;
+    return YES;
+}
+
 static void rn_rt_vram_check_or_fallback(const rn_m2v_rt_api *api, rn_m2v_rt_device *rtdev, RedNaviMTLTexture *r) {
     if (!api || !rtdev || !r || !r->rtVramTwin || !r->surf) return;
     BOOL valid = rn_rt_vcnzc_enabled() && rn_rt_vram_bridge_syms();
@@ -1166,9 +1204,14 @@ static void rn_rt_vram_check_or_fallback(const rn_m2v_rt_api *api, rn_m2v_rt_dev
         struct rn_uc_share_lookup_result lk;
         memset(&lk, 0, sizeof(lk));
         RNRTVramBox *vb = (RNRTVramBox *)r->rtVramOwner;
-        if (g_rt_share_lookup(sid, &lk) != 0 || !vb ||
-            lk.token_hi != vb->tokenHi || lk.token_lo != vb->tokenLo ||
-            lk.seed != IOSurfaceGetSeed(r->surf)) {
+        const uint32_t curSeed = IOSurfaceGetSeed(r->surf);
+        if (g_rt_share_lookup(sid, &lk) != 0 || !vb || lk.seed != curSeed) {
+            valid = NO;
+            atomic_fetch_add(&g_rt_vram_fb_seed, 1);
+        } else if (lk.token_hi != vb->tokenHi || lk.token_lo != vb->tokenLo) {
+            if (rn_rt_vram_try_promote(api, rtdev, r)) {
+                return;
+            }
             valid = NO;
             atomic_fetch_add(&g_rt_vram_fb_seed, 1);
         } else {
@@ -2800,7 +2843,12 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                 }
                 rn_rt_demote(api, rtdev, t);
             } else {
-                rn_rt_iosurf_check_seed(api, t);
+                if (t->rtSeedTiled && t->surf && IOSurfaceGetPlaneCount(t->surf) == 2 &&
+                    rn_rt_vram_try_promote(api, rtdev, t)) {
+                    // Promoted cached tiled YCbCr texture to producer-published VRAM twin.
+                } else {
+                    rn_rt_iosurf_check_seed(api, t);
+                }
             }
         }
         rn_ph(3, tSi);
@@ -3740,7 +3788,10 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
         noAsyncRt = (access("/Users/Shared/rednavi-noasyncrt", F_OK) == 0 || getenv("RN_M2V_SYNC_CB") != NULL) ? 1 : 0;
     }
     const BOOL zeroOk = (nSurfZeroWritten <= 16u);
-    const BOOL canAsyncPipe = (cb->st != MTLCommandBufferStatusError &&
+    const BOOL waitedNoInflight = (atomic_load_explicit(&cb->waiterWaiting, memory_order_acquire) != 0 &&
+                                   atomic_load(&g_rt_async_out) == 0);
+    const BOOL canAsyncPipe = (!waitedNoInflight &&
+                               cb->st != MTLCommandBufferStatusError &&
                                (cb->asyncIntermediate_ || cb->rtAsyncPipeOnly) &&
                                api->cb_commit_async != NULL &&
                                !noAsyncRt &&
@@ -3780,7 +3831,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             }
             BOOL hasCh = NO;
             @synchronized (cb->completed) { hasCh = (cb->completed.count > 0); }
-            doneCtx->fastSignal = NO;
+            doneCtx->fastSignal = (!hasCh && !postSignals.count && doneCtx->nZeroSurfs == 0);
             os_unfair_lock_lock(&g_rt_send_mu);
             cb->rtCbForSend = rcb;
             os_unfair_lock_unlock(&g_rt_send_mu);
@@ -3789,6 +3840,9 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (api->cb_commit_async(rcb, rn_rt_async_done, doneCtx, err, sizeof(err)) == 0) {
                 atomic_fetch_add(&g_rt_path_pipe, 1);
                 if (doneCtx->nZeroSurfs == 0) rn_rt_publish_scheduled(cb);
+                if (atomic_load_explicit(&cb->waiterWaiting, memory_order_acquire) != 0) {
+                    rn_rt_cb_send_now_safe(cb);
+                }
                 return;
             }
             os_unfair_lock_lock(&g_rt_send_mu);

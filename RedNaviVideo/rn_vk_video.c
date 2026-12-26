@@ -274,8 +274,8 @@ typedef struct {
     bool            in_use;
 } rn_video_host_entry_t;
 
-#define RN_VIDEO_TWIN_CACHE_MAX    12u
-#define RN_VIDEO_TWIN_CACHE_BUDGET (512ull * 1024ull * 1024ull)
+#define RN_VIDEO_TWIN_CACHE_MAX    32u
+#define RN_VIDEO_TWIN_CACHE_BUDGET (896ull * 1024ull * 1024ull)
 
 typedef int (*pfn_rn_bridge_bo_token_from_fd_t)(int fd, uint64_t *hi, uint64_t *lo, uint64_t *size);
 typedef int (*pfn_rn_bridge_share_publish_t)(const struct rn_uc_share_publish *in,
@@ -2008,11 +2008,11 @@ static bool rn_video_vcnzc_enabled(bool *out_phase2_allow) {
             cached_p2 = 0;
         } else {
             const char *env = getenv("RN_VCN_ZC");
-            cached_on = ((env && env[0] == '1') || access("/Users/Shared/rednavi-vcnzc", F_OK) == 0) ? 1 : 0;
+            cached_on = (env && env[0] == '0') ? 0 : 1;
             const char *p2e = getenv("RN_VCN_ZC_PHASE2");
-            const bool p2_flag = (p2e && p2e[0] == '1') ||
-                                 access("/Users/Shared/rednavi-vcnzc-p2", F_OK) == 0 ||
-                                 access("/Users/Shared/rednavi-vcnzc-phase2", F_OK) == 0;
+            const bool p2_off = (p2e && p2e[0] == '0') ||
+                                access("/Users/Shared/rednavi-novcnzc-p2", F_OK) == 0;
+            const bool p2_flag = !p2_off;
             const bool proc_ok = (is_allowlisted_proc == 1) ||
                                  (is_allowlisted_proc == 2 && access("/Users/Shared/rednavi-vcnzc-vtdecxpc", F_OK) == 0);
             cached_p2 = (cached_on && p2_flag && proc_ok) ? 1 : 0;

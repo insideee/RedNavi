@@ -2655,6 +2655,7 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     BOOL rtAsync;                               // YES when rn_rt_async_tail owns records/keepAlive cleanup
     BOOL rtPipeEvaluated;
     BOOL rtAsyncPipeOnly;                       // Async commit without skipping waitUntilCompleted
+    _Atomic uint8_t waiterWaiting;              // set by waitUntilCompleted before send_now hint
     rn_m2v_rt_cb *rtCbForSend;                  // non-owning handle for waitUntilCompleted send_now hint
     NSMutableArray *keepAlive;                  // retains objects referenced by __unsafe_unretained RNDraw slots
     uint8_t *inlineBuf;                         // bump buffer for m2v-rt setVertexBytes/setFragmentBytes
@@ -5958,6 +5959,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
 - (void)waitUntilCompleted {
     if (asyncIntermediate_) return;
     if (rn_m2v_rt_enabled() && !atomic_load_explicit(&signaled_, memory_order_acquire)) {
+        atomic_store_explicit(&self->waiterWaiting, 1, memory_order_release);
         rn_rt_cb_send_now_safe(self);
     }
     [self rn_waitCompleted];
