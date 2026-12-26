@@ -1769,6 +1769,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     unsigned nvattr, nvlayout;
     rn_vk_vattr vattr[16];
     rn_vk_vlayout vlayout[16];
+    rn_vk_v2_render *v2r;
     rn_vk_render *byKey[5 * 6];                     // by primitive type, cull mode and winding
     NSMutableDictionary<NSNumber *, NSValue *> *variants;   // the same, for a pass whose targets have other formats than the descriptor named (macOS 26 draws a pipeline made for a 10-bit target into 8-bit ones)
 
@@ -1783,6 +1784,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 @implementation RedNaviMTLRenderPipelineState
 + (void)load { class_addProtocol(self, @protocol(MTLRenderPipelineState)); }
 - (void)dealloc {
+    if (v2r && rn_vk_v2_shared()) rn_vk_v2_render_destroy(rn_vk_v2_shared(), v2r);
     for (int i = 0; i < 5 * 6; i++) if (byKey[i]) rn_vk_render_destroy(rn_vk_shared(), byKey[i]);
     for (NSValue *v in variants.allValues) rn_vk_render_destroy(rn_vk_shared(), (rn_vk_render *)v.pointerValue);
 }
@@ -4017,6 +4019,118 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     // /Users/Shared/rednavi-logdraws (looked at on every pass, so it can be made and removed while the client runs): the draws of the passes into display surfaces, with their buffers
     BOOL logPass = NO;
     if (direct) { static _Atomic unsigned budget; struct stat lst; if (rn_diag && stat("/Users/Shared/rednavi-logdraws", &lst) == 0) { if (atomic_fetch_add(&budget, 1) < 400) { logPass = YES; rn_log("logdraws: pass into IOSurface %u, %lu draws, clear %d", rp->tex[0]->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->surf) : (rp->tex[0]->parent && rp->tex[0]->parent->surf ? (unsigned)IOSurfaceGetID(rp->tex[0]->parent->surf) : 0u), (unsigned long)nd, rp->clear[0]); } } else atomic_store(&budget, 0); }
+    {
+        BOOL allV2 = (nd > 0 && rn_v2_on() && rn_vk_v2_shared() != NULL);
+        BOOL anyNonDiscard = NO;
+        for (NSUInteger k = 0; allV2 && k < nd; k++) {
+            RNDraw *dk = rp->draws[k];
+            if (!dk->pso || dk->pso->discard) continue;
+            anyNonDiscard = YES;
+            if (!dk->pso->v2r) allV2 = NO;
+        }
+        if (allV2 && anyNonDiscard) {
+            rn_vk_v2 *v2 = rn_vk_v2_shared();
+            rn_vk_batch_sync(vk);
+            rn_vk_v2_pass_target v2tg[8];
+            memset(v2tg, 0, sizeof(v2tg));
+            for (unsigned i = 0; i < rp->nt && i < 8; i++) {
+                RedNaviMTLTexture *rt = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
+                if (!rp->clear[i] && rt->surf) [rt syncFromSurface];
+                rn_vk_image_ensure_uploaded(vk, tg[i].image);
+                v2tg[i].image = tg[i].image;
+                v2tg[i].clear = rp->clear[i] ? 1 : 0;
+                memcpy(v2tg[i].clear_rgba, rp->clearColor[i], sizeof(v2tg[i].clear_rgba));
+                v2tg[i].store = rp->store[i] ? 1 : 0;
+                v2tg[i].v2_res_id = [rp->tex[i] rn_v2ResourceID];
+                v2tg[i].area_w = rp->areaW;
+                v2tg[i].area_h = rp->areaH;
+            }
+            rn_vk_v2_depth_target v2dt;
+            memset(&v2dt, 0, sizeof(v2dt));
+            if (rp->depthTex) {
+                v2dt.depth = rp->depthTex->dep;
+                v2dt.clear_depth = rp->clearDepth ? 1 : 0;
+                v2dt.depth_value = rp->depthValue;
+                v2dt.clear_stencil = rp->clearStencil ? 1 : 0;
+                v2dt.stencil_value = rp->stencilValue;
+            }
+            rn_vk_v2_draw_cmd *v2dr = calloc(nd, sizeof(*v2dr));
+            NSMutableArray *v2temps = [NSMutableArray new];
+            for (NSUInteger k = 0; k < nd; k++) {
+                RNDraw *d = rp->draws[k];
+                if (!d->pso || d->pso->discard) continue;
+                rn_vk_v2_draw_cmd *dc = &v2dr[k];
+                dc->pipe = d->pso->v2r;
+                dc->topology = d->prim;
+                dc->cull_mode = d->cull;
+                dc->front_clockwise = d->clockwise ? 1 : 0;
+                dc->has_viewport = d->hasViewport ? 1 : 0;
+                memcpy(dc->viewport, d->viewport, sizeof(dc->viewport));
+                dc->has_scissor = d->hasScissor ? 1 : 0;
+                memcpy(dc->scissor, d->scissor, sizeof(dc->scissor));
+                dc->has_blend_color = d->hasBlendColor ? 1 : 0;
+                memcpy(dc->blend_color, d->blendColor, sizeof(dc->blend_color));
+                dc->ds = d->ds;
+                if (d->indexBuf) {
+                    if (d->indexBuf->managedDev_) [RedNaviMTLBuffer rn_flushDirty:d->indexBuf];
+                    dc->index_buffer = d->indexBuf->b;
+                    dc->index_offset = d->indexOffset;
+                    dc->index32 = d->index32 ? 1 : 0;
+                    dc->base_vertex = d->baseVertex;
+                }
+                dc->first_vertex = d->vertexStart;
+                dc->vertex_count = d->vertexCount;
+                dc->instance_count = d->instanceCount;
+                dc->first_instance = d->baseInstance;
+                for (int st = 0; st < 2; st++) {
+                    rn_vk_v2_bindings *sb = st ? &dc->fs_bind : &dc->vs_bind;
+                    for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+                        if (i < 31) {
+                            if (d->bufs[st][i]) {
+                                if (d->bufs[st][i]->managedDev_) [RedNaviMTLBuffer rn_flushDirty:d->bufs[st][i]];
+                                sb->buffers[i] = d->bufs[st][i]->b;
+                                sb->buffer_offsets[i] = d->offs[st][i];
+                            } else if (d->bytesAt[st][i]) {
+                                RedNaviMTLBuffer *tb = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:d->bytesAt[st][i].length options:0];
+                                if (tb) {
+                                    memcpy(rn_vk_buffer_contents(tb->b), d->bytesAt[st][i].bytes, d->bytesAt[st][i].length);
+                                    [v2temps addObject:tb];
+                                    sb->buffers[i] = tb->b;
+                                    sb->buffer_offsets[i] = 0;
+                                }
+                            }
+                        }
+                        if (i < 32 && d->texs[st][i]) {
+                            RedNaviMTLTexture *rt = d->texs[st][i]->parent ? d->texs[st][i]->parent : d->texs[st][i];
+                            if (rt->srcBuf) { [rt rn_bufferToImage:YES]; rn_vk_batch_sync(vk); }
+                            else if (rt->surf) { [rt syncFromSurface]; }
+                            if (d->texs[st][i]->img) {
+                                rn_vk_image_ensure_uploaded(vk, d->texs[st][i]->img);
+                                sb->textures[i] = d->texs[st][i]->img;
+                                sb->texture_ids[i] = [d->texs[st][i] rn_v2ResourceID];
+                            }
+                        }
+                        if (i < 16 && d->samps[st][i]) {
+                            sb->sampler_ids[i] = [d->samps[st][i] rn_v2ResourceID];
+                        }
+                    }
+                }
+            }
+            char verr[256] = "";
+            int vrc = rn_vk_v2_render_pass(v2, v2tg, rp->nt, rp->depthTex ? &v2dt : NULL, v2dr, (uint32_t)nd, verr, sizeof(verr));
+            free(v2dr);
+            if (!vrc) {
+                for (unsigned i = 0; i < rp->nt; i++) {
+                    if (rp->store[i] && tg[i].image) rn_vk_image_mark_gpu_dirty(tg[i].image);
+                    if (rp->resolve[i] && rp->resolve[i]->img && rp->tex[i]->img)
+                        rn_vk_image_copy(vk, rp->tex[i]->img, rp->resolve[i]->img);
+                }
+            } else {
+                [self fail:[NSString stringWithFormat:@"v2 render pass failed (%d): %s", vrc, verr]];
+            }
+            return;
+        }
+    }
     int passFmts[8] = {0};                           // the RN_VK_ format of each target as the card has it (0: unknown, the pipeline's own is used)
     for (unsigned i = 0; i < rp->nt; i++) passFmts[i] = rn_vk_image_rnfmt(tg[i].image);
     const NSUInteger na = nd ? nd : 1;               // a pass without draws still runs: its clears are done
@@ -4854,6 +4968,7 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
     id lib;                                          // the RedNaviMTLLibrary it came from (its visible functions are what its bitcode can refer to statically)
     NSArray *deps;                                   // stitched and DAG functions: the visible functions of the callees' libraries that they call (rn_static_deps)
     NSArray *linkedFns;                              // a kernel linked for a pipeline (rn_linked_kernel): the functions of the pipeline in order; the one at k has the handle word k + 1 (rn_mtl3_functable.inc)
+    NSArray *v2PrivateLinkedFns;                     // privateFunctions for native metal2vulkan 0.2.0 linking (RN_AIR_V2=1)
     uint8_t bcHash[32]; BOOL bcHashed;               // -bitCodeHash: SHA-256 of the bitcode, made on first use
 }
 @end
@@ -5366,6 +5481,32 @@ static id rn_linked_kernel(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc
     all = rn_own_functions(all, dev);
     if (!all.count || ![k isKindOfClass:[RedNaviMTLFunction class]]) return k;
     RedNaviMTLFunction *kf = k;
+    if (rn_v2_on() && kf->bitcode.length >= 4 && ((const uint8_t *)kf->bitcode.bytes)[0] != ';') {
+        NSMutableArray *v2Pub = [NSMutableArray array];
+        NSMutableArray *v2Priv = [NSMutableArray array];
+        NSArray *pubIn = rn_own_functions(lf.functions ?: @[], dev);
+        NSArray *binIn = rn_own_functions(lf.binaryFunctions ?: @[], dev);
+        NSArray *privIn = rn_own_functions(lf.privateFunctions ?: @[], dev);
+        BOOL allBin = YES;
+        for (id o in [pubIn arrayByAddingObjectsFromArray:binIn]) {
+            if (![o isKindOfClass:[RedNaviMTLFunction class]]) { allBin = NO; break; }
+            RedNaviMTLFunction *rf = o;
+            if (rf->bitcode.length < 4 || ((const uint8_t *)rf->bitcode.bytes)[0] == ';') { allBin = NO; break; }
+            [v2Pub addObject:rf];
+        }
+        for (id o in privIn) {
+            if (![o isKindOfClass:[RedNaviMTLFunction class]]) { allBin = NO; break; }
+            RedNaviMTLFunction *rf = o;
+            if (rf->bitcode.length < 4 || ((const uint8_t *)rf->bitcode.bytes)[0] == ';') { allBin = NO; break; }
+            [v2Priv addObject:rf];
+        }
+        if (allBin && (v2Pub.count || v2Priv.count)) {
+            RedNaviMTLFunction *out = [RedNaviMTLFunction new];
+            out->name = kf->name; out->type = kf->type; out->bitcode = kf->bitcode; out->dev = kf->dev;
+            out->fcs = kf->fcs; out->lib = kf->lib; out->linkedFns = v2Pub; out->v2PrivateLinkedFns = v2Priv;
+            return out;
+        }
+    }
     [all addObjectsFromArray:rn_static_deps(all, NO)];       // not the kernel's own references: those are what the pipeline links (and stubs when absent)
     NSMutableData *fnStore = [NSMutableData dataWithLength:sizeof(rn_air_stitch_fn) * all.count];
     rn_air_stitch_fn *fns = fnStore.mutableBytes;
@@ -5542,13 +5683,43 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
             v2fc[nv2fc].data = fdata.bytes;
             nv2fc++;
         }
+        rn_air_v2_linked_fn v2lf[64];
+        rn_air_v2_const v2lf_fc[64][16];
+        memset(v2lf, 0, sizeof(v2lf));
+        memset(v2lf_fc, 0, sizeof(v2lf_fc));
+        unsigned nv2lf = 0;
+        for (int priv = 0; priv < 2; priv++) {
+            NSArray *arr = priv ? f->v2PrivateLinkedFns : f->linkedFns;
+            for (RedNaviMTLFunction *lf in arr) {
+                if (nv2lf >= 64 || ![lf isKindOfClass:[RedNaviMTLFunction class]]) continue;
+                unsigned nlc = 0;
+                for (NSDictionary *fd in lf->fcs) {
+                    if (nlc >= 16) break;
+                    NSData *fdata = fd[@"data"];
+                    v2lf_fc[nv2lf][nlc].index = fd[@"index"] ? (int32_t)[fd[@"index"] intValue] : -1;
+                    v2lf_fc[nv2lf][nlc].name = fd[@"name"] ? [fd[@"name"] UTF8String] : NULL;
+                    v2lf_fc[nv2lf][nlc].data_type = fd[@"type"] ? (uint32_t)[fd[@"type"] unsignedIntValue] : 0;
+                    v2lf_fc[nv2lf][nlc].size = (uint32_t)fdata.length;
+                    v2lf_fc[nv2lf][nlc].data = fdata.bytes;
+                    nlc++;
+                }
+                v2lf[nv2lf].air_bytes = lf->bitcode.bytes;
+                v2lf[nv2lf].air_len = lf->bitcode.length;
+                v2lf[nv2lf].entry = lf->name.UTF8String;
+                v2lf[nv2lf].specialized_name = lf->sname ? lf->sname.UTF8String : NULL;
+                v2lf[nv2lf].is_private = priv ? 1u : 0u;
+                v2lf[nv2lf].consts = nlc ? v2lf_fc[nv2lf] : NULL;
+                v2lf[nv2lf].nconsts = nlc;
+                nv2lf++;
+            }
+        }
         uint64_t compUs = 0;
-        rn_vk_v2_compute *v2c = rn_vk_v2_compute_create(v2, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String, v2fc, nv2fc, &compUs, err, sizeof(err));
+        rn_vk_v2_compute *v2c = rn_vk_v2_compute_create_linked(v2, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String, v2fc, nv2fc, nv2lf ? v2lf : NULL, nv2lf, &compUs, err, sizeof(err));
         if (v2c) {
             if (getenv("RN_AIR_V2_STATS"))
-                fprintf(stderr, "[v2] compile compute %s: %.2f ms (fc=%u)\n", f->name.UTF8String, compUs / 1000.0, nv2fc);
+                fprintf(stderr, "[v2] compile compute %s: %.2f ms (fc=%u linked=%u)\n", f->name.UTF8String, compUs / 1000.0, nv2fc, nv2lf);
             RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
-            p->v2c = v2c; p->dev = dev; p->fname = f->name; p->spec = YES; p->dyn = YES;
+            p->v2c = v2c; p->dev = dev; p->fname = f->name; p->src = f; p->spec = YES; p->dyn = YES;
             if (key) {
                 NSMutableDictionary *pc = rn_pso_cache();
                 NSMutableDictionary *inf = rn_pso_inflight();
@@ -6016,7 +6187,124 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
         return p;
     }
     else if (!fn[0]) why = @"a render pipeline needs a vertex function";
-    else for (int s = 0; s < 2 && !why; s++) {
+    else if (rn_v2_on() && rn_vk_v2_shared()) {
+        RedNaviMTLFunction *vfn[2] = {fn[0], fn[1]};
+        BOOL v2ok = YES;
+        for (int s = 0; s < 2 && !why; s++) {
+            if (!vfn[s]) continue;
+            if (![vfn[s] isKindOfClass:[RedNaviMTLFunction class]] && !(vfn[s] = rn_gl_function(vfn[s], dev, &why))) break;
+            if (vfn[s]->type != (s ? MTLFunctionTypeFragment : MTLFunctionTypeVertex)) { why = @"the function has the wrong type for its stage"; break; }
+            const uint8_t *bc = vfn[s]->bitcode.bytes;
+            if (vfn[s]->bitcode.length < 4 || bc[0] == ';' || memmem(bc, vfn[s]->bitcode.length, ".MTL_VISIBLE_FN_REF", 19)) { v2ok = NO; break; }
+        }
+        if (!why && v2ok) {
+            rn_air_v2_render_desc rdesc;
+            memset(&rdesc, 0, sizeof(rdesc));
+            rn_vk_blend bls[8];
+            memset(bls, 0, sizeof(bls));
+            for (int i = 0; i < 8; i++) { bls[i].src_rgb = 1; bls[i].src_a = 1; bls[i].write_mask = 0xFu; }
+            unsigned nc = 0;
+            for (NSUInteger i = 0; i < 8; i++) {
+                const MTLPixelFormat pf = desc.colorAttachments[i].pixelFormat;
+                if (pf == MTLPixelFormatInvalid) continue;
+                if (i != nc) { why = @"colour attachments must be contiguous from 0"; break; }
+                MTLRenderPipelineColorAttachmentDescriptor *ca = desc.colorAttachments[i];
+                rdesc.color_formats[nc] = (uint32_t)pf;
+                bls[nc].write_mask = rn_vk_write_mask(ca.writeMask);
+                if (ca.blendingEnabled) {
+                    bls[nc].enabled = 1;
+                    if (!rn_vk_blend_factor(ca.sourceRGBBlendFactor, &bls[nc].src_rgb) || !rn_vk_blend_factor(ca.destinationRGBBlendFactor, &bls[nc].dst_rgb) ||
+                        !rn_vk_blend_factor(ca.sourceAlphaBlendFactor, &bls[nc].src_a) || !rn_vk_blend_factor(ca.destinationAlphaBlendFactor, &bls[nc].dst_a) ||
+                        !rn_vk_blend_op(ca.rgbBlendOperation, &bls[nc].op_rgb) || !rn_vk_blend_op(ca.alphaBlendOperation, &bls[nc].op_a)) {
+                        why = @"a blend factor or operation is not supported";
+                        break;
+                    }
+                }
+                p->tfmt[nc] = rn_vk_format_of(pf);
+                p->blend[nc] = bls[nc];
+                nc++;
+            }
+            rdesc.ncolor = nc;
+            rdesc.depth_format = (uint32_t)desc.depthAttachmentPixelFormat;
+            rdesc.stencil_format = (uint32_t)desc.stencilAttachmentPixelFormat;
+            rdesc.sample_count = desc.rasterSampleCount > 1 ? (uint32_t)desc.rasterSampleCount : 1u;
+            if (!nc && (rdesc.depth_format || rdesc.stencil_format)) {
+                rdesc.color_formats[0] = 70; rdesc.ncolor = 1; bls[0].write_mask = 0;
+                p->tfmt[0] = RN_VK_RGBA8; p->blend[0] = bls[0]; nc = 1;
+            }
+            MTLVertexDescriptor *vd = desc.vertexDescriptor;
+            if (vd && !why) {
+                for (NSUInteger i = 0; i < 31 && rdesc.nvattr < 32; i++) {
+                    MTLVertexAttributeDescriptor *a = vd.attributes[i];
+                    if (a.format == MTLVertexFormatInvalid) continue;
+                    rdesc.vattrs[rdesc.nvattr].index = (uint32_t)i; rdesc.vattrs[rdesc.nvattr].format = (uint32_t)a.format; rdesc.vattrs[rdesc.nvattr].offset = (uint32_t)a.offset; rdesc.vattrs[rdesc.nvattr].buffer_index = (uint32_t)a.bufferIndex; rdesc.nvattr++;
+                }
+                for (NSUInteger i = 0; i < 31 && rdesc.nvlayout < 32; i++) {
+                    MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+                    BOOL used = NO;
+                    for (uint32_t q = 0; q < rdesc.nvattr; q++) if (rdesc.vattrs[q].buffer_index == i) used = YES;
+                    if (!used) continue;
+                    rdesc.vlayouts[rdesc.nvlayout].buffer_index = (uint32_t)i; rdesc.vlayouts[rdesc.nvlayout].stride = (uint32_t)l.stride; rdesc.vlayouts[rdesc.nvlayout].step_function = (uint32_t)l.stepFunction; rdesc.vlayouts[rdesc.nvlayout].step_rate = (uint32_t)l.stepRate; rdesc.nvlayout++;
+                }
+            }
+            SEL oglSel = sel_registerName("openGLModeEnabled");
+            const BOOL oglClip = [desc respondsToSelector:oglSel] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, oglSel);
+            if (!why) {
+                rn_air_v2_const vfc[64], ffc[64];
+                memset(vfc, 0, sizeof(vfc)); memset(ffc, 0, sizeof(ffc));
+                unsigned nvfc = 0, nffc = 0;
+                for (NSDictionary *fd in vfn[0]->fcs) {
+                    if (nvfc >= 64) break;
+                    NSData *fdata = fd[@"data"];
+                    vfc[nvfc].index = fd[@"index"] ? (int32_t)[fd[@"index"] intValue] : -1;
+                    vfc[nvfc].name = fd[@"name"] ? [fd[@"name"] UTF8String] : NULL;
+                    vfc[nvfc].data_type = fd[@"type"] ? (uint32_t)[fd[@"type"] unsignedIntValue] : 0;
+                    vfc[nvfc].size = (uint32_t)fdata.length;
+                    vfc[nvfc].data = fdata.bytes;
+                    nvfc++;
+                }
+                if (vfn[1]) {
+                    for (NSDictionary *fd in vfn[1]->fcs) {
+                        if (nffc >= 64) break;
+                        NSData *fdata = fd[@"data"];
+                        ffc[nffc].index = fd[@"index"] ? (int32_t)[fd[@"index"] intValue] : -1;
+                        ffc[nffc].name = fd[@"name"] ? [fd[@"name"] UTF8String] : NULL;
+                        ffc[nffc].data_type = fd[@"type"] ? (uint32_t)[fd[@"type"] unsignedIntValue] : 0;
+                        ffc[nffc].size = (uint32_t)fdata.length;
+                        ffc[nffc].data = fdata.bytes;
+                        nffc++;
+                    }
+                }
+                char verr[300] = "";
+                uint64_t compUs = 0;
+                rn_vk_v2_render *v2r = rn_vk_v2_render_create_ex(
+                    rn_vk_v2_shared(),
+                    vfn[0]->bitcode.bytes, vfn[0]->bitcode.length, vfn[0]->name.UTF8String, vfc, nvfc,
+                    vfn[1] ? vfn[1]->bitcode.bytes : NULL, vfn[1] ? vfn[1]->bitcode.length : 0, vfn[1] ? vfn[1]->name.UTF8String : NULL, ffc, nffc,
+                    &rdesc, bls, oglClip ? 1 : 0, &compUs, verr, sizeof(verr));
+                if (v2r) {
+                    if (getenv("RN_AIR_V2_STATS"))
+                        fprintf(stderr, "[v2] compile render %s + %s: %.2f ms (nc=%u vfc=%u ffc=%u)\n",
+                                vfn[0]->name.UTF8String, vfn[1] ? vfn[1]->name.UTF8String : "-", compUs / 1000.0, nc, nvfc, nffc);
+                    p->v2r = v2r;
+                    p->nt = nc;
+                    p->samples = rdesc.sample_count;
+                    p->openglClip = oglClip;
+                    p->dfmt = rn_depth_format_of(desc.depthAttachmentPixelFormat) ?: rn_depth_format_of(desc.stencilAttachmentPixelFormat);
+                    p->names[0] = vfn[0].name;
+                    p->names[1] = vfn[1] ? vfn[1].name : @"-";
+                    p->dev = dev;
+                    return p;
+                }
+                rn_log("metal2vulkan v2 render %s + %s failed: %s%s", vfn[0]->name.UTF8String, vfn[1] ? vfn[1]->name.UTF8String : "-", verr, getenv("RN_AIR_V2_FALLBACK") ? " (falling back to legacy)" : "");
+                if (!getenv("RN_AIR_V2_FALLBACK")) why = [NSString stringWithFormat:@"metal2vulkan v2 render: %s", verr];
+            }
+        }
+        if (!why && !p->v2r) goto rn_render_legacy_loop;
+    }
+    else
+rn_render_legacy_loop:
+    for (int s = 0; s < 2 && !why; s++) {
         if (!fn[s]) continue;                                // no fragment function with rasterization on: depth and stencil only, no colour is written (2026-12-02 log: 58 refused, SpringBoard's icon masks)
         if (![fn[s] isKindOfClass:[RedNaviMTLFunction class]] && !(fn[s] = rn_gl_function(fn[s], dev, &why))) break;
         if (fn[s]->type != (s ? MTLFunctionTypeFragment : MTLFunctionTypeVertex)) { why = @"the function has the wrong type for its stage"; break; }

@@ -34,6 +34,7 @@
     id<MTLDevice> dev_;
     RedNaviMTLBuffer *buf_;              // one 64-bit word per slot
     NSUInteger count_;
+    BOOL v2_;
 }
 @end
 
@@ -45,8 +46,13 @@
     uint64_t word = 0;                   // nil clears the slot: a call of it does nothing and returns zero
     if ([function isKindOfClass:[RedNaviMTLFunctionHandle class]]) word = ((RedNaviMTLFunctionHandle *)function)->word_;
     else if (function) rn_log("visible function table: a handle that is not from this plug-in is stored as the null function");
-    uint64_t *w = buf_.contents;
-    if (w) w[index] = word;
+    if (v2_) {
+        uint32_t *w32 = buf_.contents;
+        if (w32) w32[2 + index] = (uint32_t)word;
+    } else {
+        uint64_t *w = buf_.contents;
+        if (w) w[index] = word;
+    }
 }
 - (void)setFunctions:(const id __unsafe_unretained [])functions withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setFunction:(functions ? functions[i] : nil) atIndex:range.location + i];
@@ -84,7 +90,7 @@
         // the app can hold another object for the same function of the library: the symbol and the bitcode say it is the same
         if (cand != f && !([cand->name isEqualToString:f->name] && [cand->bitcode isEqualToData:f->bitcode])) continue;
         RedNaviMTLFunctionHandle *h = [RedNaviMTLFunctionHandle new];
-        h->dev_ = dev; h->name_ = f.name; h->type_ = f->type; h->word_ = i + 1; h->pipeline_ = self;
+        h->dev_ = dev; h->name_ = f.name; h->type_ = f->type; h->word_ = self->v2c ? (i + 2) : (i + 1); h->pipeline_ = self;
         return h;
     }
     rn_log("functionHandleWithFunction: %s is not one of the %lu functions linked into %s", f->name.UTF8String, (unsigned long)linked.count, fname.UTF8String);
@@ -95,9 +101,12 @@
     if (!n || n > (1u << 20)) return nil;
     RedNaviMTLVisibleFunctionTable *t = [RedNaviMTLVisibleFunctionTable new];
     t->dev_ = dev; t->count_ = n;
-    t->buf_ = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:MAX(n * 8, (NSUInteger)16) options:MTLResourceStorageModeShared];
+    t->v2_ = self->v2c != NULL;
+    const NSUInteger bytes = t->v2_ ? MAX((2 + n) * 4, (NSUInteger)16) : MAX(n * 8, (NSUInteger)16);
+    t->buf_ = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:bytes options:MTLResourceStorageModeShared];
     if (!t->buf_) return nil;
     memset(t->buf_.contents, 0, t->buf_.length);
+    if (t->v2_) { uint32_t *hdr = t->buf_.contents; hdr[0] = 1; hdr[1] = (uint32_t)n; }
     return t;
 }
 @end
