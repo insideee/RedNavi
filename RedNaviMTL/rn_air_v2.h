@@ -154,6 +154,10 @@ typedef struct {
     rn_air_v2_stage_out fragment;// fragment stage (for compile_render)
     uint32_t has_fragment;
     uint64_t compile_time_us;
+    uint32_t nvbindings;
+    struct { uint32_t binding, buffer_index, stride, input_rate, divisor; } vbindings[32];
+    uint32_t nvattributes;
+    struct { uint32_t location, binding, vk_format, offset; } vattributes[32];
 } rn_air_v2_pipeline_out;
 
 typedef struct {
@@ -191,6 +195,26 @@ rn_air_v2_device *rn_air_v2_device_create(
     char *err, size_t errlen);
 
 void rn_air_v2_device_destroy(rn_air_v2_device *dev);
+
+typedef struct {
+    const void            *air_bytes;
+    size_t                 air_len;
+    const char            *entry;
+    const char            *specialized_name; // optional (NULL = entry)
+    uint32_t               is_private;       // 1 = privateFunctions, 0 = functions/binaryFunctions
+    uint32_t               is_binary;        // 1 = binaryFunctions
+    const rn_air_v2_const *consts;
+    uint32_t               nconsts;
+} rn_air_v2_linked_fn;
+
+int rn_air_v2_compile_compute_linked(
+    rn_air_v2_device *dev,
+    const void *air_bytes, size_t air_len,
+    const char *entry,
+    const rn_air_v2_const *consts, uint32_t nconsts,
+    const rn_air_v2_linked_fn *linked, uint32_t nlinked,
+    rn_air_v2_pipeline_out *out,
+    char *err, size_t errlen);
 
 int rn_air_v2_compile_compute(
     rn_air_v2_device *dev,
