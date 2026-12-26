@@ -33,6 +33,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include "rn_vk.h"
+#include "rn_vk_v2.h"
 #include "rn_vt_bridge.h"
 #include "rn_air.h"
 #include "metallib.h"
@@ -151,6 +152,29 @@ static rn_vk *rn_vk_shared(void) {
         else rn_log("RADV not available: %s", err);
     });
     return vk;
+}
+
+static BOOL rn_v2_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RN_AIR_V2");
+        on = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+static rn_vk_v2 *rn_vk_v2_shared(void) {
+    static rn_vk_v2 *v2;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!rn_v2_on()) return;
+        rn_vk *vk = rn_vk_shared();
+        if (!vk) return;
+        char err[256] = "";
+        v2 = rn_vk_v2_create(vk, NULL, err, sizeof(err));
+        if (v2) rn_log("metal2vulkan 0.2.0 Set 1 engine ready (ZERO libLLVM/spirv-val)");
+        else rn_log("rn_vk_v2_create failed: %s", err);
+    });
+    return v2;
 }
 
 // YES when this process is let in and RADV opens. A process that is not let in gets no device at all: with the native path a client sees an accelerator it cannot make a command queue on (WindowServer aborts and restarts forever).
@@ -828,6 +852,7 @@ static void rn_park_touch(void) {
     void *hbase_;
     size_t hbytes_;
     size_t hpitch;
+    uint64_t v2ResId;
     size_t hoff;                                   // where the surface's rows start in hbuf (a plane need not start on a page)
     BOOL cardValid;                               // cardSeed means something: the card's image is the surface's content as of that seed
     rn_vk_image *shadow;                          // see rn_zc_gpucopy: the image over the surface's pages; img stays in VRAM and the card copies between the two around a command buffer
@@ -1322,7 +1347,17 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 - (void)waitUntilComplete { rn_tex_wait_idle(self); }
 - (uint32_t)swizzleKey { const MTLTextureSwizzleChannels c = [self swizzle]; return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {img ? rn_vk_bindless_image_slot(rn_vk_shared(), img) : 0}; return r; }
+- (uint64_t)rn_v2ResourceID {
+    if (v2ResId) return v2ResId;
+    rn_vk_v2 *v2 = rn_vk_v2_shared();
+    if (v2 && img) v2ResId = rn_vk_v2_register_image(v2, img, (uint32_t)pf);
+    return v2ResId;
+}
+- (MTLResourceID)gpuResourceID {
+    if (rn_v2_on() && img) { MTLResourceID r = {[self rn_v2ResourceID]}; return r; }
+    MTLResourceID r = {img ? rn_vk_bindless_image_slot(rn_vk_shared(), img) : 0};
+    return r;
+}
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
 - (MTLSharedTextureHandle *)newSharedTextureHandle { return rn_shared_texture_handle_of(self); }
@@ -1406,12 +1441,24 @@ static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange 
 @interface RedNaviMTLSamplerState : NSObject {
 @public
     rn_vk_sampler *s;
+    rn_vk_sampler_desc desc_;
+    uint64_t v2ResId;
     id<MTLDevice> dev;
     NSString *label_;
 }
 @end
 @implementation RedNaviMTLSamplerState
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {s ? rn_vk_bindless_sampler_slot(rn_vk_shared(), s) : 0}; return r; }
+- (uint64_t)rn_v2ResourceID {
+    if (v2ResId) return v2ResId;
+    rn_vk_v2 *v2 = rn_vk_v2_shared();
+    if (v2) v2ResId = rn_vk_v2_register_sampler(v2, &desc_);
+    return v2ResId;
+}
+- (MTLResourceID)gpuResourceID {
+    if (rn_v2_on()) { MTLResourceID r = {[self rn_v2ResourceID]}; return r; }
+    MTLResourceID r = {s ? rn_vk_bindless_sampler_slot(rn_vk_shared(), s) : 0};
+    return r;
+}
 + (void)load { class_addProtocol(self, @protocol(MTLSamplerState)); }
 - (void)dealloc { if (s) rn_vk_sampler_destroy(rn_vk_shared(), s); }
 - (id<MTLDevice>)device { return dev; }
@@ -1442,6 +1489,7 @@ static id rn_new_sampler_state(id<MTLDevice> dev, MTLSamplerDescriptor *d) {
     sd.lod_min = d.lodMinClamp; sd.lod_max = d.lodMaxClamp;
     RedNaviMTLSamplerState *st = [RedNaviMTLSamplerState new];
     st->s = rn_vk_sampler_create(vk, &sd);
+    st->desc_ = sd;
     st->dev = dev;
     if (!st->s) { rn_log("sampler state: RADV refused it"); return nil; }
     return st;
@@ -1450,6 +1498,7 @@ static id rn_new_sampler_state(id<MTLDevice> dev, MTLSamplerDescriptor *d) {
 @interface RedNaviMTLComputePipelineState : NSObject {
 @public
     rn_vk_compute *c;
+    rn_vk_v2_compute *v2c;
     unsigned nbind;                  // resources of the pipeline, in the order of its rn_vk bindings
     unsigned metalIndex[RN_VK_MAX_BINDINGS];   // the Metal index each of them takes (buffer, texture or sampler index, by kind)
     unsigned kind[RN_VK_MAX_BINDINGS];         // RN_VK_BUFFER, RN_VK_SAMPLED_IMAGE, RN_VK_STORAGE_IMAGE, RN_VK_SAMPLER or RN_VK_STATIC_SAMPLER
@@ -1470,7 +1519,7 @@ static id rn_new_sampler_state(id<MTLDevice> dev, MTLSamplerDescriptor *d) {
 @implementation RedNaviMTLComputePipelineState
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 + (void)load { class_addProtocol(self, @protocol(MTLComputePipelineState)); }
-- (void)dealloc { if (c) rn_vk_compute_destroy(rn_vk_shared(), c); }
+- (void)dealloc { if (v2c && rn_vk_v2_shared()) rn_vk_v2_compute_destroy(rn_vk_v2_shared(), v2c); if (c) rn_vk_compute_destroy(rn_vk_shared(), c); }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
@@ -1601,6 +1650,7 @@ static void rn_use_argument_buffer_textures(RNDispatch *d);
     uint8_t push[128];
     uint32_t pushLen;
     MTLSize groups, threads, tpt;     // threads: the whole grid in threads
+    uint32_t tgLen[RN_TG_SLOTS];
 }
 @end
 @implementation RNDispatch
@@ -2093,7 +2143,8 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 - (void)record:(MTLSize)groups grid:(MTLSize)threads threads:(MTLSize)tpt {
     if (!pso) { rn_log("dispatch without a pipeline state"); return; }
     RNDispatch *d = [RNDispatch new];
-    d->pso = pso->src && pso->ntg ? rn_pso_for_tg(pso, tgLen) : pso;   // the length set stays for later pipelines of the encoder, which need not use it
+    d->pso = (!pso->v2c && pso->src && pso->ntg) ? rn_pso_for_tg(pso, tgLen) : pso;
+    memcpy(d->tgLen, tgLen, sizeof(d->tgLen));   // the length set stays for later pipelines of the encoder, which need not use it
     {   // once per kernel: where its buffers live (an atomic on host memory crosses PCIe), and threadgroup lengths a pipeline without variants cannot honour
         static NSMutableSet *seen; static dispatch_once_t once; dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
         NSString *nm = pso->fname ? pso->fname : @"?";
@@ -4410,6 +4461,63 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         }
         RNDispatch *d = rec;
         RedNaviMTLComputePipelineState *p = d->pso;
+        if (p->v2c) {
+            rn_vk_v2 *v2 = rn_vk_v2_shared();
+            rn_vk_batch_sync(vk);
+            rn_use_argument_buffer_textures(d);
+            rn_vk_v2_bindings b2;
+            memset(&b2, 0, sizeof(b2));
+            NSMutableArray *temps = [NSMutableArray new];
+            RedNaviMTLTexture *overBuf[RN_MTL_SLOTS]; unsigned nOver = 0;
+            for (unsigned i = 0; i < RN_MTL_SLOTS; i++) {
+                if (i < 31) {
+                    if (d->bufs[i]) {
+                        if (d->bufs[i]->managedDev_) [RedNaviMTLBuffer rn_flushDirty:d->bufs[i]];
+                        b2.buffers[i] = d->bufs[i]->b;
+                        b2.buffer_offsets[i] = d->offs[i];
+                    } else if (d->bytesAt[i]) {
+                        RedNaviMTLBuffer *tb = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:d->bytesAt[i].length options:0];
+                        if (tb) {
+                            memcpy(rn_vk_buffer_contents(tb->b), d->bytesAt[i].bytes, d->bytesAt[i].length);
+                            [temps addObject:tb];
+                            b2.buffers[i] = tb->b;
+                            b2.buffer_offsets[i] = 0;
+                        }
+                    }
+                }
+                if (i < 32 && d->texs[i]) {
+                    RedNaviMTLTexture *rt = d->texs[i]->parent ? d->texs[i]->parent : d->texs[i];
+                    if (rt->srcBuf) { [rt rn_bufferToImage:YES]; rn_vk_batch_sync(vk); overBuf[nOver++] = rt; }
+                    else if (rt->surf) { [rt syncFromSurface]; }
+                    if (d->texs[i]->img) {
+                        rn_vk_image_ensure_uploaded(vk, d->texs[i]->img);
+                        b2.textures[i] = d->texs[i]->img;
+                        b2.texture_ids[i] = [d->texs[i] rn_v2ResourceID];
+                    }
+                }
+                if (i < 16 && d->samps[i]) {
+                    b2.sampler_ids[i] = [d->samps[i] rn_v2ResourceID];
+                }
+            }
+            const uint32_t groups[3] = {(uint32_t)d->groups.width, (uint32_t)d->groups.height, (uint32_t)d->groups.depth};
+            const uint32_t local[3] = {(uint32_t)d->tpt.width, (uint32_t)d->tpt.height, (uint32_t)d->tpt.depth};
+            const uint32_t grid[3] = {(uint32_t)d->threads.width, (uint32_t)d->threads.height, (uint32_t)d->threads.depth};
+            const int isGroups = (grid[0] == 0 && grid[1] == 0 && grid[2] == 0);
+            char verr[256] = "";
+            int vrc = rn_vk_v2_compute_dispatch(v2, p->v2c, &b2, isGroups ? groups : grid, local, isGroups, d->tgLen, RN_TG_SLOTS, verr, sizeof(verr));
+            if (!vrc) {
+                for (unsigned i = 0; i < RN_MTL_SLOTS && i < 32; i++) {
+                    if (d->texs[i] && d->texs[i]->img && (d->texs[i]->usage_ & MTLTextureUsageShaderWrite))
+                        rn_vk_image_mark_gpu_dirty(d->texs[i]->img);
+                }
+                for (unsigned j = 0; j < nOver; j++) [overBuf[j] rn_imageToBuffer:YES];
+                if (nOver) rn_vk_batch_sync(vk);
+            } else {
+                [self fail:[NSString stringWithFormat:@"v2 dispatch %@ failed (%d): %s", p->fname, vrc, verr]];
+                break;
+            }
+            continue;
+        }
         rn_vk_arg av[RN_VK_MAX_BINDINGS];
         memset(av, 0, sizeof(av));
         NSMutableArray *temps = [NSMutableArray new];       // buffers made from setBytes data, alive until the dispatch is done
@@ -4717,8 +4825,8 @@ static NSArray<NSDictionary *> *rn_capture_constants(MTLFunctionConstantValues *
         const void *p = ((const void *(*)(id, SEL))objc_msgSend)(v, @selector(data));
         if (!n || !p) { *why = [NSString stringWithFormat:@"function constant with data type %lu is not supported", (unsigned long)t]; return nil; }
         NSData *d = [NSData dataWithBytes:p length:n];
-        if (k) [out addObject:@{@"name": ((NSString *(*)(id, SEL))objc_msgSend)(v, @selector(name)), @"data": d}];
-        else [out addObject:@{@"index": @(((NSUInteger (*)(id, SEL))objc_msgSend)(v, @selector(index))), @"data": d}];
+        if (k) [out addObject:@{@"name": ((NSString *(*)(id, SEL))objc_msgSend)(v, @selector(name)), @"data": d, @"type": @(t)}];
+        else [out addObject:@{@"index": @(((NSUInteger (*)(id, SEL))objc_msgSend)(v, @selector(index))), @"data": d, @"type": @(t)}];
     }
     return out;
 }
@@ -5417,6 +5525,50 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
             dispatch_semaphore_signal(waitSem);
         }
     }
+    const uint8_t *bcBytes = f->bitcode.bytes;
+    const BOOL isBinaryAir = (f->bitcode.length >= 4 && bcBytes[0] != ';');
+    rn_vk_v2 *v2 = (rn_v2_on() && isBinaryAir) ? rn_vk_v2_shared() : NULL;
+    if (v2) {
+        rn_air_v2_const v2fc[64];
+        memset(v2fc, 0, sizeof(v2fc));
+        unsigned nv2fc = 0;
+        for (NSDictionary *fd in f->fcs) {
+            if (nv2fc >= 64) break;
+            NSData *fdata = fd[@"data"];
+            v2fc[nv2fc].index = fd[@"index"] ? (int32_t)[fd[@"index"] intValue] : -1;
+            v2fc[nv2fc].name = fd[@"name"] ? [fd[@"name"] UTF8String] : NULL;
+            v2fc[nv2fc].data_type = fd[@"type"] ? (uint32_t)[fd[@"type"] unsignedIntValue] : 0;
+            v2fc[nv2fc].size = (uint32_t)fdata.length;
+            v2fc[nv2fc].data = fdata.bytes;
+            nv2fc++;
+        }
+        uint64_t compUs = 0;
+        rn_vk_v2_compute *v2c = rn_vk_v2_compute_create(v2, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String, v2fc, nv2fc, &compUs, err, sizeof(err));
+        if (v2c) {
+            if (getenv("RN_AIR_V2_STATS"))
+                fprintf(stderr, "[v2] compile compute %s: %.2f ms (fc=%u)\n", f->name.UTF8String, compUs / 1000.0, nv2fc);
+            RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
+            p->v2c = v2c; p->dev = dev; p->fname = f->name; p->spec = YES; p->dyn = YES;
+            if (key) {
+                NSMutableDictionary *pc = rn_pso_cache();
+                NSMutableDictionary *inf = rn_pso_inflight();
+                id ret = p;
+                @synchronized (pc) {
+                    if (pc[key] && ![pc[key] isKindOfClass:[NSString class]]) ret = pc[key];
+                    else if (pc.count < 4096) pc[key] = p;
+                    if (inflightSem) [inf removeObjectForKey:key];
+                }
+                if (inflightSem) dispatch_semaphore_signal(inflightSem);
+                return ret;
+            }
+            return p;
+        }
+        rn_log("metal2vulkan v2 compute %s failed: %s%s", f->name.UTF8String, err, getenv("RN_AIR_V2_FALLBACK") ? " (falling back to legacy)" : "");
+        if (!getenv("RN_AIR_V2_FALLBACK")) {
+            why = [NSString stringWithFormat:@"metal2vulkan v2: %s", err];
+            goto rn_pso_build_done;
+        }
+    }
     if (rn_air_translate_stage_tg(NULL, RN_AIR_KERNEL, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String, fcc, nfc, tgs, ntgs, &info, &spv, &spvBytes, err, sizeof(err))) {
             why = [NSString stringWithUTF8String:err];
         } else {
@@ -5476,6 +5628,7 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
             }
         }
     }
+rn_pso_build_done:
     if (key) {
         NSMutableDictionary *pc = rn_pso_cache();
         NSMutableDictionary *inf = rn_pso_inflight();

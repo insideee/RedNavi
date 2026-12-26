@@ -81,12 +81,12 @@ static const char rn_argres_key;    // associated to an argument buffer: its tex
 }
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index {
     uint8_t *p = [self slotOf:[self fieldWithId:index] element:0];
-    if (p) { uint64_t h = [texture isKindOfClass:[RedNaviMTLTexture class]] && ((RedNaviMTLTexture *)texture)->img ? rn_vk_bindless_image_slot(rn_vk_shared(), ((RedNaviMTLTexture *)texture)->img) : 0; memcpy(p, &h, 8); }
+    if (p) { uint64_t h = [texture isKindOfClass:[RedNaviMTLTexture class]] && ((RedNaviMTLTexture *)texture)->img ? [(RedNaviMTLTexture *)texture gpuResourceID]._impl : 0; memcpy(p, &h, 8); }
     @synchronized (buf_) { if (texture) [self resources][@(index)] = texture; else [[self resources] removeObjectForKey:@(index)]; }
 }
 - (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index {
     uint8_t *p = [self slotOf:[self fieldWithId:index] element:0];
-    if (p) { uint64_t h = [sampler isKindOfClass:[RedNaviMTLSamplerState class]] ? rn_vk_bindless_sampler_slot(rn_vk_shared(), ((RedNaviMTLSamplerState *)sampler)->s) : 0; memcpy(p, &h, 8); }
+    if (p) { uint64_t h = [sampler isKindOfClass:[RedNaviMTLSamplerState class]] ? [(RedNaviMTLSamplerState *)sampler gpuResourceID]._impl : 0; memcpy(p, &h, 8); }
     @synchronized (buf_) { if (sampler) [self resources][@(index)] = sampler; else [[self resources] removeObjectForKey:@(index)]; }
 }
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)index { (void)index; rn_log("argument encoder: nested argument buffers are not supported yet"); return nil; }
@@ -133,6 +133,6 @@ static void rn_use_argument_buffer_textures(RNDispatch *d) {
         if (!b) continue;
         NSDictionary *mine = nil;
         @synchronized (b) { mine = [[objc_getAssociatedObject(b, &rn_argres_key) objectForKey:@(d->offs[j])] copy]; }
-        for (id r in mine.allValues) if ([r isKindOfClass:[RedNaviMTLTexture class]] && ((RedNaviMTLTexture *)r)->img) rn_vk_bindless_use_image(((RedNaviMTLTexture *)r)->img);
+        for (id r in mine.allValues) if ([r isKindOfClass:[RedNaviMTLTexture class]] && ((RedNaviMTLTexture *)r)->img) { if (rn_v2_on()) rn_vk_image_ensure_uploaded(rn_vk_shared(), ((RedNaviMTLTexture *)r)->img); else rn_vk_bindless_use_image(((RedNaviMTLTexture *)r)->img); }
     }
 }
