@@ -69,6 +69,7 @@ Runtime companion: `rn-air2spirv-rt` (`9bf1673`, `Sampled16` untimed CBs by defa
 | Legacy `exp/vcn-vram-zerocopy` (`v12_default`) | `74,063` | `157.1 s` | `83 C` / - / `2,763 RPM` | `https://browser.geekbench.com/v7/gpu/548167` |
 | `rt.bundle` (`RN_RT_USE=1`, prior `rn-m2rt`) | `78,416` | `157.1 s` | `82 C` / `66 C` / `2,385 RPM` | `https://browser.geekbench.com/v7/gpu/548329` |
 | **`rt.bundle` + `Sampled16` untimed (default `rednavi-rt-apps`, quiet desktop)** | **`82,996`** | **`150.9 s`** | **`79 C` / `60 C` / `2,074 RPM`** | `https://browser.geekbench.com/v7/gpu/548370` |
+| `rt.bundle` + `Sampled16` + `#79`/`#86` (3rd public run, default `rednavi-rt-apps`) | `81,712` | `151.4 s` | `78 C` / `62 C` / `2,215 RPM` | `https://browser.geekbench.com/v7/gpu/548446` |
 
 - All 11/11 workloads passed (`rc=0`) with **0 new crash reports** in `/Library/Logs/DiagnosticReports/`.
 - Clean desktop `rt.bundle` run (`82,996`) improves **`+8,933` pts (`+12.1%`)** over `v12_default` (`74,063`) while cutting hotspot temp by 4 C (`83 C -> 79 C`), average board power to **`55.2 W`** (max `164 W`), and max fan speed by `689 RPM` (`2,763 -> 2,074 RPM`).
@@ -78,3 +79,22 @@ Runtime companion: `rn-air2spirv-rt` (`9bf1673`, `Sampled16` untimed CBs by defa
 
 - `rn-air2spirv-rt`: `9bf1673` (clean)
 - `metal2vulkan-1c0a4de8`: `727e46629` (clean)
+
+## 7. Follow-up API & Live App Verification (`#74`, `#79`, `#86`, `#87`)
+
+- **Device Info (`#79`, `81ff14e`) & Trivial SPI Selectors (`#86`, `21a78c9`)**:
+  - Added `-gpuCoreCount` (`32` on RX 7600 / Navi 33) and `-singleFPConfig` (`0x3Full`).
+  - Added `-protectionOptions`, atomic GPU/background queue priority getters/setters, `-globalTraceObjectID` (device, queue, command encoder, command buffer), `-isDrawable`/`-length` on textures, `-externFunctionNames` on libraries, and `-bitCodeFileSize`/`-bitCodeOffset`/`-libraryData` on functions.
+  - Verified on installed `mtl-both` bundle: `_windowserver` (UID 88) `srgb_uid88_test` **`6/6 PASS`** (`UID88_RC=0`), `sel_79_86_test` **`TOTAL FAILS=0`** (`gpuCoreCount=32`, `singleFPConfig=0x3f`, non-zero trace IDs across device/queue/CB/compute/blit/render encoders, priorities `2->4->1` and `2->3`, protection `0`, texture `isDrawable=0`/`length=4096`, library/function metadata).
+- **Upstream `#74` Suite & Preview Verification**:
+  - `rt_compute_test`: `all passed` (`24.7 us`/CB).
+  - `rt_render_test`: `all passed` (`15/15`, `0.056 ms`/pass).
+  - `rt_texture_test`: `all passed` (`11/11`).
+  - `gl_probe`: `0 failed`.
+  - `Preview`: verified on `rt.bundle` with Seatbelt container cache.
+- **QuickTime Player VCN Hardware Decode (`#87`)**:
+  - 1080p HEVC playback verified with `libavcodec.62` and `libavutil.60` actively loaded in `QuickTime Player` + `VTDecoderXPCService` on `rt.bundle`.
+- **3rd Public Geekbench 7 Metal Run (`#74` 3/3 complete)**:
+  - Score: **`81,712`** (`11/11 PASS`, `151.4 s`, `AMD Radeon RX 7600 (RADV NAVI33)`), URL: `https://browser.geekbench.com/v7/gpu/548446` (claim `260502`).
+  - New crash reports in `/Library/Logs/DiagnosticReports/` and `~/Library/Logs/DiagnosticReports/`: **`0`**.
+  - SMU13 (75 samples @ 2 s): bands `burst=31`, `desktop=35`, `idle=8`, `medium=1`; `gfxclk=1901.6/2963 MHz`, `board_power_w=62.6/160 W`, `temp_hotspot_c=58.3/78 C`, `temp_edge_c=53.3/62 C`, `fan_rpm=1729.5/2215 RPM`, `uclk_activity_pct=4.5/67%`, `completed_jobs_pct=17.1/100%`.
