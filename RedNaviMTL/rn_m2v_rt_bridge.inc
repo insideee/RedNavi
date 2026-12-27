@@ -2675,7 +2675,7 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                     if (nNoCopy < RN_RT_SCAN_CAP) s_noCopy[nNoCopy++] = dw->indexBuf;
                 }
                 for (int st = 0; st < 2; st++) {
-                    uint32_t bm = dw->bufMask[st];
+                    uint32_t bm = dw->bufMask[st] & ~dw->bytesMask[st];
                     while (bm) {
                         const unsigned i = (unsigned)__builtin_ctz(bm);
                         bm &= bm - 1u;

@@ -2002,6 +2002,11 @@ static inline RNDispatch *rn_disp_acquire(void) {
     }
     os_unfair_lock_unlock(&g_rn_disp_pool_mu);
     if (!d) return [RNDispatch new];
+    for (uint32_t m = d->bufMask; m; m &= m - 1u) d->bufs[__builtin_ctz(m)] = nil;
+    for (uint32_t m = d->bytesMask; m; m &= m - 1u) { const unsigned i = (unsigned)__builtin_ctz(m); d->bytesAt[i] = nil; d->bytesLen[i] = 0; }
+    for (uint32_t m = d->texMask; m; m &= m - 1u) d->texs[__builtin_ctz(m)] = nil;
+    for (uint32_t m = d->sampMask; m; m &= m - 1u) d->samps[__builtin_ctz(m)] = nil;
+    for (uint32_t m = d->vftMask; m; m &= m - 1u) d->vfts[__builtin_ctz(m)] = nil;
     d->pso = nil;
     d->bufMask = d->bytesMask = d->texMask = d->sampMask = d->vftMask = 0;
     d->tgMask = 0;
@@ -2277,6 +2282,14 @@ static inline RNDraw *rn_draw_acquire(void) {
     d->indexBuf = nil;
     d->indirectBuf = nil;
     d->indirectOffset = 0;
+    for (int s = 0; s < 2; s++) {
+        for (uint32_t m = d->bufMask[s] | d->bytesMask[s]; m; m &= m - 1u) {
+            const unsigned i = (unsigned)__builtin_ctz(m);
+            d->bufs[s][i] = nil; d->bytesAt[s][i] = nil; d->bytesLen[s][i] = 0;
+        }
+        for (uint32_t m = d->texMask[s]; m; m &= m - 1u) d->texs[s][__builtin_ctz(m)] = nil;
+        for (uint32_t m = d->sampMask[s]; m; m &= m - 1u) d->samps[s][__builtin_ctz(m)] = nil;
+    }
     d->bufMask[0] = d->bufMask[1] = 0;
     d->texMask[0] = d->texMask[1] = 0;
     d->sampMask[0] = d->sampMask[1] = 0;
@@ -3551,12 +3564,16 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
             const uint32_t bit = 1u << i;
             bm &= bm - 1u;
             if (ym & bit) {
+                d->bufs[s][i] = nil;
+                d->bytesAt[s][i] = nil;
                 d->bytesOff[s][i] = curBytesOff[s][i];
                 d->bytesLen[s][i] = curBytesLen[s][i];
             } else if (bufs[s][i]) {
                 d->bufs[s][i] = bufs[s][i];
                 d->offs[s][i] = offs[s][i];
+                d->bytesAt[s][i] = nil;
             } else {
+                d->bufs[s][i] = nil;
                 d->bytesAt[s][i] = bytesAt[s][i];
             }
         }
