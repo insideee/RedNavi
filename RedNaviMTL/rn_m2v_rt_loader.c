@@ -235,8 +235,14 @@ int rn_m2v_rt_init(const rn_m2v_rt_api **out_api, rn_m2v_rt_device **out_dev,
             setenv("RN_M2V_VK_ICD", icdlib, 0);
         }
         setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
-        if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) {
-            setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+        if (!getenv("RADV_DEBUG")) {
+            const char *pn = getprogname();
+            const int is_comp = (pn && (strcmp(pn, "WindowServer") == 0 || strcmp(pn, "loginwindow") == 0));
+            const int force_dcc = (access("/Users/Shared/rednavi-dcc", F_OK) == 0);
+            const int force_nodcc = (access("/Users/Shared/rednavi-nodcc", F_OK) == 0);
+            if ((is_comp && !force_dcc) || force_nodcc) {
+                setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+            }
         }
 
         char vklib[1200];

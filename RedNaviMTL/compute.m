@@ -8305,9 +8305,9 @@ void rn_compute_install(Class k, Class sup) {
                 class_addMethod(k, starget, imp_implementationWithBlock(^id(id self) { return rn_gate() ? arch : ot(self, starget); }), method_getTypeEncoding(mt));
             }
         }
-        static const struct { const char *name; BOOL value; } caps[] = {
-            {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO}, {"supportsNativeHardwareFP16", NO},
-            {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", NO}, {"supportsSIMDReduction", NO}, {"supportsSIMDShuffleAndFill", NO}, {"supportsTileShaders", NO},
+        static const struct { const char *name; BOOL value; BOOL rtOnly; } caps[] = {
+            {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO}, {"supportsNativeHardwareFP16", YES, YES},
+            {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", YES, YES}, {"supportsSIMDReduction", YES, YES}, {"supportsSIMDShuffleAndFill", YES, YES}, {"supportsSIMDShufflesAndBroadcast", YES, YES}, {"supportsQuadGroup", YES, YES}, {"supportsQuadReduction", YES, YES}, {"supportsQuadShufflesAndBroadcast", YES, YES}, {"supportsResourceHeaps", YES, YES}, {"supportsPlacementHeaps", YES, YES}, {"supportsReadWriteBufferArguments", YES, YES}, {"supportsReadWriteTextureArguments", YES, YES}, {"supportsReadWriteTextureArgumentsTier2", YES, YES}, {"supportsIndirectDrawAndDispatch", YES, YES}, {"supportsNonZeroTextureWriteLOD", YES, YES}, {"supportsRenderMemoryBarrier", YES, YES}, {"supportsComputeMemoryBarrier", YES, YES}, {"supportsTileShaders", NO},
             {"supportsUnalignedVertexFetch", YES},   /* Vulkan has no stride or offset alignment rule of 4 bytes for vertex buffers (RADV fetches 1-byte strides); with NO the OpenGL renderer repacks the attributes per vertex and splits instanced draws into one draw per instance with instance_id 0 (Kitty's cells, 2026-11-21) */
             {"isFramebufferReadSupported", YES}, {"supportsProgrammableBlending", YES}, {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
             // what a real device answers and RADV on Navi 32 can do too (tools/mtl_limits.m lists them): QuartzCore chooses data formats and shader variants from these
@@ -8342,15 +8342,17 @@ void rn_compute_install(Class k, Class sup) {
             SEL sc = sel_registerName(caps[i].name);
             Method mc = class_getInstanceMethod(sup, sc);
             imp_bool oc = mc ? (imp_bool)method_getImplementation(mc) : NULL;
-            const BOOL v = caps[i].value;
+            const BOOL baseV = caps[i].value;
+            const BOOL rtOnly = caps[i].rtOnly;
             const char *nm = caps[i].name;
             const unsigned capIdx = i;
             class_addMethod(k, sc, imp_implementationWithBlock(^BOOL(id self) {
                 if (!rn_gate()) return oc ? oc(self, sc) : NO;
-                static _Atomic uint64_t capSeenMask;
-                if (capIdx < 64u) {
-                    const uint64_t bit = 1ull << capIdx;
-                    if (!(atomic_fetch_or(&capSeenMask, bit) & bit)) rn_log("%s -> %d", nm, v);
+                const BOOL v = rtOnly ? (rn_m2v_rt_enabled() ? baseV : NO) : baseV;
+                static _Atomic uint64_t capSeenMask[2];
+                if (capIdx < 128u) {
+                    const uint64_t bit = 1ull << (capIdx & 63u);
+                    if (!(atomic_fetch_or(&capSeenMask[capIdx >> 6], bit) & bit)) rn_log("%s -> %d", nm, v);
                 }
                 return v;
             }), mc ? method_getTypeEncoding(mc) : "B16@0:8");
