@@ -263,6 +263,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
     rn_vk_buffer *shbuf_;                            // shadow_ is the mapping of this host buffer (counted in rn_buf_budget_take): the card copies to and from it directly; else shadow_ is anonymous memory
     // managedDev_: whether the card may have written the buffer since its last readback (a command buffer named it, or its address went into an argument buffer), and whether it was read back once
     _Atomic BOOL cardTouched_; BOOL addrTaken_, syncedOnce_;
+    _Atomic uint32_t rtQueuedUses;
     uint64_t shHash_; BOOL shHashed_, declared_, msdSaid_;            // RN_MSD_CHECK: hash of the CPU's copy when it last matched the card's, and whether didModifyRange came since
     NSRange *dirty_; unsigned ndirty_, cdirty_;      // managedDev_: the ranges didModifyRange announced and the card has not got yet (under g_dirty_mu; a buffer with some is in g_dirty)
 }
@@ -574,13 +575,17 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
 static pthread_mutex_t g_dirty_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray *g_dirty;                      // buffers with noted ranges, held until the copy is recorded
 static _Atomic unsigned g_ndirty;
+static _Atomic uint32_t g_rt_buf_overflow_queued;
 - (void)didModifyRange:(NSRange)range {
     declared_ = YES;
     if (rtBuf && rn_m2v_rt_get_api()) {
         if (range.location < len && range.length) {
             const NSUInteger n = MIN(range.length, len - range.location);
             char err[256] = "";
-            rn_rt_flush_commit_queue();
+            if (atomic_load_explicit(&self->rtQueuedUses, memory_order_acquire) > 0 ||
+                atomic_load_explicit(&g_rt_buf_overflow_queued, memory_order_acquire) > 0) {
+                rn_rt_flush_commit_queue();
+            }
             rn_m2v_rt_get_api()->buffer_did_modify_range(rtBuf, (uint64_t)range.location, (uint64_t)n, err, sizeof(err));
         }
         return;
@@ -1806,6 +1811,10 @@ static id rn_new_sampler_state(id<MTLDevice> dev, MTLSamplerDescriptor *d) {
 @public
     rn_vk_compute *c;
     rn_m2v_rt_compute_pso *rtPso;
+    NSUInteger rtMaxThreads;
+    NSUInteger rtExecWidth;
+    NSUInteger rtStaticTG;
+    BOOL rtUsesSimd;
     NSArray *rtCallable;
     unsigned nbind;                  // resources of the pipeline, in the order of its rn_vk bindings
     unsigned metalIndex[RN_VK_MAX_BINDINGS];   // the Metal index each of them takes (buffer, texture or sampler index, by kind)
@@ -1831,9 +1840,14 @@ static id rn_new_sampler_state(id<MTLDevice> dev, MTLSamplerDescriptor *d) {
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
-- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
-- (NSUInteger)threadExecutionWidth { return 32; }
-- (NSUInteger)staticThreadgroupMemoryLength { return 0; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return rtMaxThreads ? rtMaxThreads : 1024; }
+- (NSUInteger)threadExecutionWidth {
+    static int tew64 = -1;
+    if (tew64 < 0) { const char *e = getenv("RN_M2V_TEW64"); tew64 = (e && e[0] == '1') ? 1 : 0; }
+    if (tew64 && !rtUsesSimd) return 64;
+    return rtExecWidth ? rtExecWidth : 32;
+}
+- (NSUInteger)staticThreadgroupMemoryLength { return rtStaticTG; }
 - (BOOL)supportsIndirectCommandBuffers { return NO; }
 @end
 
@@ -1966,6 +1980,8 @@ static void rn_use_argument_buffer_textures(RNDispatch *d);
     uint32_t pushLen;
     MTLSize groups, threads, tpt;     // threads: the whole grid in threads
     BOOL useThreads;
+    uint8_t concurrent;
+    uint32_t encId;
 }
 @end
 @implementation RNDispatch
@@ -1989,6 +2005,8 @@ static inline RNDispatch *rn_disp_acquire(void) {
     d->pso = nil;
     d->bufMask = d->bytesMask = d->texMask = d->sampMask = d->vftMask = 0;
     d->tgMask = 0;
+    d->concurrent = 0;
+    d->encId = 0;
     d->pushLen = 0;
     d->useThreads = NO;
     return d;
@@ -2434,8 +2452,11 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     uint32_t pushLen;
     NSString *label_;
     BOOL ended;
+    BOOL rtConcurrent;
+    uint32_t encId;
 }
 - (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c;
+- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c concurrent:(BOOL)conc;
 @end
 
 
@@ -2617,6 +2638,8 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     int  encKind;   // 0=compute, 1=blit, 2=render
     RedNaviMTLFence *fence;
     uint32_t stages;
+    uint8_t concurrent;
+    uint32_t encId;
 }
 @end
 @implementation RNFenceOp
@@ -2625,6 +2648,8 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 @interface RNBarrierOp : NSObject {
 @public
     uint32_t scope;
+    uint8_t concurrent;
+    uint32_t encId;
 }
 @end
 @implementation RNBarrierOp
@@ -2652,6 +2677,7 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     uint64_t rtScanGen;                         // per-(head, scanId) generation at commitAsync for split-frame coalescing
     uint32_t rtScanGenId;
     uint32_t rtScanGenHead;
+    uint32_t rtEncNextId;
     BOOL rtAsync;                               // YES when rn_rt_async_tail owns records/keepAlive cleanup
     BOOL rtPipeEvaluated;
     BOOL rtAsyncPipeOnly;                       // Async commit without skipping waitUntilCompleted
@@ -2677,7 +2703,15 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
 
 @implementation RedNaviMTLComputeCommandEncoder
 + (void)load { class_addProtocol(self, @protocol(MTLComputeCommandEncoder)); class_addProtocol(self, @protocol(MTLCommandEncoder)); }
-- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c { if ((self = [super init])) cb = c; return self; }
+- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c { return [self initWithCommandBuffer:c concurrent:NO]; }
+- (instancetype)initWithCommandBuffer:(RedNaviMTLCommandBuffer *)c concurrent:(BOOL)conc {
+    if ((self = [super init])) {
+        cb = c;
+        rtConcurrent = conc;
+        encId = ++c->rtEncNextId;
+    }
+    return self;
+}
 - (id<MTLDevice>)device { return cb->dev; }
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
@@ -2815,6 +2849,8 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     d->groups = groups;
     d->threads = threads;
     d->tpt = tpt;
+    d->concurrent = rtConcurrent ? 1u : 0u;
+    d->encId = encId;
     [cb->records addObject:d];
 }
 - (void)dispatchThreadgroups:(MTLSize)tg threadsPerThreadgroup:(MTLSize)tpt {
@@ -2830,6 +2866,8 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     if (!rn_m2v_rt_enabled() || ended) return;
     RNBarrierOp *op = [RNBarrierOp new];
     op->scope = (uint32_t)scope;
+    op->concurrent = rtConcurrent ? 1u : 0u;
+    op->encId = encId;
     [cb->records addObject:op];
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count {
@@ -2837,18 +2875,22 @@ static BOOL rn_cb_bump_bytes(RedNaviMTLCommandBuffer *cb, const void *bytes, siz
     if (!rn_m2v_rt_enabled() || ended) return;
     RNBarrierOp *op = [RNBarrierOp new];
     op->scope = 0;
+    op->concurrent = rtConcurrent ? 1u : 0u;
+    op->encId = encId;
     [cb->records addObject:op];
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (!rn_m2v_rt_enabled() || ended || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
     RNFenceOp *op = [RNFenceOp new];
     op->isWait = NO; op->encKind = 0; op->fence = (RedNaviMTLFence *)fence; op->stages = 0;
+    op->concurrent = rtConcurrent ? 1u : 0u; op->encId = encId;
     [cb->records addObject:op];
 }
 - (void)waitForFence:(id<MTLFence>)fence {
     if (!rn_m2v_rt_enabled() || ended || ![fence isKindOfClass:[RedNaviMTLFence class]]) return;
     RNFenceOp *op = [RNFenceOp new];
     op->isWait = YES; op->encKind = 0; op->fence = (RedNaviMTLFence *)fence; op->stages = 0;
+    op->concurrent = rtConcurrent ? 1u : 0u; op->encId = encId;
     [cb->records addObject:op];
 }
 - (void)insertDebugSignpost:(NSString *)string {}
@@ -5036,7 +5078,9 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 - (void)pushDebugGroup:(NSString *)string {}
 - (void)popDebugGroup {}
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder { return (id)[[RedNaviMTLComputeCommandEncoder alloc] initWithCommandBuffer:self]; }
-- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t { return [self computeCommandEncoder]; }
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
+    return (id)[[RedNaviMTLComputeCommandEncoder alloc] initWithCommandBuffer:self concurrent:(rn_m2v_rt_enabled() && t == MTLDispatchTypeConcurrent)];
+}
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder { return (id)[[RedNaviMTLBlitCommandEncoder alloc] initWithCommandBuffer:self]; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
@@ -5501,10 +5545,26 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         run();
         return;
     }
-    // RN_INLINE_COMMIT: with nothing queued, the body runs on the committing thread (the hop to the queue's thread cost about 0.15 ms per command buffer, more than the card's work in
-    // Geekbench's image workloads). Not in WindowServer. The commit then returns when the card is done.
-    static _Atomic int pending; static int inl = -1, linger = -1; if (inl < 0) inl = getenv("RN_INLINE_COMMIT") != NULL && !rn_is_ws();
-    if (inl) {
+    // P0 #1: Strict-FIFO inline commit fast-path for non-WindowServer m2v-rt CBs.
+    // Runs on the committing thread when no CB is queued or executing, eliminating the
+    // App -> dispatch_async(rednavi.commit) -> semaphore_signal -> App GCD hop.
+    static pthread_mutex_t g_rt_fifo_mu = PTHREAD_MUTEX_INITIALIZER;
+    static _Atomic int pending; static int inl = -1, rtInl = -1, linger = -1;
+    if (inl < 0) inl = getenv("RN_INLINE_COMMIT") != NULL && !rn_is_ws();
+    if (rtInl < 0) rtInl = (rn_m2v_rt_enabled() && !rn_is_ws() && getenv("RN_NO_INLINE_COMMIT") == NULL) ? 1 : 0;
+    if (rtInl && !wait && !presents.count && !rtPresSid && records.count > 0) {
+        if (atomic_load_explicit(&g_rt_commit_queued, memory_order_acquire) == 0 &&
+            pthread_mutex_trylock(&g_rt_fifo_mu) == 0) {
+            if (atomic_load_explicit(&g_rt_commit_queued, memory_order_acquire) == 0) {
+                st = MTLCommandBufferStatusCommitted;
+                run();
+                pthread_mutex_unlock(&g_rt_fifo_mu);
+                return;
+            }
+            pthread_mutex_unlock(&g_rt_fifo_mu);
+        }
+    }
+    if (!rtInl && inl) {
         int z = 0;
         if (atomic_compare_exchange_strong(&pending, &z, 1)) { st = MTLCommandBufferStatusCommitted; run(); atomic_fetch_sub(&pending, 1); return; }
     }
@@ -5567,9 +5627,67 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     }
     st = MTLCommandBufferStatusCommitted;       // visible at once; the body sets the final state
     {
+        // Track unique RedNaviMTLBuffer objects referenced by this queued CB so
+        // didModifyRange: only flushes rednavi.commit when that buffer is actually in flight.
+        NSMutableArray<RedNaviMTLBuffer *> *qBufs = nil;
+        BOOL qBufOvf = NO;
+        if (rn_m2v_rt_enabled() && !rn_is_ws()) {
+            Class clsBuf = [RedNaviMTLBuffer class];
+            Class clsBlit = [RNBlit class];
+            __unsafe_unretained RedNaviMTLBuffer *buniq[128];
+            uintptr_t bht[256];
+            memset(bht, 0, sizeof(bht));
+            unsigned nb = 0;
+            for (id obj in keepAlive) {
+                if (object_getClass(obj) != clsBuf) continue;
+                const uintptr_t key = (uintptr_t)(__bridge void *)obj;
+                unsigned slot = (unsigned)(((key >> 4) ^ (key >> 12)) & 255u);
+                BOOL dup = NO;
+                while (bht[slot] != 0) { if (bht[slot] == key) { dup = YES; break; } slot = (slot + 1u) & 255u; }
+                if (!dup) {
+                    if (nb < 128u) { bht[slot] = key; buniq[nb++] = (RedNaviMTLBuffer *)obj; }
+                    else { qBufOvf = YES; break; }
+                }
+            }
+            if (!qBufOvf) {
+                for (id rec in records) {
+                    if (object_getClass(rec) != clsBlit) continue;
+                    RNBlit *bl = (RNBlit *)rec;
+                    RedNaviMTLBuffer *bb[2] = { bl->sb, bl->db };
+                    for (int bi = 0; bi < 2; bi++) {
+                        if (!bb[bi]) continue;
+                        const uintptr_t key = (uintptr_t)(__bridge void *)bb[bi];
+                        unsigned slot = (unsigned)(((key >> 4) ^ (key >> 12)) & 255u);
+                        BOOL dup = NO;
+                        while (bht[slot] != 0) { if (bht[slot] == key) { dup = YES; break; } slot = (slot + 1u) & 255u; }
+                        if (!dup) {
+                            if (nb < 128u) { bht[slot] = key; buniq[nb++] = bb[bi]; }
+                            else { qBufOvf = YES; break; }
+                        }
+                    }
+                    if (qBufOvf) break;
+                }
+            }
+            if (qBufOvf) {
+                atomic_fetch_add_explicit(&g_rt_buf_overflow_queued, 1u, memory_order_release);
+            } else if (nb > 0) {
+                for (unsigned i = 0; i < nb; i++) atomic_fetch_add_explicit(&buniq[i]->rtQueuedUses, 1u, memory_order_release);
+                qBufs = [NSMutableArray arrayWithObjects:buniq count:nb];
+            }
+        }
         void (^r1)(void) = run;
         atomic_fetch_add_explicit(&g_rt_commit_queued, 1, memory_order_release);
-        run = ^{ r1(); atomic_fetch_sub_explicit(&g_rt_commit_queued, 1, memory_order_release); };
+        run = ^{
+            if (rtInl) pthread_mutex_lock(&g_rt_fifo_mu);
+            r1();
+            if (rtInl) pthread_mutex_unlock(&g_rt_fifo_mu);
+            if (qBufOvf) {
+                atomic_fetch_sub_explicit(&g_rt_buf_overflow_queued, 1u, memory_order_release);
+            } else if (qBufs) {
+                for (RedNaviMTLBuffer *bf in qBufs) atomic_fetch_sub_explicit(&bf->rtQueuedUses, 1u, memory_order_release);
+            }
+            atomic_fetch_sub_explicit(&g_rt_commit_queued, 1, memory_order_release);
+        };
     }
     if (rtPresSid) {
         os_unfair_lock_lock(&g_rt_submit_mu);
@@ -8307,7 +8425,7 @@ void rn_compute_install(Class k, Class sup) {
         }
         static const struct { const char *name; BOOL value; BOOL rtOnly; } caps[] = {
             {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO}, {"supportsNativeHardwareFP16", YES, YES},
-            {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", YES, YES}, {"supportsSIMDReduction", YES, YES}, {"supportsSIMDShuffleAndFill", YES, YES}, {"supportsSIMDShufflesAndBroadcast", YES, YES}, {"supportsQuadGroup", YES, YES}, {"supportsQuadReduction", YES, YES}, {"supportsQuadShufflesAndBroadcast", YES, YES}, {"supportsResourceHeaps", YES, YES}, {"supportsPlacementHeaps", YES, YES}, {"supportsReadWriteBufferArguments", YES, YES}, {"supportsReadWriteTextureArguments", YES, YES}, {"supportsReadWriteTextureArgumentsTier2", YES, YES}, {"supportsIndirectDrawAndDispatch", YES, YES}, {"supportsNonZeroTextureWriteLOD", YES, YES}, {"supportsRenderMemoryBarrier", YES, YES}, {"supportsComputeMemoryBarrier", YES, YES}, {"supportsTileShaders", NO},
+            {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", YES, YES}, {"supportsSIMDReduction", YES, YES}, {"supportsSIMDShuffleAndFill", YES, YES}, {"supportsSIMDShufflesAndBroadcast", YES, YES}, {"supportsQuadGroup", YES, YES}, {"supportsQuadReduction", YES, YES}, {"supportsQuadShufflesAndBroadcast", YES, YES}, {"supportsResourceHeaps", YES, YES}, {"supportsPlacementHeaps", YES, YES}, {"supportsReadWriteBufferArguments", YES, YES}, {"supportsReadWriteTextureArguments", YES, YES}, {"supportsReadWriteTextureArgumentsTier2", YES, YES}, {"supportsIndirectDrawAndDispatch", YES, YES}, {"supportsNonZeroTextureWriteLOD", YES, YES}, {"supportsRenderMemoryBarrier", YES, YES}, {"supportsComputeMemoryBarrier", YES, YES}, {"supportsConcurrentComputeDispatch", YES, YES}, {"supportsTileShaders", NO},
             {"supportsUnalignedVertexFetch", YES},   /* Vulkan has no stride or offset alignment rule of 4 bytes for vertex buffers (RADV fetches 1-byte strides); with NO the OpenGL renderer repacks the attributes per vertex and splits instanced draws into one draw per instance with instance_id 0 (Kitty's cells, 2026-11-21) */
             {"isFramebufferReadSupported", YES}, {"supportsProgrammableBlending", YES}, {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
             // what a real device answers and RADV on Navi 32 can do too (tools/mtl_limits.m lists them): QuartzCore chooses data formats and shader variants from these

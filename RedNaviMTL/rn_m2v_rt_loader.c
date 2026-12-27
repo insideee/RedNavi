@@ -213,6 +213,10 @@ static int load_all_syms(void *h, uint32_t abi) {
         LOAD_SYM(blit_update_fence, "rn_m2v_rt_blit_update_fence");
         LOAD_SYM(blit_wait_fence, "rn_m2v_rt_blit_wait_fence");
     }
+    if (abi >= 12u) {
+        LOAD_SYM(comp_begin_type, "rn_m2v_rt_comp_begin_type");
+        LOAD_SYM(compute_pso_info, "rn_m2v_rt_compute_pso_info");
+    }
     return 0;
 }
 

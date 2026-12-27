@@ -2227,6 +2227,16 @@ static id rn_rt_make_compute_pso(id<MTLDevice> dev, id fobj, NSError **error) {
     }
     RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
     p->rtPso = rpso;
+    if (api->compute_pso_info) {
+        uint32_t mt = 0, ew = 0, stg = 0;
+        uint8_t us = 0;
+        if (api->compute_pso_info(rpso, &mt, &ew, &stg, &us) == 0) {
+            p->rtMaxThreads = mt;
+            p->rtExecWidth = ew;
+            p->rtStaticTG = stg;
+            p->rtUsesSimd = (us != 0);
+        }
+    }
     p->dev = dev;
     p->src = fn;
     p->fname = fn.name;
@@ -2884,6 +2894,8 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
 
     // Per-compute-encoder state cache (reset whenever cenc is opened).
     rn_m2v_rt_compute_pso *cLastPso = NULL;
+    uint32_t cCurEncId = 0;
+    uint8_t cCurConc = 0;
     uint32_t prevCBufMask = 0, prevCTexMask = 0, prevCSampMask = 0;
     rn_m2v_rt_vft *cLastVft[RN_MTL_SLOTS] = {0};
     rn_m2v_rt_buffer *cLastBuf[RN_MTL_SLOTS] = {0};
@@ -2905,9 +2917,17 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (benc) { api->blit_end(benc); benc = NULL; }
             RNDispatch *d = rec;
             if (!d->pso || !d->pso->rtPso) { [cb fail:@"m2v-rt: dispatch without runtime compute PSO"]; break; }
+            if (cenc && (d->encId != cCurEncId || d->concurrent != cCurConc)) {
+                api->comp_end(cenc);
+                cenc = NULL;
+            }
             if (!cenc) {
-                cenc = api->comp_begin(rcb, err, sizeof(err));
+                cenc = api->comp_begin_type
+                    ? api->comp_begin_type(rcb, d->concurrent ? 1u : 0u, err, sizeof(err))
+                    : api->comp_begin(rcb, err, sizeof(err));
                 if (!cenc) { [cb fail:[NSString stringWithFormat:@"m2v-rt comp_begin: %s", err]]; break; }
+                cCurEncId = d->encId;
+                cCurConc = d->concurrent;
                 cLastPso = NULL;
                 prevCBufMask = prevCTexMask = prevCSampMask = 0;
                 memset(cLastVft, 0, sizeof(cLastVft));
@@ -3643,7 +3663,11 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
             if (rc != 0) { [cb fail:[NSString stringWithFormat:@"m2v-rt blit(%d): %s", b->kind, err]]; break; }
 
         } else if (ecls == s_clsBar) {
+            RNBarrierOp *bo = rec;
             if (benc) { api->blit_end(benc); benc = NULL; }
+            if (cenc && (bo->encId != cCurEncId || bo->concurrent != cCurConc)) {
+                api->comp_end(cenc); cenc = NULL;
+            }
             if (cenc && api->comp_memory_barrier) api->comp_memory_barrier(cenc);
         } else if (ecls == s_clsFence) {
             RNFenceOp *fo = rec;
@@ -3657,7 +3681,15 @@ static void rn_rt_commit_body(RedNaviMTLCommandBuffer *cb) {
                         : api->blit_update_fence(benc, fo->fence->rtFence, err, sizeof(err));
                 } else {
                     if (benc) { api->blit_end(benc); benc = NULL; }
-                    if (!cenc) cenc = api->comp_begin(rcb, err, sizeof(err));
+                    if (cenc && (fo->encId != cCurEncId || fo->concurrent != cCurConc)) {
+                        api->comp_end(cenc); cenc = NULL;
+                    }
+                    if (!cenc) {
+                        cenc = api->comp_begin_type
+                            ? api->comp_begin_type(rcb, fo->concurrent ? 1u : 0u, err, sizeof(err))
+                            : api->comp_begin(rcb, err, sizeof(err));
+                        if (cenc) { cCurEncId = fo->encId; cCurConc = fo->concurrent; cLastPso = NULL; }
+                    }
                     if (cenc) frc = fo->isWait
                         ? api->comp_wait_fence(cenc, fo->fence->rtFence, err, sizeof(err))
                         : api->comp_update_fence(cenc, fo->fence->rtFence, err, sizeof(err));

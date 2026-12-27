@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RN_M2V_RT_ABI_VERSION 11u
+#define RN_M2V_RT_ABI_VERSION 12u
 #define RN_M2V_OVER_HOST_IN_PLACE 1u
 #define RN_M2V_OVER_IN_PLACE_ONLY 2u
 
@@ -380,6 +380,10 @@ typedef struct {
     int  (*blit_copy_tex_to_buf_opt)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_texture *src, uint32_t src_slice, uint32_t src_level, uint32_t sx, uint32_t sy, uint32_t sz, uint32_t w, uint32_t h, uint32_t d, rn_m2v_rt_buffer *dst, uint64_t dst_off, uint64_t dst_bpr, uint64_t dst_bpi, uint32_t options, char *err, size_t errlen);
     int  (*blit_update_fence)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_fence *fence, char *err, size_t errlen);
     int  (*blit_wait_fence)(rn_m2v_rt_blit_enc *enc, rn_m2v_rt_fence *fence, char *err, size_t errlen);
+
+    // ABI v12 additions
+    rn_m2v_rt_comp_enc *(*comp_begin_type)(rn_m2v_rt_cb *cb, uint32_t is_concurrent, char *err, size_t errlen);
+    int (*compute_pso_info)(const rn_m2v_rt_compute_pso *pso, uint32_t *max_threads, uint32_t *exec_width, uint32_t *static_tg, uint8_t *uses_simd);
 } rn_m2v_rt_api;
 
 #ifdef __cplusplus
