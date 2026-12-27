@@ -9,11 +9,11 @@ This document records reproducible bare-metal hardware benchmarks on macOS compa
 2. **Approach 1 -- Translator-Only Upgrade (`exp/metal2vulkan-0.2-set1`, opt-in `RN_AIR_V2=1`):**
    - Replaces only the AIR-to-SPIR-V translator seam with upstream `steelbrain/metal2vulkan` `0.2.0` (`219300f`) via `librn_air2spirv_v2.dylib` (13 MB, links only `/usr/lib/libSystem.B.dylib`; **zero `libLLVM` / `libSPIRV-Tools` in the translator**).
    - Keeps RedNavi's own Vulkan layer, adding a Vulkan 1.3 dynamic rendering (`vkCmdBeginRendering`) and Set 1 identity bindless descriptor heap path (`rn_vk_v2.c`) for compute, render, `MTLLinkedFunctions`, and `MTLVisibleFunctionTable`.
-3. **Approach 2 -- Full In-Process Runtime (`exp/metal2vulkan-runtime-inproc`, opt-in `RN_M2V_RT=1` / `/Users/Shared/rednavi-m2v-rt`):**
-   - Runs upstream `steelbrain/metal2vulkan-runtime` (`219300f` + opt-in `Unplaced::HostInPlace` patch) **directly in-process on Mesa RADV under macOS** via a thin `dlopen` C ABI seam (`librn_m2v_runtime.dylib`, 17 MB, ABI v8; links only `libSystem.B.dylib` + `libiconv.2.dylib`), inspired by `reims-vgpu` (`2e3d9e5`).
-   - Uses a single Vulkan 1.3 device (**0 legacy `rn_vk_shared()` opens**), batched multi-pass command buffers with timeline semaphores and automatic hazard tracking, automatic per-slot sRGB storage lowering, native `MTLHeap` (`HeapRange` / `Device::new_heap_buffer`), untimed command buffers with inline encoder reuse, and per-UID on-disk pipeline caches (`/Users/Shared/rednavi-m2v-cache/u<euid>` and `/private/var/tmp/rednavi-m2v-cache/u88`).
+3. **Approach 2 -- Full In-Process Runtime (`exp/metal2vulkan-runtime-inproc` / `exp/vcn-vram-zerocopy`, opt-in `RN_M2V_RT=1` / `/Users/Shared/rednavi-m2v-rt`):**
+   - Runs upstream `steelbrain/metal2vulkan-runtime` (`219300f` + opt-in `Unplaced::HostInPlace`, OpenGL/Browser P0, and VCN VRAM zero-copy extensions) **directly in-process on Mesa RADV under macOS** via a thin `dlopen` C ABI seam (`librn_m2v_runtime.dylib`, ABI v12; links only `libSystem.B.dylib` + `libiconv.2.dylib`), inspired by `reims-vgpu` (`2e3d9e5`).
+   - Uses a single Vulkan 1.3 device (**0 legacy `rn_vk_shared()` opens**), batched multi-pass command buffers with timeline semaphores and automatic hazard tracking, automatic per-slot sRGB storage lowering, native `MTLHeap` (`HeapRange` / `Device::new_heap_buffer`), untimed command buffers (default in ABI v12) with inline encoder reuse, non-WindowServer DCC + FP16/SIMD/Quad optimizations, and per-UID on-disk pipeline caches (`/Users/Shared/rednavi-m2v-cache/u<euid>` and `/private/var/tmp/rednavi-m2v-cache/u88`).
    - Delegates `.metallib` loading, function specialization, `MTLStitchedLibraryDescriptor` (CoreImage), and `newLibraryWithDAG:` (Apple MPS) directly to Apple's native `MTLIOAccelDevice`/`_MTLDevice` (`MTLCompilerService` binary AIR), eliminating custom LLVM-IR stitching.
-   - Imports `IOSurface`, `newBufferWithBytesNoCopy:`, and `RedNaviAccel2` display BAR VRAM scanout slots **zero-copy** via `VK_EXT_external_memory_host` (`Device::import_host_memory`), using seed-gated `Form::Tiled` VRAM copies for read-only surfaces (such as 4K `'x420'` Aerial video), cached `Form::InPlace` linear GART (`Unplaced::HostInPlace`) for writable `BGRA8` surfaces, and direct `blit_copy_tex_to_buf` into leased BAR VRAM scanout buffer slots.
+   - Imports `IOSurface`, `newBufferWithBytesNoCopy:`, and `RedNaviAccel2` display BAR VRAM scanout slots **zero-copy** via `VK_EXT_external_memory_host` (`Device::import_host_memory`), shares decoded VCN 4.0.4 video frames directly across processes in VRAM (UAPI v12 + ABI v11/v12 + Seatbelt `pipe()` `st_ino` token ring, eliminating `'x420'` PCIe copies), uses cached `Form::InPlace` linear GART (`Unplaced::HostInPlace`) for writable `BGRA8` surfaces, and copies directly via `blit_copy_tex_to_buf` into leased BAR VRAM scanout buffer slots.
 
 ## Head-to-Head RX 7600 Hardware Benchmark Suite
 
@@ -22,7 +22,7 @@ This document records reproducible bare-metal hardware benchmarks on macOS compa
 | `m2v_v2_selftest` / `m2v_rt_selftest` | N/A | PASS `210.3 ms` | **PASS `177.7 ms`** (`165.7 ms` warm) | -- | **`1.18x`** |
 | `m2v_rt_scanout_test` (Pipe 0 + Pipe 1 BAR VRAM + sRGB view) | N/A | N/A | **PASS `140.2 ms`** (6/6 display slots imported, 0 legacy RADV opens) | -- | -- |
 | `m2v_rt_iosurface_bench` (16 MB NoCopy + 1080p + 4K, `bad=0`) | PASS (`5.11` / `17.68 ms`) | N/A | **PASS (`1.74 ms` 1080p / `6.66 ms` 4K / `4.16 ms` NoCopy)** | **up to `4.13x`** | -- |
-| **`Geekbench 7.1.2 GPU (Metal)` (11 real workloads + Apple MPS)** | PASS (`545453`, needs `spirv-val`) | N/A | **PASS `71,322`** (`547175`, **11/11 PASS**, 0 validation fails, 0 legacy RADV opens) | **11/11 native (`+14.95%` vs ABI v3)** | -- |
+| **`Geekbench 7.1.2 GPU (Metal)` (11 real workloads + Apple MPS)** | PASS (`545453`, needs `spirv-val`) | N/A | **PASS `75,446`** (`548139` clean desktop; `74,063` under live 4K Aerial `548167`; **11/11 PASS**, 0 legacy RADV opens) | **11/11 native (`+21.6%` vs `62,045` baseline)** | -- |
 | `simd_test` (7 SIMD subgroup ops) | PASS `86.5 ms` | PASS `162.1 ms` | **PASS `112.1 ms`** (`106.5 ms` warm) | `0.77x` | **`1.45x`** |
 | **`atomic_test` (11 kernels, 12.5M device adds)** | PASS `2757.4 ms` | PASS `2790.8 ms` | **PASS `209.0 ms`** (`196.3 ms` warm) | **`13.19x`** | **`13.35x`** |
 | `argbuf_test` (Tier 2 BDA argument buffers) | PASS `123.2 ms` | PASS `177.8 ms` | **PASS `128.6 ms`** | `0.96x` | **`1.38x`** |
@@ -74,9 +74,57 @@ Live bare-metal measurements on macOS 26.6.2 (`WindowServer` PID 208 with `RN_M2
 |---|---|---:|---|---|
 | Approach 2 Baseline (ABI v3 + `MTLHeap`) | `https://browser.geekbench.com/v7/gpu/546184` | `62,045` | 11/11 PASS (0 fails) | First full in-process run (`0` legacy RADV opens) |
 | Round 3 (`9729436`, ABI v8 + `HostInPlace` + Async) | `https://browser.geekbench.com/v7/gpu/546995` | `70,943` | 11/11 PASS (0 fails) | `+14.3%` (`+8,898` pts) over baseline |
-| **Round 8 Final (`84fc438`, ABI v8 + Inline Enc + Untimed CBs)** | **`https://browser.geekbench.com/v7/gpu/547175`** | **`71,322`** | **11/11 PASS (0 fails)** | **`+14.95%` (`+9,277` pts) over baseline; 0 errors, 0 crashes** |
+| Round 8 Final (`84fc438`, ABI v8 + Inline Enc + Untimed CBs) | `https://browser.geekbench.com/v7/gpu/547175` | `71,322` | 11/11 PASS (0 fails) | `+14.95%` (`+9,277` pts) over baseline; 0 errors, 0 crashes |
+| **Clean Quiet Desktop Peak A (ABI v11 + non-WS DCC + FP16/SIMD/Quad)** | **`https://browser.geekbench.com/v7/gpu/548112`** | **`75,251`** | **11/11 PASS (0 fails)** | **`+21.3%` (`+13,206` pts) over baseline; `80 C` max, `0%` throttling** |
+| **Clean Quiet Desktop Peak B (ABI v11 + non-WS DCC + FP16/SIMD/Quad + Metal 3 A/B)** | **`https://browser.geekbench.com/v7/gpu/548139`** | **`75,446`** | **11/11 PASS (0 fails)** | **`+21.6%` (`+13,401` pts) over baseline; `80 C` max, `0%` throttling** |
+| **Live Dual-Head 4K Aerial + VCN Zero-Copy (ABI v12 `default`)** | **`https://browser.geekbench.com/v7/gpu/548167`** | **`74,063`** | **11/11 PASS (0 fails)** | **`+15,463` (`+26.4%`) vs `58,600` under pre-zero-copy Aerial** |
 
 - All 11 workloads pass validation without external `spirv-val` or `llvm-dis`: `Background Blur`, `Face Tracking`, `Super Resolution` (Apple MPS + `MTLHeap`), `Horizon Detection`, `Photo Filter`, `Video Filter`, `RAW`, `Feature Matching`, `Path Tracer`, `Particle Physics`, `Fluid Simulation`.
+- **Confirmed A/B rulings (`RN_M2V_RT=1`):**
+  - `wave64` beats `cswave32` by `+6,686` points.
+  - `RN_M2V_UNTIMED=1` wins `+255` points (promoted to default in ABI v12).
+  - Default `threadExecutionWidth` beats `RN_M2V_TEW64=1` by `+792` points.
+
+## Browser, OpenGL, VCN 4.0.4 Zero-Copy & SMU13 Campaign (`exp/vcn-vram-zerocopy`)
+
+Verified bare-metal milestones on `exp/vcn-vram-zerocopy` covering Firefox WebRender, the OpenGL 4.1 / Browser P0 compatibility suite, 5-codec VCN 4.0.4 hardware video decode, cross-process VCN -> VRAM zero-copy sharing, and SMU13 strictly dynamic 4-band clock scaling:
+
+### 1. Firefox WebRender Fix (`fe81b84`, `f3c6b26`)
+
+- **Startup latency:** `~100 s -> 1.41 s` with Hardware WebRender active and `CVMCompiler` at `0.0%` CPU.
+- **Viewport correctness:** Cured the solid dark-gray/black viewport via `openGLModeEnabled`, `vpNear = 0.5 * (znear + zfar)` OpenGL depth-range remap, depth-only render passes, and layered `GL_TEXTURE_2D_ARRAY` depth/stencil `level`/`slice` attachment support.
+
+### 2. Browser / OpenGL P0 Compatibility Suite (`5c2c053`, `fab038f`, `gl_browser_p0_verify`)
+
+- **Progression:** `8/29 -> 18/29 -> 29/29 PASS (0 FAIL)`.
+- **Covered capabilities:** `supportsPrimitiveRestartOverride`, `supportsSRGBwrites`, `MTLFence`, Seatbelt-safe in-process `MTLEvent`, `DepthBias` / `DepthClamp` / `GL_LINE` / `ProvokingVertex`, dynamic attribute stride, deferred MSAA resolves, `MTLBlitOption` depth/stencil copies, block-aware compressed texture byte-span, and indexed/non-indexed indirect draws.
+
+### 3. VCN 4.0.4 5-Codec Hardware Decode (`f615798`, `vcn_5codec_verify --require-all`)
+
+- **Progression:** `2/5 -> 5/5 PASS` (`avc1`, `hvc1`, `hev1`, `vp09`, `av01` -- all `UsingHW = YES`), unlocking 4K/8K VP9 and AV1 hardware video decode in Chrome and Safari.
+
+### 4. Cross-Process VCN -> VRAM Zero-Copy (`44c76f4..2b91ae9`, UAPI v12 + ABI v11/v12 + Seatbelt `pipe()` `st_ino` Token Ring)
+
+- **`vcn_vram_share_test`:** `kext A/B` PASS, `10,000`-cycle `lifecycle` PASS (`0 B` leak), 4K `'x420'` and 1080p `'420v'` 2-process Vulkan CRC PASS, `120`-frame `60 Hz` `tear` PASS.
+- **`m2v_rt_iosurface_bench --vram-twin`:** `cached_bind = 0.111-0.129 ms`, `bind + 4K shader read = 0.247-0.256 ms/iter` (vs `17.56 ms` baseline / `4.5-5.5 ms` Tiled).
+- **Live Dual-Monitor 4K 10-bit Aerial Wallpaper (`WindowServer`):**
+
+| Live Dual-Head 4K Aerial Metric (`WindowServer`) | Pre-Zero-Copy (Tiled `'x420'`) | VCN -> VRAM Zero-Copy (`44c76f4..2b91ae9`) |
+|---|---:|---:|
+| `tiled_fills` (per 5s window) | `300` (`3,559.6 MB/5s`) | **`0` (`0.0 MB/5s`)** |
+| `bytes_copied` (per 5s window) | `3,559.6 MB/5s` | **`0.0 MB/5s`** |
+| `gateWaitMs` | `456.7 ms` | **`0.0 ms`** |
+| Host IOSurface cache footprint | `453.8 MB` | **`2.0 MB`** |
+| Dual-head commit (avg / worst) | `0.35 ms` / `3.00-4.63 ms` | **`0.16-0.37 ms` / `1.16-2.45 ms`** (`0` dup presents) |
+| Geekbench 7 Metal score under live Aerial | `58,600` | **`74,063`** (`548167`, `+15,463` / `+26.4%`) |
+
+### 5. SMU13 Strictly Dynamic 4-Band Clocks + `RN_WAIT_STEP` (`a47a600`, `f28e5d0`, `6b3db11`)
+
+| Operating State | Telemetry (`SMU13` + `WindowServer` / Compute) |
+|---|---|
+| **Pure idle** | `34 W` / `48-51 C` hotspot / `662 MHz` / `1,293-1,400 RPM` |
+| **Dual-head desktop + live 4K Aerial** | `policy_band = desktop`, `43 W` / `52-53 C` hotspot / `1,275 MHz` / `1,460-1,525 RPM`, GPU load `24-29% -> 6%` (vs `85-92 W` / `71-73 C` / `2,560 RPM` before) |
+| **Burst / compute** | `< 0.3 ms` lock-free `IOInterruptEventSource` wakeup (`shouldIdleFastWake`), smooth Navi 33 thermal envelope (`92/98/103 C`, `0%` throttling in GB7) |
 
 ## Zero-Copy `IOSurface` & `NoCopy` Buffer Benchmark (`m2v_rt_iosurface_bench`)
 
@@ -121,5 +169,5 @@ Verified on bare-metal RX 7600 via `tools/m2v_rt_scanout_test.m` (`RN_M2V_RT=1 R
    - Isolated A/B/C/D probing confirmed Approach 2 passes single-level `32x32` same-texture clear + sample (`(24, 24) = 195, 195, 128, 255`), but fails subsequent `16x16` / `8x8` / `4x4` passes because `metal2vulkan-runtime` intentionally emulates Apple Silicon's 32x32 TBDR tile clear rounding (`wider clear` in `render_encoder.rs`), so a `16x16` `MTLLoadActionClear` clears `(0..32, 0..32)` and overwrites `(24, 24)` -- and clears in DRAM before `t.sample()` reads inside the cleared rect. Real QuartzCore (`ca_renderer_test`) is unaffected and passes 99.94% bit-exact at `778.5 ms`.
 2. **Note 2 -- WindowServer CPU Floor Under 4K Aerial Wallpaper (macOS 26 Liquid Glass):**
    - Profiling `WindowServer` with `sample 208 3` and `ps -M` after Round 8 (`84fc438`) shows that our driver threads now use `m2v-blocks = 0.0%`, `m2v-submit = 0.8%`, `m2v-complete = 1.2%`, and `rednavi.commit = 5.4%` CPU (single-head total `21.4%` avg / `20.2%` min with `/Users/Shared/rednavi-log` diagnostics enabled; idle `0.4%`). On dual-head 4K Aerial (301-309 frames/5s, ~22,000-24,500 Liquid Glass variable-blur render passes/5s), Apple's closed-source `QuartzCore` + `SkyLight` layer-tree traversal (`CA::Render::Updater::prepare_layer0` + `CA::OGL::render_layers`) accounts for `31.6%` CPU on its own; further CPU reduction on dual-head requires either a static wallpaper or macOS Reduce Transparency.
-3. **Note 3 -- 4K `'x420'` Aerial Alignment & Future VCN VRAM Sharing:**
-   - RADV GFX11 linear image descriptors require 256-byte base alignment, while VideoToolbox 4K `'x420'` IOSurface planes have `poff % 256 == 32` (`32` and `16,588,832`), so `Form::InPlace` is hardware-impossible for `'x420'`. Seed-gated `Form::Tiled` (exact `2 x 150 = 300` fills/5s = `3,559.6 MB/5s`) with 100% `RNRTBufBox` cache hit rate is optimal in userspace; eliminating that last PCIe transfer requires sharing decoded frames directly in VRAM between `RedNaviVideo` and `RedNaviMTL` in a future milestone.
+3. **Note 3 -- 4K `'x420'` Aerial Alignment & VCN -> VRAM Zero-Copy Resolution:**
+   - RADV GFX11 linear image descriptors require 256-byte base alignment, while VideoToolbox 4K `'x420'` IOSurface planes have `poff % 256 == 32` (`32` and `16,588,832`), so host `Form::InPlace` is hardware-impossible for `'x420'`. Before VCN VRAM sharing, seed-gated `Form::Tiled` (`300` fills/5s = `3,559.6 MB/5s`) with 100% `RNRTBufBox` cache hit rate was the userspace ceiling. That PCIe transfer is now eliminated via cross-process VCN -> VRAM zero-copy (`44c76f4..2b91ae9`, UAPI v12 + ABI v11/v12 + Seatbelt `pipe()` `st_ino` token ring), dropping live dual-head 4K Aerial `tiled_fills` and `bytes_copied` to `0` (`0.0 MB/5s`), `gateWaitMs` to `0.0 ms`, and host IOSurface cache footprint from `453.8 MB` to `2.0 MB`.
