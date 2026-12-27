@@ -112,6 +112,7 @@ void rn_caps_install(Class k, Class sup) {
     });
     // CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA
     rn_answer(k, sup, "singleFPConfig", "Q16@0:8", ^uint64_t(id self) { return 0x3Full; });
+    rn_answer(k, sup, "globalTraceObjectID", "Q16@0:8", ^uint64_t(id self) { return (uint64_t)(uintptr_t)self; });
     if (strcmp(getprogname(), "WindowServer")) {      // WindowServer keeps the names the registry gives
         rn_answer(k, sup, "name", "@16@0:8", ^id(id self) { return @(rn_rt_device_name(rn_rt())); });
         rn_answer(k, sup, "vendorName", "@16@0:8", ^id(id self) { return @"AMD"; });
