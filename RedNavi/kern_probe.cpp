@@ -546,10 +546,10 @@ private:
     uint32_t smuRunningLow {~0u};
     bool smuEnabled {false}, gfxPinRequested {false}, managedPower {false};
     bool gfxOffAllowed {true};              // cleared strictly when PPSMC_MSG_DisallowGfxOff succeeds
-    volatile uint32_t govFastBoostable {0}, submitBurstHint {0};
+    volatile uint32_t govFastBoostable {0}, govInIdle {0}, submitBurstHint {0};
     volatile uint32_t burstWakePending {0}, burstWakeOpen {0}, burstWakeRefs {0};
     uint32_t burstWakeCount {0};
-    volatile uint64_t lastAnySubmitNs {0}, prevComputeSubmitNs {0}, prevGfxSubmitNs {0};
+    volatile uint64_t lastAnySubmitNs {0}, prevNonCompSubmitNs {0}, prevComputeSubmitNs {0}, prevGfxSubmitNs {0};
     volatile uint32_t rapidComputeSubmits {0}, rapidGfxSubmits {0};
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
     uint32_t uclkTopMhz {0}, uclkLowMhz {0}, uclkReasserts {0};
@@ -9574,9 +9574,11 @@ void RedNaviProbe::powerStart() {
         jobLoad = {};
         thermalGov = {};
         __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&submitBurstHint, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&burstWakeOpen, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&prevNonCompSubmitNs, 0ull, __ATOMIC_RELAXED);
         __atomic_store_n(&prevComputeSubmitNs, 0ull, __ATOMIC_RELAXED);
         __atomic_store_n(&prevGfxSubmitNs, 0ull, __ATOMIC_RELAXED);
         __atomic_store_n(&rapidComputeSubmits, 0u, __ATOMIC_RELAXED);
@@ -9637,6 +9639,7 @@ void RedNaviProbe::powerStart() {
 
 void RedNaviProbe::powerStop() {
     __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
     __atomic_exchange_n(&burstWakeOpen, 0u, __ATOMIC_SEQ_CST);
     for (uint32_t sp = 0; __atomic_load_n(&burstWakeRefs, __ATOMIC_SEQ_CST) != 0; ++sp) {
         if (sp < 50u) IODelay(1);
@@ -9679,9 +9682,9 @@ void RedNaviProbe::powerStatus(const char *status) {
 }
 
 void RedNaviProbe::notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t ibDwords, uint64_t nowNs) {
-    (void)ibDwords;
     __atomic_store_n(&lastAnySubmitNs, nowNs, __ATOMIC_RELAXED);
     if (isCompositorClient) return;
+    const uint64_t prevNonComp = __atomic_exchange_n(&prevNonCompSubmitNs, nowNs, __ATOMIC_RELAXED);
     bool isBurst = false;
     if (!gfx) {
         // Require >= 4 consecutive non-GFX compute submits each within dt <= 8 ms.
@@ -9702,9 +9705,14 @@ void RedNaviProbe::notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t
             __atomic_store_n(&rapidGfxSubmits, 0u, __ATOMIC_RELAXED);
         }
     }
+    const bool fastBoostable = __atomic_load_n(&govFastBoostable, __ATOMIC_RELAXED) != 0;
+    const bool inIdle = __atomic_load_n(&govInIdle, __ATOMIC_RELAXED) != 0;
+    if (!isBurst && rn_smu13::shouldIdleFastWake(fastBoostable, inIdle, gfx, ibDwords, prevNonComp, nowNs)) {
+        isBurst = true;
+    }
     if (!isBurst) return;
     __atomic_store_n(&submitBurstHint, 1u, __ATOMIC_RELAXED);
-    if (!__atomic_load_n(&govFastBoostable, __ATOMIC_RELAXED)) return;
+    if (!fastBoostable) return;
     __atomic_add_fetch(&burstWakeRefs, 1u, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&burstWakeOpen, __ATOMIC_SEQ_CST) != 0) {
         IOInterruptEventSource *src = __atomic_load_n(&powerBurstSrc, __ATOMIC_ACQUIRE);
@@ -9722,9 +9730,10 @@ void RedNaviProbe::powerBurstAction(OSObject *owner, IOInterruptEventSource *, i
 }
 
 void RedNaviProbe::powerBurstStep() {
-    // Clear govFastBoostable before SMU mailbox I/O and keep burstWakePending set until
+    // Clear govFastBoostable/govInIdle before SMU mailbox I/O and keep burstWakePending set until
     // govFastBoostable is finalized so rapid submits during smu13_send do not queue redundant wakeups.
     __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
     if (!managedPower || !pci || !regs || !gpuLive || !smuLock) {
         __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELEASE);
         return;
@@ -9745,8 +9754,9 @@ void RedNaviProbe::powerBurstStep() {
         thermalGov.restoreAuto(sendFn);
     }
     IOLockUnlock(smuLock);
-    const uint32_t nextBoostable = (ok && thermalGov.canFastBoost()) ? 1u : 0u;
-    __atomic_store_n(&govFastBoostable, nextBoostable, __ATOMIC_RELEASE);
+    const bool fastOk = ok && thermalGov.canFastBoost();
+    __atomic_store_n(&govInIdle, (fastOk && thermalGov.band == rn_smu13::ThermalBand::Idle) ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&govFastBoostable, fastOk ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELEASE);
     if (!ok) {
         setProperty("smu-power-errno", static_cast<uint64_t>(-thermalGov.error), 32);
@@ -9774,6 +9784,7 @@ void RedNaviProbe::powerStepManaged() {
     if (result != SampleResult::Fresh && result != SampleResult::Priming) {
         thermalGov.pause();
         __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
         jobLoad = {};
         if (result != SampleResult::Stale) {
             IOLockLock(smuLock);
@@ -9835,7 +9846,9 @@ void RedNaviProbe::powerStepManaged() {
                 thermalGov.restoreAuto(sendFn);
             }
             IOLockUnlock(smuLock);
-            __atomic_store_n(&govFastBoostable, thermalGov.canFastBoost() ? 1u : 0u, __ATOMIC_RELAXED);
+            const bool fastOk = ok && thermalGov.canFastBoost();
+            __atomic_store_n(&govInIdle, (fastOk && thermalGov.band == ThermalBand::Idle) ? 1u : 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&govFastBoostable, fastOk ? 1u : 0u, __ATOMIC_RELAXED);
             if (!ok) {
                 setProperty("smu-power-errno", static_cast<uint64_t>(-thermalGov.error), 32);
                 setProperty("smu-policy-status", "policy failed (clock control disabled; fan/telemetry active)");

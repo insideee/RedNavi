@@ -283,6 +283,16 @@ inline constexpr u32 clampMhz(u32 v, u32 lo, u32 hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// Strictly when fast-boostable and currently in Idle (650 MHz), wake powerBurstSrc immediately
+// on a single large non-compositor GFX IB (>= 512 dwords) or 2 non-compositor submits within 50 ms.
+// Returns false in Desktop/Medium/Burst so 60 Hz wallpaper/UI at <= 25% load stays in Desktop (1250 MHz).
+inline constexpr bool shouldIdleFastWake(bool fastBoostable, bool inIdle, bool gfx,
+                                         u32 ibDwords, u64 prevNonCompNs, u64 nowNs) {
+    if (!fastBoostable || !inIdle) return false;
+    if (gfx && ibDwords >= 512u) return true;
+    return prevNonCompNs != 0 && nowNs >= prevNonCompNs && (nowNs - prevNonCompNs) <= 50000000ull;
+}
+
 inline ControlMode selectControlMode(u32 arg, bool pinned, u32 runningLow,
                                      bool provisional, bool allowUnverified) {
     if (arg == 1) return ControlMode::Preview;

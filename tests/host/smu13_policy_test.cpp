@@ -419,6 +419,18 @@ int main() {
             assert(gov2.tick(heavy60, 60, true, rx7600Send, true, false));
             assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
         }
+
+        // (d) Idle-only fast wake predicate (shouldIdleFastWake):
+        //     - triggers from Idle on single GFX IB >= 512 dwords (Particle/RAW/Fluid Sim)
+        //     - triggers from Idle on 2 non-compositor submits within 50 ms
+        //     - NEVER triggers when !inIdle (Desktop 60 Hz wallpaper) or !fastBoostable.
+        static_assert(shouldIdleFastWake(true, true, true, 512u, 0ull, 100000000ull), "Idle large GFX IB wakes");
+        static_assert(!shouldIdleFastWake(true, true, true, 256u, 0ull, 100000000ull), "Idle first small GFX IB waits");
+        static_assert(!shouldIdleFastWake(true, true, false, 1024u, 0ull, 100000000ull), "Idle first non-GFX waits for 2nd");
+        static_assert(shouldIdleFastWake(true, true, true, 64u, 100000000ull, 145000000ull), "Idle 2nd submit <= 50 ms wakes");
+        static_assert(!shouldIdleFastWake(true, true, true, 64u, 100000000ull, 160000000ull), "Idle > 50 ms gap does not wake");
+        static_assert(!shouldIdleFastWake(true, false, true, 2048u, 100000000ull, 116666666ull), "Desktop 60 Hz never triggers Idle wake");
+        static_assert(!shouldIdleFastWake(false, true, true, 2048u, 100000000ull, 110000000ull), "Thermal/suppressed blocks Idle wake");
     }
 
     // 8. SMU 13.0.7 OverDriveTable_t hardware fan curve: validates readback, uploads, verifies, restores boot table.
