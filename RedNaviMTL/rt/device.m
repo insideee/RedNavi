@@ -3,6 +3,7 @@
 
 #import "rt.h"
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,6 +28,37 @@ BOOL rn_gate(void) {
 
 static NSString *rn_driver;
 const char *rn_driver_path(void) { return rn_driver.fileSystemRepresentation; }
+
+static BOOL rn_cache_usable(NSString *dir) {
+    if (!dir.length) return NO;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    char probe[PATH_MAX];
+    if (snprintf(probe, sizeof probe, "%s/.probe-%d", dir.fileSystemRepresentation, (int)getpid()) >= (int)sizeof probe) return NO;
+    const int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return NO;
+    close(fd);
+    unlink(probe);
+    return YES;
+}
+
+static NSString *rn_choose_cache(void) {
+    const unsigned uid = (unsigned)geteuid();
+    NSString *ident = NSBundle.mainBundle.bundleIdentifier;
+    if (!ident.length) ident = @(getprogname() ?: "default");
+    ident = [ident stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+
+    NSMutableArray<NSString *> *tiers = [NSMutableArray arrayWithCapacity:3];
+    NSString *userCaches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (userCaches.length) [tiers addObject:[[userCaches stringByAppendingPathComponent:ident] stringByAppendingPathComponent:@"org.rednavi.m2rt"]];
+    [tiers addObject:[NSString stringWithFormat:@"/Users/Shared/rednavi-m2v-cache/u%u", uid]];
+    [tiers addObject:[NSString stringWithFormat:@"/private/var/tmp/rednavi-m2v-cache/u%u", uid]];
+
+    for (NSString *candidate in tiers) {
+        if (rn_cache_usable(candidate)) return candidate;
+    }
+    return nil;
+}
+
 rn_rt_device *rn_rt(void) {
     static rn_rt_device *d;
     static dispatch_once_t once;
@@ -36,13 +68,14 @@ rn_rt_device *rn_rt(void) {
         NSString *folder = nil;
         if (getenv("RN_RT_VK")) folder = @(getenv("RN_RT_VK"));
         else if (dladdr((const void *)rn_rt, &info)) folder = [@(info.dli_fname).stringByDeletingLastPathComponent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Resources/vk"];
-        NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-        cache = [cache stringByAppendingPathComponent:@"org.rednavi.m2rt"];      // inside its container for a sandboxed process
-        if (cache && ![NSFileManager.defaultManager createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil]) cache = nil;
+        NSString *cache = rn_choose_cache();
         const BOOL own = folder.length != 0;
-        // RADV's settings of rn_vk.c, for the same reasons: its disk cache returned wrong code for a pipeline seen before, and DCC and fast clears stay off until somebody clears them.
+        // RADV's disk cache stays off (rn-m2rt manages its own validated pipeline cache). Keep DCC and fast clears on for applications,
+        // and off only in WindowServer (unless /Users/Shared/rednavi-dcc opts in) or when /Users/Shared/rednavi-nodcc forces them off.
         setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
-        if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+        const BOOL ws = strcmp(getprogname(), "WindowServer") == 0;
+        if ((ws && access("/Users/Shared/rednavi-dcc", F_OK) != 0) || access("/Users/Shared/rednavi-nodcc", F_OK) == 0)
+            setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
         if (own) rn_driver = [folder stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
         d = rn_rt_abi() != RN_RT_ABI ? NULL : rn_rt_device_new(own ? [folder stringByAppendingPathComponent:@"libvulkan.1.dylib"].UTF8String : NULL,
                                                               rn_driver.UTF8String, cache.fileSystemRepresentation);
