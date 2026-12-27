@@ -498,7 +498,14 @@ private:
     rn_smu13::LoadTracker jobLoad {};
     rn_smu13::FanController fanCtrl {};
     uint32_t smuRunningLow {~0u};
+    IOInterruptEventSource *powerBurstSrc {nullptr};
     bool smuEnabled {false}, gfxPinRequested {false}, managedPower {false};
+    bool gfxOffAllowed {true};              // cleared strictly when PPSMC_MSG_DisallowGfxOff succeeds
+    volatile uint32_t govFastBoostable {0}, govInIdle {0}, submitBurstHint {0};
+    volatile uint32_t burstWakePending {0}, burstWakeOpen {0}, burstWakeRefs {0};
+    uint32_t burstWakeCount {0};
+    volatile uint64_t lastAnySubmitNs {0}, prevComputeSubmitNs {0}, prevGfxSubmitNs {0}, prevNonCompSubmitNs {0};
+    volatile uint32_t rapidComputeSubmits {0}, rapidGfxSubmits {0};
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
     uint32_t uclkTopMhz {0}, uclkLowMhz {0}, uclkReasserts {0};
     bool uclkAuto {false}, uclkLocked {false};
@@ -510,6 +517,9 @@ private:
     void powerStatus(const char *status);
     void powerStep();
     void powerStepManaged();
+    static void powerBurstAction(OSObject *owner, IOInterruptEventSource *src, int count);
+    void powerBurstStep();
+    void notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t ibDwords, uint64_t nowNs);
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
     void publishUtilization();
@@ -1613,6 +1623,8 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         for (auto &st : steps) {
             uint32_t result = 0, resp = 0;
             int rc = rn_smu13_send(adev, st.msg, st.arg, &result, &resp, 3000000);   // RunDcBtc can take a while
+            if (st.msg == PPSMC_MSG_DisallowGfxOff && rc == 0 && resp == PPSMC_Result_OK) gfxOffAllowed = false;
+            if (st.msg == PPSMC_MSG_AllowGfxOff && rc == 0 && resp == PPSMC_Result_OK) gfxOffAllowed = true;
             IOLog("RedNavi: SMU %s: rc %d, response 0x%x, argument 0x%08x\n", st.name, rc, resp, result);
             char key[40];
             snprintf(key, sizeof(key), "%s_rc", st.name); rnPublishOne(out, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
@@ -7846,9 +7858,16 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
 // created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
-// A wait for the GPU polls: the first 2 ms in 20 us steps (a frame's fence is usually done within a few hundred microseconds; IOSleep(1) alone made every wait cost a millisecond or more,
-// several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
-#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
+// Adaptive GPU fence poll (~1.0 ms = 992 us spin ceiling before 1 ms sleeps; `ms` counts only sleeps):
+//   0..15: 16 x 2 us (32 us), 16..47: 32 x 5 us (192 us), 48..87: 40 x 15 us (792 us), 88..95: 8 x 25 us (992 us).
+#define RN_WAIT_SPIN_LIMIT 96u
+#define RN_WAIT_STEP(spins, ms) do { \
+    if ((spins) < 16)                      { IODelay(2);  (spins)++; } \
+    else if ((spins) < 48)                 { IODelay(5);  (spins)++; } \
+    else if ((spins) < 88)                 { IODelay(15); (spins)++; } \
+    else if ((spins) < RN_WAIT_SPIN_LIMIT) { IODelay(25); (spins)++; } \
+    else                                   { IOSleep(1);  (ms)++;    } \
+} while (0)
 
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
@@ -7999,23 +8018,27 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     // Copies up to count dwords from an address of this connection's space (for recordGfxHang): how many were readable.
     uint32_t readVa(uint64_t va, uint32_t count, uint32_t *out) {
-        for (uint32_t i = 0; maps && i < kMaxMaps; i++) {
-            if (!maps[i].used || va < maps[i].va || va >= maps[i].va + maps[i].size) continue;
-            const int idx = boOf(maps[i].handle);
-            if (idx < 0) return 0;
-            const uint64_t off = va - maps[i].va;
-            uint32_t n = 0;
-            IOLockLock(gpuOwner->boLock);
-            const auto &b = gpuOwner->bos[idx];
-            for (; b.size && !b.dying && n < count && off + n * 4ull + 4 <= b.size; n++) {
-                if (b.dom) out[n] = rn_vram_rd32(&gpuOwner->gpu, b.vramOff + off + n * 4ull);
-                else if (b.md && b.md->getBytesNoCopy()) out[n] = *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(b.md->getBytesNoCopy()) + off + n * 4ull);
-                else break;
+        if (!lock || !IOLockTryLock(lock)) return 0;
+        uint32_t n = 0;
+        if (!closing && gpuOwner && maps && boIdx) {
+            for (uint32_t i = 0; i < kMaxMaps; i++) {
+                if (!maps[i].used || va < maps[i].va || va >= maps[i].va + maps[i].size) continue;
+                const int idx = boOf(maps[i].handle);
+                if (idx < 0) break;
+                const uint64_t off = va - maps[i].va;
+                IOLockLock(gpuOwner->boLock);
+                const auto &b = gpuOwner->bos[idx];
+                for (; b.size && !b.dying && n < count && off + n * 4ull + 4 <= b.size; n++) {
+                    if (b.dom) out[n] = rn_vram_rd32(&gpuOwner->gpu, b.vramOff + off + n * 4ull);
+                    else if (b.md && b.md->getBytesNoCopy()) out[n] = *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(b.md->getBytesNoCopy()) + off + n * 4ull);
+                    else break;
+                }
+                IOLockUnlock(gpuOwner->boLock);
+                break;
             }
-            IOLockUnlock(gpuOwner->boLock);
-            return n;
         }
-        return 0;
+        IOLockUnlock(lock);
+        return n;
     }
     // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
     uint32_t fenceWord(uint32_t ring) const {
@@ -8209,6 +8232,48 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
     }
 
+    static bool pendingSeqFor(const Syncobj &s, uint64_t point, uint32_t *outSeq) {
+        if (point == 0) {
+            if (s.binSeq == 0) return false;
+            *outSeq = s.binSeq;
+            return true;
+        }
+        uint64_t bestPt = ~0ull;
+        uint32_t bestSeq = 0;
+        for (uint32_t i = 0; i < s.npend; i++) {
+            if (s.pend[i].point >= point && s.pend[i].point <= bestPt) {
+                bestPt = s.pend[i].point;
+                bestSeq = s.pend[i].seq;
+            }
+        }
+        if (bestPt == ~0ull) return false;
+        *outSeq = bestSeq;
+        return true;
+    }
+
+    // Unlocked micro-poll of the wired fence page: while waiters > 0, clientClose() blocks before freeAll()
+    // can release bos[fenceIdx], cutting IOLock contention between wait and submit threads.
+    void waitFenceStep(bool haveSeq, uint32_t waitSeq, uint32_t &spins, uint32_t &ms) {
+        const uint8_t *const fenceBase = (haveSeq && fenceIdx >= 0 && gpuOwner && gpuOwner->bos[fenceIdx].md)
+            ? static_cast<const uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy())
+            : nullptr;
+        waiters++;
+        IOLockUnlock(lock);
+        if (fenceBase && spins < RN_WAIT_SPIN_LIMIT) {
+            const volatile uint32_t *const fw = reinterpret_cast<const volatile uint32_t *>(fenceBase + ringOf(waitSeq) * 8);
+            for (uint32_t k = 0; k < 8 && spins < RN_WAIT_SPIN_LIMIT; ++k) {
+                RN_WAIT_STEP(spins, ms);
+                if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE) ||
+                    !__atomic_load_n(&gpuOwner->gpuLive, __ATOMIC_ACQUIRE) ||
+                    seqDone(*fw, waitSeq)) break;
+            }
+        } else {
+            RN_WAIT_STEP(spins, ms);
+        }
+        IOLockLock(lock);
+        waiters--;
+    }
+
     // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
     IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
         uint32_t ms = 0, spins = 0;
@@ -8219,11 +8284,9 @@ class IOAccelRedNaviClient : public IOUserClient {
             if (availableOnly ? isAttached(*sp, point) : isDone(*sp, point)) return kIOReturnSuccess;
             if (!forSubmit && !isAttached(*sp, point)) return kIOReturnBadArgument;
             if (ms >= timeoutMs) return kIOReturnTimeout;
-            waiters++;
-            IOLockUnlock(lock);
-            RN_WAIT_STEP(spins, ms);
-            IOLockLock(lock);
-            waiters--;
+            uint32_t waitSeq = 0;
+            const bool haveSeq = !availableOnly && pendingSeqFor(*sp, point, &waitSeq);
+            waitFenceStep(haveSeq, waitSeq, spins, ms);
         }
     }
 
@@ -8259,7 +8322,7 @@ public:
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
         if (lock && gpuOwner) {
             IOLockLock(lock);
-            closing = true;
+            __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
             while (waiters > 0) { IOLockUnlock(lock); IOSleep(1); IOLockLock(lock); }
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
@@ -8437,7 +8500,7 @@ public:
                     static bool said[2];
                     if (!said[gfx]) { said[gfx] = true; gpuOwner->bootMark(gfx ? "first graphics job" : "first compute job"); }
                 }
-                rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
+                if (gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 1);   // skipped when DisallowGfxOff keeps GC awake
                 harvestGpuTime();
                 const uint32_t tsRing = gfx ? 1 : 0, tsSlot = seq % kTsSlots;
                 const uint32_t tsByte = kTsOff + (tsRing * kTsSlots + tsSlot) * 16;
@@ -8459,10 +8522,12 @@ public:
                     if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw), tsVa);
                 }
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
-                if (r == 0) { tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = uptimeNs(); }
+                uint64_t submitNs = 0;
+                if (r == 0) { submitNs = uptimeNs(); tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = submitNs; }
                 IOLockUnlock(gpuOwner->queueLock);
                 gpuOwner->vmUnpin(hw);
                 if (r == 0) {
+                    gpuOwner->notifySubmitBurst(isCompositor, gfx, in->ib_dwords, submitNs);
                     for (uint32_t i = 0; i < in->out_count; i++) attachWork(*findSync(in->out[i].handle), in->out[i].point, seq);
                     rn_uc_submit_result *o = static_cast<rn_uc_submit_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
@@ -8486,11 +8551,7 @@ public:
                 uint32_t ms = 0, spins = 0;
                 bool aborted = false;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
-                    waiters++;
-                    IOLockUnlock(lock);
-                    RN_WAIT_STEP(spins, ms);
-                    IOLockLock(lock);
-                    waiters--;
+                    waitFenceStep(true, in->seq, spins, ms);
                     if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { aborted = true; break; }   // the connection is being closed on another thread, or the GPU went away, while the lock was dropped
                     if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0 && ring != 2) {   // the VCN has no reset yet: the wait times out; otherwise no progress for the whole hang time: the queue is stuck
                         uint32_t info[4];
@@ -8501,7 +8562,7 @@ public:
                     }
                 }
                 if (aborted) {                                                 // the fence page may be gone, nothing to read
-                    if (timeout && ring != 2 && gpuOwner) rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                    if (timeout && ring != 2 && gpuOwner && gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                     rc = kIOReturnNotOpen;
                     break;
                 }
@@ -8516,7 +8577,7 @@ public:
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
                 }
                 IOLockUnlock(gpuOwner->queueLock);
-                if (timeout && ring != 2) rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                if (timeout && ring != 2 && gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -8585,7 +8646,7 @@ public:
                 rn_uc_bo_wait_result *o = static_cast<rn_uc_bo_wait_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->reached = *w == in->value;
-                rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                if (gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -8683,11 +8744,13 @@ public:
                         break;
                     }
                     if (ms >= timeoutMs) { rc = kIOReturnTimeout; break; }
-                    waiters++;
-                    IOLockUnlock(lock);
-                    RN_WAIT_STEP(spins, ms);
-                    IOLockLock(lock);
-                    waiters--;
+                    uint32_t waitSeq = 0;
+                    bool haveSeq = false;
+                    if (!availOnly && in->count == 1) {
+                        Syncobj *s0 = findSync(in->handles[0]);
+                        if (s0 && s0->used) haveSeq = pendingSeqFor(*s0, in->points[0], &waitSeq);
+                    }
+                    waitFenceStep(haveSeq, waitSeq, spins, ms);
                 }
             }
             break;
@@ -9565,6 +9628,7 @@ void RedNaviProbe::sdmaTest() {
     }
     trace[1] = rd(0x1295 * 4);
     int go = rn_smu13_send(&gpu, PPSMC_MSG_DisallowGfxOff, 0, &goResult, &goResp, 500000);
+    if (go == 0 && goResp == PPSMC_Result_OK) gfxOffAllowed = false;
     IOLog("RedNavi: SDMA test: DisallowGfxOff rc %d response 0x%x\n", go, goResp);
     IOSleep(20);
     trace[2] = rd(0x1295 * 4);
@@ -10147,6 +10211,17 @@ void RedNaviProbe::powerStart() {
         }
         jobLoad = {};
         thermalGov = {};
+        __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&submitBurstHint, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&burstWakeOpen, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&prevComputeSubmitNs, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&prevGfxSubmitNs, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&prevNonCompSubmitNs, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&rapidComputeSubmits, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&rapidGfxSubmits, 0u, __ATOMIC_RELAXED);
+        burstWakeCount = 0;
         fanCtrl.configure(fanArg);
         smuRunningLow = read("smu-info", "running_lo_arg");
         thermalGov.mode = rn_smu13::selectControlMode(
@@ -10165,6 +10240,16 @@ void RedNaviProbe::powerStart() {
         powerLoop = IOWorkLoop::workLoop();
     }
     IOWorkLoop *wl = managedPower ? powerLoop : getWorkLoop();
+    if (managedPower && wl) {
+        IOInterruptEventSource *bsrc = IOInterruptEventSource::interruptEventSource(this, &RedNaviProbe::powerBurstAction);
+        if (bsrc && wl->addEventSource(bsrc) == kIOReturnSuccess) {
+            bsrc->enable();
+            __atomic_store_n(&powerBurstSrc, bsrc, __ATOMIC_RELEASE);
+            __atomic_store_n(&burstWakeOpen, 1u, __ATOMIC_SEQ_CST);
+        } else {
+            OSSafeReleaseNULL(bsrc);
+        }
+    }
     if (wl) powerTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
         RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
         if (!self || self->isInactive()) return;
@@ -10175,14 +10260,36 @@ void RedNaviProbe::powerStart() {
         if (powerTimer->setTimeoutMS(rn_smu13::kSamplePeriodMs) == kIOReturnSuccess) return;
         wl->removeEventSource(powerTimer);
     }
+    __atomic_exchange_n(&burstWakeOpen, 0u, __ATOMIC_SEQ_CST);
+    for (uint32_t sp = 0; __atomic_load_n(&burstWakeRefs, __ATOMIC_SEQ_CST) != 0; ++sp) {
+        if (sp < 50u) IODelay(1);
+        else IOSleep(1);
+    }
+    if (IOInterruptEventSource *bsrc = __atomic_exchange_n(&powerBurstSrc, nullptr, __ATOMIC_ACQ_REL)) {
+        bsrc->disable();
+        if (wl) wl->removeEventSource(bsrc);
+        bsrc->release();
+    }
     OSSafeReleaseNULL(powerTimer);
     OSSafeReleaseNULL(powerLoop);
     if (managedPower) powerStatus("timer unavailable");
 }
 
 void RedNaviProbe::powerStop() {
+    __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
+    __atomic_exchange_n(&burstWakeOpen, 0u, __ATOMIC_SEQ_CST);
+    for (uint32_t sp = 0; __atomic_load_n(&burstWakeRefs, __ATOMIC_SEQ_CST) != 0; ++sp) {
+        if (sp < 50u) IODelay(1);
+        else IOSleep(1);
+    }
+    IOWorkLoop *wl = powerLoop ? powerLoop : getWorkLoop();
+    if (IOInterruptEventSource *bsrc = __atomic_exchange_n(&powerBurstSrc, nullptr, __ATOMIC_ACQ_REL)) {
+        bsrc->disable();
+        if (wl) wl->removeEventSource(bsrc);
+        bsrc->release();
+    }
     if (powerTimer) {
-        IOWorkLoop *wl = powerLoop ? powerLoop : getWorkLoop();
         powerTimer->disable();
         powerTimer->cancelTimeout();
         if (wl) wl->removeEventSource(powerTimer);  // drain before freeing smuLock
@@ -10200,10 +10307,7 @@ void RedNaviProbe::powerStop() {
                 return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, in);
             });
             fanCtrl.restoreAuto(&gpu, send);
-            if (thermalGov.appliedMhz) {
-                (void)send(PPSMC_MSG_SetSoftMaxByFreq, 0xFFFFu, nullptr);
-                thermalGov.appliedMhz = 0;
-            }
+            thermalGov.restoreAuto(send);
             IOLockUnlock(smuLock);
         }
     }
@@ -10213,6 +10317,91 @@ void RedNaviProbe::powerStop() {
 void RedNaviProbe::powerStatus(const char *status) {
     removeProperty("smu-power");
     setProperty("smu-power-status", status);
+}
+
+void RedNaviProbe::notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t ibDwords, uint64_t nowNs) {
+    __atomic_store_n(&lastAnySubmitNs, nowNs, __ATOMIC_RELAXED);
+    if (isCompositorClient) return;
+    const uint64_t prevNonComp = __atomic_exchange_n(&prevNonCompSubmitNs, nowNs, __ATOMIC_RELAXED);
+    const bool fastBoostable = __atomic_load_n(&govFastBoostable, __ATOMIC_RELAXED) != 0;
+    const bool inIdle = __atomic_load_n(&govInIdle, __ATOMIC_RELAXED) != 0;
+    bool isBurst = rn_smu13::shouldIdleFastWake(fastBoostable, inIdle, gfx, ibDwords, prevNonComp, nowNs);
+    if (!gfx) {
+        // Require >= 4 consecutive non-GFX compute submits each within dt <= 8 ms.
+        const uint64_t prev = __atomic_exchange_n(&prevComputeSubmitNs, nowNs, __ATOMIC_RELAXED);
+        if (prev != 0 && nowNs >= prev && (nowNs - prev) <= 8000000ull) {
+            const uint32_t n = __atomic_add_fetch(&rapidComputeSubmits, 1u, __ATOMIC_RELAXED);
+            if (n >= 3u) isBurst = true;
+        } else {
+            __atomic_store_n(&rapidComputeSubmits, 0u, __ATOMIC_RELAXED);
+        }
+    } else {
+        // Require >= 10 consecutive non-compositor GFX submits each within dt <= 4 ms.
+        const uint64_t prev = __atomic_exchange_n(&prevGfxSubmitNs, nowNs, __ATOMIC_RELAXED);
+        if (prev != 0 && nowNs >= prev && (nowNs - prev) <= 4000000ull) {
+            const uint32_t n = __atomic_add_fetch(&rapidGfxSubmits, 1u, __ATOMIC_RELAXED);
+            if (n >= 9u) isBurst = true;
+        } else {
+            __atomic_store_n(&rapidGfxSubmits, 0u, __ATOMIC_RELAXED);
+        }
+    }
+    if (!isBurst) return;
+    __atomic_store_n(&submitBurstHint, 1u, __ATOMIC_RELAXED);
+    if (!fastBoostable) return;
+    __atomic_add_fetch(&burstWakeRefs, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&burstWakeOpen, __ATOMIC_SEQ_CST) != 0) {
+        IOInterruptEventSource *src = __atomic_load_n(&powerBurstSrc, __ATOMIC_ACQUIRE);
+        if (src && !__atomic_exchange_n(&burstWakePending, 1u, __ATOMIC_ACQ_REL)) {
+            src->interruptOccurred(nullptr, nullptr, 0);
+        }
+    }
+    __atomic_sub_fetch(&burstWakeRefs, 1u, __ATOMIC_SEQ_CST);
+}
+
+void RedNaviProbe::powerBurstAction(OSObject *owner, IOInterruptEventSource *, int) {
+    RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
+    if (!self || self->isInactive()) return;
+    self->powerBurstStep();
+}
+
+void RedNaviProbe::powerBurstStep() {
+    // Clear govFastBoostable/govInIdle before SMU mailbox I/O and keep burstWakePending set until
+    // govFastBoostable is finalized so rapid submits during smu13_send do not queue redundant wakeups.
+    __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
+    if (!managedPower || !pci || !regs || !gpuLive || !smuLock) {
+        __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint16_t required = kIOPCICommandMemorySpace | kIOPCICommandBusMaster;
+    const uint16_t command = pci->configRead16(kIOPCIConfigCommand);
+    if (command == 0xffff || (command & required) != required) {
+        __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    auto sendFn = [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+        return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
+    };
+    IOLockLock(smuLock);
+    const bool wasBurst = thermalGov.band == rn_smu13::ThermalBand::Burst;
+    const bool ok = thermalGov.boostNow(sendFn);
+    if (!ok) {
+        thermalGov.restoreAuto(sendFn);
+    }
+    IOLockUnlock(smuLock);
+    const bool fastOk = ok && thermalGov.canFastBoost();
+    __atomic_store_n(&govInIdle, (fastOk && thermalGov.band == rn_smu13::ThermalBand::Idle) ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&govFastBoostable, fastOk ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&burstWakePending, 0u, __ATOMIC_RELEASE);
+    if (!ok) {
+        setProperty("smu-power-errno", static_cast<uint64_t>(-thermalGov.error), 32);
+        setProperty("smu-policy-status", "policy failed (clock control disabled; fan/telemetry active)");
+        thermalGov.mode = rn_smu13::ControlMode::Off;
+        return;
+    }
+    if (!wasBurst && thermalGov.band == rn_smu13::ThermalBand::Burst) {
+        ++burstWakeCount;
+    }
 }
 
 void RedNaviProbe::powerStepManaged() {
@@ -10229,17 +10418,21 @@ void RedNaviProbe::powerStepManaged() {
     IOLockUnlock(smuLock);
     if (result != SampleResult::Fresh && result != SampleResult::Priming) {
         thermalGov.pause();
+        __atomic_store_n(&govFastBoostable, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&govInIdle, 0u, __ATOMIC_RELAXED);
         jobLoad = {};
         if (result != SampleResult::Stale) {
             IOLockLock(smuLock);
+            auto restoreSend = [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+                return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
+            };
             const bool wasOd = fanCtrl.odActive;
             fanCtrl.restoreOdAuto([this](const rn_smu13_0_7_od_table *in) {
                 return rn_smu13_write_od_table(&gpu, RN_SMU_DRIVER_TABLE_OFF, in);
             });
             if (wasOd) (void)uclkReassertLocked("od-restore");
-            fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
-                return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
-            });
+            fanCtrl.restoreAuto(&gpu, restoreSend);
+            thermalGov.restoreAuto(restoreSend);
             IOLockUnlock(smuLock);
         }
         if (result == SampleResult::Failed)
@@ -10263,21 +10456,34 @@ void RedNaviProbe::powerStepManaged() {
             return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
         };
         if (thermalGov.mode != ControlMode::Off) {
-            bool pending = true;
-            if (queueLock && IOLockTryLock(queueLock)) {
-                pending = false;
-                for (uint32_t v = 1; v <= kVmSpaces; ++v) {
-                    if (vmClient[v] && !vmClient[v]->idle()) { pending = true; break; }
+            const uint64_t lastSub = __atomic_load_n(&lastAnySubmitNs, __ATOMIC_RELAXED);
+            const bool recentSubmit = lastSub != 0 && now >= lastSub && (now - lastSub) < 1500000000ull;
+            const bool burstHint = __atomic_exchange_n(&submitBurstHint, 0u, __ATOMIC_RELAXED) != 0;
+            bool pending = false;
+            if (queueLock) {
+                bool locked = false;
+                for (int tr = 0; tr < 4; ++tr) {
+                    if (IOLockTryLock(queueLock)) { locked = true; break; }
+                    IODelay(2);
                 }
-                IOLockUnlock(queueLock);
+                if (locked) {
+                    for (uint32_t v = 1; v <= kVmSpaces; ++v) {
+                        if (vmClient[v] && !vmClient[v]->idle()) { pending = true; break; }
+                    }
+                    IOLockUnlock(queueLock);
+                } else {
+                    pending = lastSub != 0 && now >= lastSub && (now - lastSub) < 200000000ull;
+                }
             }
             IOLockLock(smuLock);
-            const bool ok = thermalGov.tick(m, load, pending, sendFn);
-            if (!ok && thermalGov.appliedMhz) {
-                (void)sendFn(PPSMC_MSG_SetSoftMaxByFreq, 0xFFFFu, nullptr);
-                thermalGov.appliedMhz = 0;
+            const bool ok = thermalGov.tick(m, load, pending, sendFn, recentSubmit, burstHint);
+            if (!ok) {
+                thermalGov.restoreAuto(sendFn);
             }
             IOLockUnlock(smuLock);
+            const bool fastOk = ok && thermalGov.canFastBoost();
+            __atomic_store_n(&govInIdle, (fastOk && thermalGov.band == ThermalBand::Idle) ? 1u : 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&govFastBoostable, fastOk ? 1u : 0u, __ATOMIC_RELAXED);
             if (!ok) {
                 setProperty("smu-power-errno", static_cast<uint64_t>(-thermalGov.error), 32);
                 setProperty("smu-policy-status", "policy failed (clock control disabled; fan/telemetry active)");
@@ -10305,7 +10511,7 @@ void RedNaviProbe::powerStepManaged() {
                 publishOd = true;
                 if (fanCtrl.odActive) {
                     (void)uclkReassertLocked("od-fan-curve");
-                    thermalGov.appliedMhz = 0;  // re-apply GFXCLK soft-max cleanly on next tick if PMFW reset soft limits
+                    thermalGov.resetApplied();  // re-apply GFXCLK soft limits cleanly on next tick if PMFW reset them
                 }
             }
         }
@@ -10347,7 +10553,7 @@ void RedNaviProbe::powerStepManaged() {
         const bool fanOverrideAllowed = fanCtrl.enabled ? !fanCtrl.failed
                                                         : canOverrideFan(smuMonitor.driverIf, smuMonitor.refDriverIf, smuRunningLow);
 
-        OSDictionary *out = OSDictionary::withCapacity(32);
+        OSDictionary *out = OSDictionary::withCapacity(36);
         bool complete = out != nullptr;
         auto add = [&](const char *key, uint64_t v) {
             if (!complete) return;
@@ -10362,6 +10568,8 @@ void RedNaviProbe::powerStepManaged() {
         if (thermalGov.floorMhz) add("gfxclk_dpm_min_mhz", thermalGov.floorMhz);
         if (thermalGov.ceilingMhz) add("gfxclk_dpm_max_mhz", thermalGov.ceilingMhz);
         if (thermalGov.appliedMhz) add("gfxclk_requested_max_mhz", thermalGov.appliedMhz);
+        if (thermalGov.appliedMinMhz) add("gfxclk_requested_min_mhz", thermalGov.appliedMinMhz);
+        if (burstWakeCount) add("burst_wakeups", burstWakeCount);
         add("fan_target_pwm_pct", fanCtrl.lastTargetPwm);
         if (fanCtrl.appliedPwm != kFanAuto) add("fan_applied_pwm_pct", fanCtrl.appliedPwm);
         if (fanCtrl.duty100) add("fan_duty100", fanCtrl.duty100);
@@ -10371,9 +10579,14 @@ void RedNaviProbe::powerStepManaged() {
         if (complete) {
             OSString *cm = OSString::withCString(counterModeName(smuMonitor.counterMode));
             OSString *fm = OSString::withCString(fanModeName(fanCtrl.mode()));
-            complete = cm && fm && out->setObject("counter_mode", cm) && out->setObject("fan_mode", fm);
+            OSString *bn = OSString::withCString(thermalBandName(thermalGov.band));
+            complete = cm && fm && bn &&
+                       out->setObject("counter_mode", cm) &&
+                       out->setObject("fan_mode", fm) &&
+                       out->setObject("policy_band_name", bn);
             OSSafeReleaseNULL(cm);
             OSSafeReleaseNULL(fm);
+            OSSafeReleaseNULL(bn);
         }
         const bool published = complete && setProperty("smu-power", out);
         OSSafeReleaseNULL(out);
