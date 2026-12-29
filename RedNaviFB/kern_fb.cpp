@@ -61,6 +61,12 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t modeCount {0};
     uint32_t ghostTries {0};
     uint32_t pmTries {0};
+    bool controllerReady {false};
+    bool pmRegistered {false};
+    bool fbPowerOn {false};
+    bool sawSystemSleep {false};
+    uint32_t unbalancedSleepCount {0};
+    IONotifier *fbSleepNotifier {nullptr};
     rn_fb_attr::State attrState {};
     bool ghostGone {false};
     uint32_t curMode {0};              // index into modes[]; the mode id WindowServer sees is index + 1
@@ -442,6 +448,8 @@ public:
     }
 
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        __atomic_store_n(&controllerReady, false, __ATOMIC_SEQ_CST);
+        if (fbSleepNotifier) { fbSleepNotifier->remove(); fbSleepNotifier = nullptr; }
         if (headIndex == 0) __atomic_store_n(&head0Started, 0u, __ATOMIC_RELEASE);
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
         stopVbl();
@@ -515,10 +523,43 @@ public:
         pmNote("%u registerPowerDriver(%p, %lu states) -> 0x%x", pmCount, (void *)controllingDriver, numberOfStates, (unsigned)r);
         return r;
     }
-    unsigned long initialPowerStateForDomainState(IOPMPowerFlags f) APPLE_KEXT_OVERRIDE { unsigned long r = IOFramebuffer::initialPowerStateForDomainState(f); pmNote("%u initialPowerStateForDomainState(0x%lx) -> %lu", pmCount, (unsigned long)f, r); return r; }
-    unsigned long powerStateForDomainState(IOPMPowerFlags f) APPLE_KEXT_OVERRIDE { unsigned long r = IOFramebuffer::powerStateForDomainState(f); pmNote("%u powerStateForDomainState(0x%lx) -> %lu", pmCount, (unsigned long)f, r); return r; }
-    IOReturn powerStateWillChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE { IOReturn r = 0; /* base derefs its controller (null here, CR2 0x120): panic */ pmNote("%u powerStateWillChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r); return r; }
-    IOReturn powerStateDidChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE { IOReturn r = 0; /* same: base needs the controller */ pmNote("%u powerStateDidChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r); return r; }
+    unsigned long initialPowerStateForDomainState(IOPMPowerFlags d) APPLE_KEXT_OVERRIDE {
+        const unsigned long r = (d & kIOPMPowerOn) ? 2ul : 0ul;
+        pmNote("%u initialPowerStateForDomainState(0x%lx) -> %lu", pmCount, (unsigned long)d, r);
+        return r;
+    }
+    unsigned long powerStateForDomainState(IOPMPowerFlags d) APPLE_KEXT_OVERRIDE {
+        const unsigned long r = (d & kIOPMPowerOn) ? IOFramebuffer::powerStateForDomainState(d) : 0ul;
+        pmNote("%u powerStateForDomainState(0x%lx) -> %lu", pmCount, (unsigned long)d, r);
+        return r;
+    }
+    IOReturn powerStateWillChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE {
+        const IOReturn r = __atomic_load_n(&controllerReady, __ATOMIC_SEQ_CST) ? IOFramebuffer::powerStateWillChangeTo(c, o, w) : kIOPMAckImplied;
+        pmNote("%u powerStateWillChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r);
+        return r;
+    }
+    IOReturn powerStateDidChangeTo(IOPMPowerFlags c, unsigned long o, IOService *w) APPLE_KEXT_OVERRIDE {
+        const IOReturn r = __atomic_load_n(&controllerReady, __ATOMIC_SEQ_CST) ? IOFramebuffer::powerStateDidChangeTo(c, o, w) : kIOPMAckImplied;
+        pmNote("%u powerStateDidChangeTo(0x%lx, %lu) -> %d", pmCount, (unsigned long)c, o, (int)r);
+        return r;
+    }
+    static IOReturn fbSleepNotifyHandler(OSObject *target, void *, IOFramebuffer *,
+                                         IOIndex event, void *info) {
+        AMDRedNaviFB *self = OSDynamicCast(AMDRedNaviFB, target);
+        if (!self || info != nullptr) return kIOReturnSuccess;
+        if (event == kIOFBNotifyWillSleep) {
+            __atomic_add_fetch(&self->unbalancedSleepCount, 1u, __ATOMIC_ACQ_REL);
+        } else if (event == kIOFBNotifyDidWake) {
+            uint32_t cur = __atomic_load_n(&self->unbalancedSleepCount, __ATOMIC_ACQUIRE);
+            while (cur > 0u) {
+                if (__atomic_compare_exchange_n(&self->unbalancedSleepCount, &cur, cur - 1u,
+                                                true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
+            }
+        }
+        return kIOReturnSuccess;
+    }
 
     static uint32_t pmregMode() { static uint32_t v = 0, rd = 0; if (!rd) { rd = 1; bootArg("rednavi_fb_pmreg", &v, sizeof(v)); } return v; }
     static bool pmregOn() { return pmregMode() != 0; }
@@ -541,8 +582,8 @@ public:
     void notePower(const char *what, IOReturn r) {
         OSString *str = OSString::withCString(what);
         OSNumber *rn = OSNumber::withNumber(static_cast<uint64_t>(static_cast<uint32_t>(r)), 32);
-        char key[24]; snprintf(key, sizeof(key), "notify-%u", notifySent++);
-        if (str && notifySent < 8) setProperty(key, str);
+        char key[24]; snprintf(key, sizeof(key), "notify-%u", notifySent++ % 16u);
+        if (str) setProperty(key, str);
         if (rn) setProperty("notify-last-result", rn);
         if (str) str->release();
         if (rn) rn->release();
@@ -550,19 +591,56 @@ public:
 
     IOReturn setAttribute(IOSelect attr, uintptr_t value) APPLE_KEXT_OVERRIDE {
         note(1, attr);
-        if (attr == kIOPowerAttribute && notifyOn() && value == 0 && !(fbExp() & 8)) notePower("WillPowerOff (powr 0)", handleEvent(kIOFBNotifyWillPowerOff));
+        const bool useExp8 = (fbExp() & 8) != 0;
         const AttrRec *ov = overrideFor(1, attr);
         IOReturn r;
         if (ov) r = static_cast<IOReturn>(ov->result);
-        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) r = attrState.setWindowServerActive(value) ? kIOReturnSuccess : kIOReturnBadArgument;
-        else if ((fbExp() & 8) && attr == kIOPowerAttribute) {                                             // power: the base first, then the event, and the base's "unsupported" is success
-            attrState.setPower(value != 0);
-            if (value != 0) { r = IOFramebuffer::setAttribute(attr, value); notePower("DidPowerOn (powr, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyDidPowerOn)); }
-            else { notePower("WillPowerOff (powr 0, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyWillPowerOff)); r = IOFramebuffer::setAttribute(attr, value); }
-            if (r == kIOReturnUnsupported) r = kIOReturnSuccess;
+        else if (useExp8 && attr == kIOWindowServerActiveAttribute) r = attrState.setWindowServerActive(value) ? kIOReturnSuccess : kIOReturnBadArgument;
+        else if (attr == kIOPowerAttribute && (notifyOn() || useExp8)) {
+            if (value < 2) {
+                if (value == 0) sawSystemSleep = true;
+                attrState.setPower(false);
+                const bool wasOn = fbPowerOn;
+                if (wasOn) {
+                    fbPowerOn = false;
+                    notePower("WillPowerOff (powr)", handleEvent(kIOFBNotifyWillPowerOff));
+                }
+                r = IOFramebuffer::setAttribute(attr, value);
+                if (r == kIOReturnUnsupported) r = kIOReturnSuccess;
+                if (wasOn) {
+                    notePower("DidPowerOff (powr)", handleEvent(kIOFBNotifyDidPowerOff));
+                }
+            } else {
+                attrState.setPower(true);
+                r = IOFramebuffer::setAttribute(attr, value);
+                if (r == kIOReturnUnsupported) r = kIOReturnSuccess;
+                const uint32_t pending = __atomic_load_n(&unbalancedSleepCount, __ATOMIC_ACQUIRE);
+                const bool needWake = (pending > 0u) || (!fbSleepNotifier && sawSystemSleep);
+                if (!fbPowerOn || needWake) {
+                    if (!fbPowerOn) {
+                        notePower("WillPowerOn (powr)", handleEvent(kIOFBNotifyWillPowerOn));
+                    }
+                    if (needWake) {
+                        sawSystemSleep = false;
+                        notePower("DidWake (powr)",
+                                  handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1)));
+                        uint32_t guard = 0u;
+                        while (guard++ < 4096u) {
+                            const uint32_t before = __atomic_load_n(&unbalancedSleepCount, __ATOMIC_ACQUIRE);
+                            if (before == 0u) break;
+                            (void)handleEvent(kIOFBNotifyDidWake, nullptr);
+                            if (__atomic_load_n(&unbalancedSleepCount, __ATOMIC_ACQUIRE) >= before) break;
+                        }
+                        setProperty("fb-unbalanced-sleep-drained", static_cast<uint64_t>(pending), 32);
+                    }
+                    notePower("DidPowerOn (powr)", handleEvent(kIOFBNotifyDidPowerOn));
+                    fbPowerOn = true;
+                } else {
+                    sawSystemSleep = false;
+                }
+            }
         }
         else r = IOFramebuffer::setAttribute(attr, value);
-        if (attr == kIOPowerAttribute && notifyOn() && value != 0 && !(fbExp() & 8)) notePower("DidPowerOn (powr)", handleEvent(kIOFBNotifyDidPowerOn));
         record(1, attr, r, value);
         return r;
     }
@@ -844,7 +922,7 @@ public:
                 }
                 if (notifyOn()) {
                     self->notifyTicks++;
-                    if (self->notifyTicks == 45 || self->notifyTicks == 130) {     // after the accelerator's display machine has started (about 20 s after boot); the second one after its registration (90 s later)
+                    if ((self->notifyTicks == 45 || self->notifyTicks == 130) && self->fbPowerOn) {     // after the accelerator's display machine has started; skip if display is asleep
                         self->notePower("WillPowerOn (timer)", self->handleEvent(kIOFBNotifyWillPowerOn));
                         self->notePower("DidPowerOn (timer)", self->handleEvent(kIOFBNotifyDidPowerOn));
                     }
@@ -854,7 +932,7 @@ public:
                 if (pn) { self->setProperty("pm-state", pn); pn->release(); }
                 static uint32_t pmArg = 1, pmRead;
                 if (!pmRead) { pmRead = 1; bootArg("rednavi_fb_pm", &pmArg, sizeof(pmArg)); }
-                if (pmArg && pm < 2 && self->pmTries < 30) {
+                if (!self->pmRegistered && pmArg && pm < 2 && self->pmTries < 30) {
                     self->pmTries++;
                     IOReturn pr = self->changePowerStateTo(2);
                     OSNumber *rn = OSNumber::withNumber(static_cast<uint64_t>(static_cast<uint32_t>(pr)), 32);
@@ -864,6 +942,31 @@ public:
             });
             if (fbExp() & 16) startVbl();
             if (diagTimer && wl->addEventSource(diagTimer) == kIOReturnSuccess) diagTimer->setTimeoutMS(1000);
+        }
+        __atomic_store_n(&controllerReady, true, __ATOMIC_SEQ_CST);
+        if (!fbSleepNotifier) {
+            fbSleepNotifier = addFramebufferNotificationWithOptions(
+                &AMDRedNaviFB::fbSleepNotifyHandler, this, nullptr,
+                kIOFBNotifyGroupID_VendorAMD, 0, kIOFBNotifyEvent_SleepWake);
+            setProperty("fb-sleep-observer", fbSleepNotifier != nullptr ? kOSBooleanTrue : kOSBooleanFalse);
+        }
+        if (!pmRegistered && !pmregOn()) {
+            // Apple 3-state IONDRVFramebuffer IOPM table: 0 = off, 1 = Doze (no usable flag), 2 = Wake & usable.
+            // IOFramebuffer::start() already called PMinit() and joinPMtree().
+            static IOPMPowerState kFBPowerStates[3] = {
+                { kIOPMPowerStateVersion1, 0,                 0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
+                { kIOPMPowerStateVersion1, 0,                 0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+                { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+            };
+            const IOReturn pr = registerPowerDriver(this, kFBPowerStates, 3);
+            OSNumber *rn = OSNumber::withNumber(static_cast<uint64_t>(static_cast<uint32_t>(pr)), 32);
+            if (rn) { setProperty("pm-register-result", rn); rn->release(); }
+            if (pr == kIOReturnSuccess) {
+                pmRegistered = true;
+                temporaryPowerClampOn();
+                changePowerStateTo(1);
+                setProperty("rn-iopm-managed", kOSBooleanTrue);
+            }
         }
         publishDiag();
         IOLog("RedNaviFB: enabled, %ux%u at physical 0x%llx\n", fbWidth, fbHeight, scanoutPhys);
