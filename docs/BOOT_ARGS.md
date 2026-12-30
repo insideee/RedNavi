@@ -98,7 +98,7 @@ These five and the two `fb_` ones above were verified as a set. Changing one alo
 
 ### On the RX 7600
 
-The RX 7600 (PCI 1002:7480, display taken over from the GOP) has a table of its own, from the RX 7600 release (`release/rx7600`); none of the defaults above apply on it. The table: `rednavi_ladder33=4` `rednavi_psp_load=1` `rednavi_psp_ring=1` `rednavi_psp_toc=1` `rednavi_psp_tmr=2` `rednavi_smu_load=1` `rednavi_gc_load=1` `rednavi_smu=1` `rednavi_smu_enable=1` `rednavi_sdma_test=1` `rednavi_gc_init=1` `rednavi_gfx_test=1` `rednavi_compute_test=1` `rednavi_doorbell_test=1` `rednavi_doorbell_s2a=1` `rednavi_gc_awake=1` `rednavi_mes_clean=1` `rednavi_mes_step=5` `rednavi_gfx_queue=1` `rednavi_gfx_cg=1` `rednavi_uc_anyone=1` `rednavi_accel2=3` `rednavi_gop_ordered=1` `rednavi_fb_exp=16` `rednavi_dcn321_edid=1` `rednavi_dcn321_modeset=2`. Left out on purpose: `rednavi_fb` (it forces the legacy bring-up), `rednavi_accel2_exp`, `rednavi_mmhub`, and every fan, voltage, overdrive and clock policy option. `rednavi_gfx_cg=1` was tested as a boot-arg on one RX 7600 (2026-12-27). **The table as a whole has not been booted on an RX 7600 from this tree.**
+The RX 7600 (PCI 1002:7480, display taken over from the GOP) has a table of its own, from the RX 7600 release (`release/rx7600`); none of the defaults above apply on it. The table: `rednavi_ladder33=4` `rednavi_psp_load=1` `rednavi_psp_ring=1` `rednavi_psp_toc=1` `rednavi_psp_tmr=2` `rednavi_smu_load=1` `rednavi_gc_load=1` `rednavi_smu=1` `rednavi_smu_enable=1` `rednavi_sdma_test=1` `rednavi_gc_init=1` `rednavi_gfx_test=1` `rednavi_compute_test=1` `rednavi_doorbell_test=1` `rednavi_doorbell_s2a=1` `rednavi_gc_awake=1` `rednavi_mes_clean=1` `rednavi_mes_step=5` `rednavi_gfx_queue=1` `rednavi_gfx_cg=1` `rednavi_uc_anyone=1` `rednavi_accel2=3` `rednavi_gop_ordered=1` `rednavi_fb_exp=16` `rednavi_dcn321_edid=1` `rednavi_dcn321_modeset=2` `rednavi_navi33_dpms=1`. Left out on purpose: `rednavi_fb` (it forces the legacy bring-up), `rednavi_accel2_exp`, `rednavi_mmhub`, and every fan, voltage, overdrive and clock policy option. `rednavi_gfx_cg=1` was tested as a boot-arg on one RX 7600 (2026-12-27). **The table as a whole has not been booted on an RX 7600 from this tree.**
 
 ## Tuning
 
@@ -133,6 +133,8 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_dcn321_edid` | RX 7600 only: 1 reads the EDID of the inherited link over DDC (DCN 3.2.1). |
 | `rednavi_dcn321_modeset` | RX 7600 only: mode changes on the inherited pipe (DCN 3.2.1). |
 | `rednavi_dcn321_dp` | RX 7600 only: looks for a DisplayPort monitor (AUX, sink caps, EDID) next to the inherited pipe, for `rednavi_multipipe`. |
+| `rednavi_navi33_dpms` | RX 7600 only: 0 turns off dual-head Display Sleep DPMS (via `IODisplayWrangler` and `rednavi-dpms`). |
+| `rednavi_s3` | RX 7600 only: 1 enables opt-in full S3 system suspend/resume with SDMA0 VRAM backup and cold DCN 3.2.1 restore. |
 | `rednavi_smu_monitor` | RX 7600 only: 2 runs the managed SMU loop (metrics, thermal and fan policy) instead of the plain `smu-power` readings. |
 | `rednavi_thermal_mode` | RX 7600 only: 1 computes the clock policy and publishes it without applying it, 2 applies it. Turns on the managed SMU loop. |
 | `rednavi_thermal_allow_unverified` | RX 7600 only: 1 lets `rednavi_thermal_mode=2` act although the SMU's driver interface version is not the verified one. |
