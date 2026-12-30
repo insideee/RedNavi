@@ -258,6 +258,14 @@ void rn_gfxhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
     WREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, (u32)(gmc->gart_end >> 12));
     WREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, (u32)(gmc->gart_end >> 44));
 
+    // Restore FB location/offset (cleared to 0 after D3cold without VBIOS POST)
+    // and enable ENG17 invalidation range so rn_gart_flush() works immediately.
+    WREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_LOCATION_BASE, (u32)(gmc->fb_start >> 24));
+    WREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_LOCATION_TOP, (u32)(gmc->fb_end >> 24));
+    WREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_OFFSET, 0u);
+    WREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32, 0xffffffffu);
+    WREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, 0x1fu);
+
     // init_system_aperture_regs: AGP off (start above end), the system aperture covers VRAM
     const u64 agp_start = 0xFFFFFFFFFFFFull, agp_end = 0;
     WREG32_SOC15(RN_GC, 0, regGCMC_VM_AGP_BASE, 0);
@@ -347,6 +355,9 @@ void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
     MM_W(regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, (u32)(gmc->gart_end >> 12));
     MM_W(regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, (u32)(gmc->gart_end >> 44));
     // init_system_aperture_regs (the same values as the gfxhub's)
+    MM_W(regMMMC_VM_FB_LOCATION_BASE, (u32)(gmc->fb_start >> 24));
+    MM_W(regMMMC_VM_FB_LOCATION_TOP, (u32)(gmc->fb_end >> 24));
+    MM_W(regMMMC_VM_FB_OFFSET, 0u);
     const u64 agp_start = 0xFFFFFFFFFFFFull, agp_end = 0;
     MM_W(regMMMC_VM_AGP_BASE, 0);
     MM_W(regMMMC_VM_AGP_BOT, (u32)(agp_start >> 24));
@@ -1415,7 +1426,8 @@ void rn_sdma0_run(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes
     tmp = SDR(regSDMA0_QUEUE0_RB_CNTL);                                     // stop the queue before it is reprogrammed
     tmp = REG_SET_FIELD(tmp, SDMA0_QUEUE0_RB_CNTL, RB_ENABLE, 0);
     SDW(regSDMA0_QUEUE0_RB_CNTL, tmp);
-    for (u32 o = 0; o < ringBytes; o += 4) rn_vram_wr32(adev, ringOff + o, 0);
+    const u32 clearBytes = ((dwords + 8u) * 4u < ringBytes) ? ((dwords + 8u) * 4u) : ringBytes;
+    for (u32 o = 0; o < clearBytes; o += 4) rn_vram_wr32(adev, ringOff + o, 0);
     for (u32 i = 0; i < dwords; i++) rn_vram_wr32(adev, ringOff + i * 4, pkt[i]);
     rn_vram_wr32(adev, rptrOff, 0); rn_vram_wr32(adev, rptrOff + 4, 0);
     rn_vram_wr32(adev, wptrOff, 0); rn_vram_wr32(adev, wptrOff + 4, 0);
@@ -1457,16 +1469,36 @@ void rn_sdma0_run(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes
     rn_vram_wr32(adev, wptrOff, dwords << 2);
     SDW(regSDMA0_QUEUE0_RB_WPTR, dwords << 2);
     SDW(regSDMA0_QUEUE0_RB_WPTR_HI, 0);
-    for (int i = 0; i < 2000; i++) {
+    for (int i = 0; i < 5000; i++) {
         res->rptr = SDR(regSDMA0_QUEUE0_RB_RPTR);
         if (res->rptr == (dwords << 2)) { res->ok = 1; break; }
-        msleep(1);
+        udelay(20);
+    }
+    if (!res->ok) {
+        for (int i = 0; i < 2000; i++) {
+            res->rptr = SDR(regSDMA0_QUEUE0_RB_RPTR);
+            if (res->rptr == (dwords << 2)) { res->ok = 1; break; }
+            msleep(1);
+        }
     }
     res->wptr = SDR(regSDMA0_QUEUE0_RB_WPTR);
     res->rptr_shadow = rn_vram_rd32(adev, rptrOff);
     res->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
     res->fault_addr_lo = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
     res->fault_addr_hi = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
+}
+
+int rn_sdma0_copy_linear(struct rn_device *adev, u64 vaBase, u64 ringOff, u64 srcMc, u64 dstMc, u32 bytes) {
+    if (!adev || !bytes || bytes > (4u << 20)) return -EINVAL;
+    const u32 pkt[7] = {
+        1u, bytes - 1u, 0u,
+        lower_32_bits(srcMc), upper_32_bits(srcMc),
+        lower_32_bits(dstMc), upper_32_bits(dstMc),
+    };
+    struct rn_sdma_run_result sr {};
+    rn_sdma0_run(adev, vaBase, ringOff, 4096u, pkt, 7u, &sr);
+    if (sr.fault_status) return -EFAULT;
+    return sr.ok ? 0 : -ETIMEDOUT;
 }
 
 u32 rn_build_dispatch_ib(struct rn_device *adev, u32 *ring, u64 shaderVa) {
@@ -2983,4 +3015,30 @@ out:
     res->fault_lo = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_LO32);
     res->fault_hi = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_ADDR_HI32);
     rn_gc_safe_mode(adev, 0);
+}
+
+void rn_gfx11_reset_for_resume(void) {
+    gMmhubMirror = false;
+    gGcContexts = false;
+    gCtxStart = 0;
+    gCtxEnd = 0;
+    gCtxDepth = 0;
+    gCtxFirst = 0;
+    gCtxLast = 0;
+    gMapped = false;
+    gMappedWptr = 0;
+    gRingFullWaits = 0;
+    gMappedRingOff = 0;
+    gMappedRingAt = 0;
+    gMappedRingBytes = 0;
+    gMappedPipe = 0;
+    gMappedQueue = 3;
+    gMappedDoorbell = kMappedDoorbellDword;
+    gComputeWptr = 0;
+    memset(&gMesCtx, 0, sizeof(gMesCtx));
+    gGfxWptr = 0;
+    gGfxLastVmid = 0xffffffffu;
+    gGfxBlk = 0;
+    gGfxResetVmids = 0;
+    memset(gGfxResetLog, 0, sizeof(gGfxResetLog));
 }

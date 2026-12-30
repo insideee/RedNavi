@@ -73,6 +73,8 @@ static const struct rn_boot_default kRNBootDefaultsNavi33[] = {
     {"rednavi_fb_exp", 16},
     // Mode changes, HDMI only
     {"rednavi_dcn321_edid", 1}, {"rednavi_dcn321_modeset", 2},
+    // Dual-head Display Sleep DPMS (IODisplayWrangler + rednavi-dpms)
+    {"rednavi_navi33_dpms", 1},
 };
 
 // rednavi_safe=1: the kexts read no boot-arg and take no default, so nothing is written to the card and the firmware's framebuffer stays. For recovery.

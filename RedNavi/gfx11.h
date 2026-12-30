@@ -122,6 +122,8 @@ int rn_gart_flush(struct rn_device *adev);
 // Addresses inside the packets are whatever the SDMA can translate: MC addresses in the VRAM aperture, or GART addresses.
 void rn_sdma0_run(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32 ring_bytes, const u32 *pkt, u32 dwords,
                   struct rn_sdma_run_result *res);
+// Copy up to 4 MiB linearly between GART VA and VRAM MC via SDMA0 COPY_LINEAR (opcode 1). Returns 0, -EINVAL, -EFAULT, or -ETIMEDOUT.
+int rn_sdma0_copy_linear(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u64 src_mc, u64 dst_mc, u32 bytes);
 
 // Starts SDMA0 on a ring of ring_bytes at ring_vram_offset (the read and write pointer shadows follow in the same page) and
 // asks it to write a magic value to target_vram_offset. Everything lives in VRAM, so no GART mapping is needed.
@@ -277,6 +279,8 @@ void rn_ih_enable(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32
 // Acknowledge: the read pointer is set to the current write pointer (which re-arms the next MSI). Returns the write pointer.
 u32 rn_ih_ack(struct rn_device *adev, u32 ring_bytes);
 void rn_ih_read(struct rn_device *adev, u64 ring_vram_offset, u64 wptr_shadow_vram_offset, struct rn_ih_result *res);
+// Reset hardware-mirroring ring/MES/GFX/VM statics for cold S3 resume while preserving locks and doorbell mapping.
+void rn_gfx11_reset_for_resume(void);
 
 #ifdef __cplusplus
 }
